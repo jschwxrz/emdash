@@ -1,0 +1,146 @@
+# Fork release: stable channel, macOS arm64 only, GitHub Releases only (no R2, no
+# Windows/Linux). Reuses the upstream release scripts for prepare/build/notarize/upload
+# and replaces finalize-release.ts (which requires R2 and every platform) with a
+# GitHub-only publish step.
+#
+# Triggered by pushing the `release` branch. workflow_dispatch only works for
+# workflows on the default branch, and this file must stay off `main`. A push whose
+# package.json version already has a published release is a no-op, so releasing
+# means: merge main into release (with a new version) and push.
+name: Release (Fork)
+
+on:
+  push:
+    branches: [release]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-fork
+  cancel-in-progress: false
+
+jobs:
+  check-version:
+    if: github.repository == 'jschwxrz/emdash'
+    runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.check.outputs.should_release }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Skip versions that are already published
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          version=$(jq -r .version apps/emdash-desktop/package.json)
+          is_draft=$(gh release view "v$version" --repo "$REPO" --json isDraft --jq .isDraft 2>/dev/null || echo missing)
+          if [ "$is_draft" = "false" ]; then
+            echo "::notice::v$version is already published; bump the version to release."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Releasing v$version"
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  prepare-release:
+    needs: [check-version]
+    if: needs.check-version.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      release_id: ${{ steps.prepare.outputs.release_id }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.28.2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Create or reuse draft release
+        id: prepare
+        working-directory: apps/emdash-desktop
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: node --experimental-strip-types scripts/release/prepare-release.ts
+
+  release-mac:
+    needs: [prepare-release]
+    runs-on: macos-latest
+    env:
+      NODE_OPTIONS: --max-old-space-size=4096
+    steps:
+      - uses: actions/checkout@v4
+
+      # No PostHog inputs: telemetry stays disabled without a key.
+      - uses: ./.github/actions/setup-build
+
+      - name: Import Apple signing certificate
+        uses: apple-actions/import-codesign-certs@v2
+        with:
+          p12-file-base64: ${{ secrets.CERTIFICATE_P12 }}
+          p12-password: ${{ secrets.CERTIFICATE_PASSWORD }}
+
+      - run: pnpm run build
+
+      - name: Build signed DMG + ZIP (arm64)
+        working-directory: apps/emdash-desktop
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'true'
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: >
+          node --experimental-strip-types scripts/release/build.ts
+          --platform mac --arch arm64 --targets dmg,zip
+          --release-id "${{ needs.prepare-release.outputs.release_id }}"
+
+      - name: Notarize and staple
+        working-directory: apps/emdash-desktop
+        env:
+          APPLE_API_KEY_CONTENT: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: >
+          node --experimental-strip-types scripts/release/notarize-mac.ts
+          --app-bundle "Emdash.app"
+
+      - name: Upload notarized macOS assets to owned draft
+        working-directory: apps/emdash-desktop
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: >
+          node --experimental-strip-types scripts/release/upload-github-assets.ts
+          --platform mac --release-id "${{ needs.prepare-release.outputs.release_id }}"
+
+  publish-release:
+    needs: [prepare-release, release-mac]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify assets and publish the draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ needs.prepare-release.outputs.release_id }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          assets=$(gh api "repos/$REPO/releases/$RELEASE_ID/assets" --paginate --jq '.[].name')
+          for required in emdash-arm64.dmg emdash-arm64.zip latest-mac.yml; do
+            if ! grep -qx "$required" <<<"$assets"; then
+              echo "::error::Missing release asset: $required"
+              exit 1
+            fi
+          done
+          gh api -X PATCH "repos/$REPO/releases/$RELEASE_ID" \
+            -F draft=false -F prerelease=false -f make_latest=true >/dev/null
+          echo "Published release $RELEASE_ID"

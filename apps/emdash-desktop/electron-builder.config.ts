@@ -19,7 +19,7 @@ const config: Configuration = {
   publish: [
     {
       provider: 'github',
-      owner: 'generalaction',
+      owner: 'jschwxrz',
       repo: 'emdash',
       releaseType: 'draft',
     },
@@ -65,11 +65,11 @@ const config: Configuration = {
       { target: 'dmg', arch: ['arm64'] },
       { target: 'zip', arch: ['arm64'] },
     ],
-    icon: 'src/assets/images/emdash/emdash.icns',
+    icon: 'src/assets/images/emdash/emdash-fork.icns',
     notarize: false,
   },
   dmg: {
-    icon: 'src/assets/images/emdash/emdash.icns',
+    icon: 'src/assets/images/emdash/emdash-fork.icns',
     background: 'build/dmg-background.tiff',
     window: { width: 530, height: 319 },
     contents: [
