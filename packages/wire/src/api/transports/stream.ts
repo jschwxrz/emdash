@@ -1,5 +1,11 @@
 import type { Unsubscribe } from '@emdash/shared';
-import { isWireMessage, type WireMessage, type WireTransport } from '../protocol';
+import { markReceivedCopy } from '../ownership';
+import {
+  isWireMessage,
+  type WireMessage,
+  type WireOutbound,
+  type WireTransport,
+} from '../protocol';
 
 type ReadableLike = {
   on(event: 'data', cb: (chunk: Uint8Array | string) => void): unknown;
@@ -7,7 +13,13 @@ type ReadableLike = {
 };
 
 type WritableLike = {
+  /** Node streams return false once their buffer is full; anything else counts as accepted. */
   write(chunk: string | Uint8Array): unknown;
+  /**
+   * When present, the transport exposes `outbound` backpressure (see `WireOutbound`), and an
+   * output that errors or closes ends the transport even if the input stays open.
+   */
+  on?(event: 'drain' | 'error' | 'close', cb: () => void): unknown;
 };
 
 type Bytes = Uint8Array<ArrayBufferLike>;
@@ -45,11 +57,40 @@ export function streamTransport(input: ReadableLike, output: WritableLike): Wire
   input.on('end', notifyDisconnect);
   input.on('error', notifyDisconnect);
 
+  const drainListeners = new Set<() => void>();
+  let outbound: WireOutbound | undefined;
+  if (typeof output.on === 'function') {
+    output.on('drain', () => {
+      if (disconnected) return;
+      for (const listener of drainListeners) listener();
+    });
+    output.on('error', notifyDisconnect);
+    output.on('close', notifyDisconnect);
+    outbound = {
+      encode: encodeFrame,
+      write(frame) {
+        if (disconnected) throw new Error('Stream transport disconnected');
+        try {
+          return output.write(frame) !== false;
+        } catch (error) {
+          // A stream that cannot be written to is gone, whatever its input does.
+          notifyDisconnect();
+          throw error;
+        }
+      },
+      onDrain(cb): Unsubscribe {
+        drainListeners.add(cb);
+        return () => drainListeners.delete(cb);
+      },
+    };
+  }
+
   return {
     post(message) {
       if (disconnected) throw new Error('Stream transport disconnected');
       output.write(encodeFrame(message));
     },
+    ...(outbound ? { outbound } : {}),
     onMessage(cb): Unsubscribe {
       messageListeners.add(cb);
       return () => messageListeners.delete(cb);
@@ -67,6 +108,7 @@ export function streamTransport(input: ReadableLike, output: WritableLike): Wire
       messageListeners.clear();
       activityListeners.clear();
       disconnectListeners.clear();
+      drainListeners.clear();
       buffer = new Uint8Array(0);
     },
   };
@@ -156,6 +198,8 @@ function emitParsedMessage(
     ? { ...(parsed as Record<string, unknown>), data: new Uint8Array(body) }
     : parsed;
   if (!isWireMessage(message)) return;
+  // Freshly parsed: the receiver's own copy, if it has a single reader (see ownership.ts).
+  if (listeners.size === 1) markReceivedCopy(message);
   for (const listener of listeners) listener(message);
 }
 
