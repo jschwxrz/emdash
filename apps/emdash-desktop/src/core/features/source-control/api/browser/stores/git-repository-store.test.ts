@@ -25,6 +25,20 @@ const mocks = vi.hoisted(() => ({
   getDefaultBranch: vi.fn(),
   fetchRun: vi.fn(),
   resolveProvider: vi.fn(),
+  refreshPullRequestsRegistration: vi.fn(),
+  refreshRepository: vi.fn(),
+}));
+
+vi.mock('@core/features/projects/api/browser/client', () => ({
+  getProjectsWireClient: async () => ({
+    refreshPullRequestsRegistration: mocks.refreshPullRequestsRegistration,
+  }),
+}));
+
+vi.mock('@core/services/pull-requests/api', () => ({
+  getPullRequestsRuntimeClient: async () => ({
+    refreshRepository: mocks.refreshRepository,
+  }),
 }));
 
 let refsState: ReturnType<typeof cell<GitRefsState>>;
@@ -449,6 +463,39 @@ describe('GitRepositoryStore', () => {
       store.dispose();
     });
   });
+  it('refreshes main registration, reloads routing, and forces PR sync in refreshPullRequests', async () => {
+    const repositoryUrl = 'https://gitlab.example.com/acme/repo';
+    mocks.refreshPullRequestsRegistration.mockResolvedValueOnce(undefined);
+    mocks.resolveProvider.mockResolvedValueOnce(
+      ok({
+        provider: 'gitlab',
+        repositoryUrl,
+        host: 'gitlab.example.com',
+        owner: 'acme',
+        repo: 'repo',
+        capabilities: { pullRequests: true },
+      })
+    );
+    mocks.refreshRepository.mockResolvedValueOnce(ok());
+
+    const store = new GitRepositoryStore(
+      'project-1',
+      settingsStore(null),
+      projectHostAccess({ kind: 'ready', hostGeneration: 1 }).host
+    );
+
+    const result = await store.refreshPullRequests();
+    expect(result).toEqual(ok());
+    expect(mocks.refreshPullRequestsRegistration).toHaveBeenCalledExactlyOnceWith({
+      projectId: 'project-1',
+    });
+    expect(mocks.resolveProvider).toHaveBeenCalledOnce();
+    expect(mocks.refreshRepository).toHaveBeenCalledExactlyOnceWith({
+      repositoryUrl,
+      policy: 'force',
+    });
+    store.dispose();
+  });
 });
 
 function createSourceControlWire() {
@@ -507,7 +554,6 @@ function createSourceControlWire() {
       listWorktrees: vi.fn(),
       getDefaultBranch: mocks.getDefaultBranch,
       fetch: { run: mocks.fetchRun },
-      fetchPrForReview: { run: vi.fn() },
     },
     checkout: {
       model: checkoutProvider,
