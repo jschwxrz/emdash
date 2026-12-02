@@ -34,6 +34,7 @@ import { useProjectWorkspaceOptions } from './use-project-workspace-options';
 export const MISSING_BRANCH_REASON = 'Select a branch in Workspace Settings.';
 export const MISSING_PUSH_REMOTE_REASON =
   'This project has no Git remote to push to. Add a remote, or turn off publishing in Workspace Settings.';
+export const CHECKING_PUSH_REMOTE_REASON = 'Checking repository remotes…';
 
 /** Top-level workspace creation mode — drives which detail panel is shown. */
 export type WorkspaceMode = 'new-worktree' | 'existing';
@@ -78,6 +79,12 @@ export type WorkspaceConfigState = {
    * `isValid` is false; surfaces show `MISSING_PUSH_REMOTE_REASON`.
    */
   missingPushRemote: boolean;
+  /** Pinned push remote name when that setting points at a deleted remote. */
+  stalePushRemote: string | null;
+  /** True while the project's remote list is still loading. */
+  remotesLoading: boolean;
+  /** True while submission must wait for remotes and publishing remains enabled. */
+  pushRemotePending: boolean;
   /**
    * When the user picks "Checkout branch" in the new-worktree preset and the
    * chosen branch is already checked out in another worktree, this holds the
@@ -262,12 +269,21 @@ export function useWorkspaceConfig(opts: {
   const pushRemote = repo?.pushRemote?.name ?? null;
   // Until the remote list has loaded, "no push remote" is not yet known.
   const remotesKnown = repo !== undefined && repo.remotesObservation.kind !== 'unavailable';
+  const pushRemoteProvenance = repo?.effectiveGitSettings?.pushRemote.provenance;
+  const stalePushRemote =
+    remotesKnown && pushRemoteProvenance?.kind === 'broken-setting'
+      ? pushRemoteProvenance.staleValue
+      : null;
   const branchSelection = useBranchSelection(
     projectId,
     defaultBranch,
     currentBranch,
     isUnborn,
-    remotesKnown ? pushRemote !== null : undefined,
+    // A stale pin counts as available for the push default and switch
+    // visibility, so the missing-remote block below surfaces by name instead
+    // of silently creating the task unpublished; turning the switch off
+    // then explicitly unblocks creation.
+    remotesKnown ? pushRemote !== null || stalePushRemote !== null : projectId ? undefined : false,
     initial?.branchSelection,
     createBranchAndWorktreeDefault
   );
@@ -385,9 +401,12 @@ export function useWorkspaceConfig(opts: {
     git.kind === 'create-branch' || (git.kind === 'pr-branch' && git.taskBranch !== undefined);
   const missingPushRemote =
     canPublish && remotesKnown && pushRemote === null && git.pushBranch === true;
+  const remotesLoading = !!projectId && !remotesKnown;
   // While remotes load, the push default is unsettled; wait unless the user turned publishing off.
-  const pushRemotePending =
-    canPublish && !remotesKnown && (git.pushBranch === true || !branchSelection.pushBranchChosen);
+  const publishingPreset =
+    presetId === 'pr-new-branch' ||
+    (presetId === 'new-worktree' && branchSelection.createBranchAndWorktree);
+  const pushRemotePending = remotesLoading && publishingPreset && branchSelection.pushBranch;
 
   const presetValid = useMemo((): boolean => {
     if (mode === 'existing') {
@@ -448,6 +467,9 @@ export function useWorkspaceConfig(opts: {
     isValid,
     missingBranch,
     missingPushRemote,
+    stalePushRemote,
+    remotesLoading,
+    pushRemotePending,
     branchConflict,
   };
 }

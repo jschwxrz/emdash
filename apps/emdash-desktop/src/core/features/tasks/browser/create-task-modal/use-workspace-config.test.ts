@@ -10,8 +10,9 @@ import type { WorkspaceConfigState } from '@core/features/tasks/api/browser/crea
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
 ).IS_REACT_ACT_ENVIRONMENT = true;
 
+const pushOnCreateMock = vi.hoisted(() => ({ current: true }));
 vi.mock('@core/features/settings/api/browser/use-app-settings-key', () => ({
-  useAppSettingsKey: () => ({ value: { pushOnCreate: true } }),
+  useAppSettingsKey: () => ({ value: { pushOnCreate: pushOnCreateMock.current } }),
 }));
 
 // The hook reads the resolved base and push remotes from the repository store;
@@ -23,6 +24,9 @@ const repositoryStoreMock = vi.hoisted(() => ({
   } as {
     baseRemote: { name: string; url: string } | null;
     pushRemote: { name: string; url: string } | null;
+    effectiveGitSettings?: {
+      pushRemote: { provenance: { kind: string; staleValue?: string } };
+    };
   } | null,
 }));
 
@@ -32,6 +36,7 @@ vi.mock('@core/features/source-control/api/browser/stores/source-control-selecto
   getGitRepositoryStore: () =>
     repositoryStoreMock.current && {
       ...repositoryStoreMock.current,
+      effectiveGitSettings: repositoryStoreMock.current.effectiveGitSettings,
       remotesObservation: { kind: remotesLoadedMock.current ? 'fresh' : 'unavailable' },
     },
 }));
@@ -145,6 +150,7 @@ describe('useWorkspaceConfig branch selection', () => {
     branchNameMock.current = 'generated-task-branch';
     workspaceOptionsMock.current = [];
     projectConfigMock.preservePatterns = ['.env'];
+    pushOnCreateMock.current = true;
     remotesLoadedMock.current = true;
     repositoryStoreMock.current = {
       baseRemote: { name: 'origin', url: 'https://github.com/acme/repo.git' },
@@ -247,12 +253,35 @@ describe('useWorkspaceConfig branch selection', () => {
     expect(latestState?.isValid).toBe(true);
   });
 
+  it('names a deleted pinned push remote and blocks until publishing is turned off', async () => {
+    repositoryStoreMock.current = {
+      baseRemote: { name: 'origin', url: 'https://github.com/acme/repo.git' },
+      pushRemote: null,
+      effectiveGitSettings: {
+        pushRemote: { provenance: { kind: 'broken-setting', staleValue: 'fork' } },
+      },
+    };
+    await renderProbe(undefined);
+
+    expect(latestState?.stalePushRemote).toBe('fork');
+    expect(latestState?.branchSelection.pushBranch).toBe(true);
+    expect(latestState?.branchSelection.hasPushRemote).toBe(true);
+    expect(latestState?.missingPushRemote).toBe(true);
+    expect(latestState?.isValid).toBe(false);
+
+    act(() => latestState?.branchSelection.setPushBranch(false));
+    expect(latestState?.missingPushRemote).toBe(false);
+    expect(latestState?.isValid).toBe(true);
+  });
+
   it('waits for the remote list before settling the push default', async () => {
     remotesLoadedMock.current = false;
     repositoryStoreMock.current = { baseRemote: null, pushRemote: null };
     await renderProbe(undefined);
 
-    expect(latestState?.branchSelection.pushBranch).toBe(false);
+    expect(latestState?.branchSelection.pushBranch).toBe(true);
+    expect(latestState?.remotesLoading).toBe(true);
+    expect(latestState?.pushRemotePending).toBe(true);
     expect(latestState?.missingPushRemote).toBe(false);
     expect(latestState?.isValid).toBe(false);
 
@@ -262,6 +291,42 @@ describe('useWorkspaceConfig branch selection', () => {
     await renderProbe(undefined);
     expect(latestState?.branchSelection.pushBranch).toBe(true);
     expect(latestState?.isValid).toBe(true);
+  });
+
+  it('keeps the publishing switch available after opting out while remotes load', async () => {
+    remotesLoadedMock.current = false;
+    repositoryStoreMock.current = { baseRemote: null, pushRemote: null };
+    await renderProbe(undefined);
+
+    act(() => latestState?.branchSelection.setPushBranch(false));
+
+    expect(latestState?.remotesLoading).toBe(true);
+    expect(latestState?.pushRemotePending).toBe(false);
+    expect(latestState?.branchSelection.pushBranch).toBe(false);
+    expect(latestState?.isValid).toBe(true);
+  });
+
+  it('does not wait for remotes when auto-push on create is off', async () => {
+    pushOnCreateMock.current = false;
+    remotesLoadedMock.current = false;
+    repositoryStoreMock.current = { baseRemote: null, pushRemote: null };
+    await renderProbe(undefined);
+
+    expect(latestState?.branchSelection.pushBranch).toBe(false);
+    expect(latestState?.remotesLoading).toBe(true);
+    expect(latestState?.pushRemotePending).toBe(false);
+    expect(latestState?.isValid).toBe(true);
+  });
+
+  it('reports pending remotes before the source branch resolves', async () => {
+    defaultBranch = undefined;
+    remotesLoadedMock.current = false;
+    repositoryStoreMock.current = { baseRemote: null, pushRemote: null };
+    await renderProbe(undefined);
+
+    expect(latestState?.missingBranch).toBe(true);
+    expect(latestState?.pushRemotePending).toBe(true);
+    expect(latestState?.isValid).toBe(false);
   });
 
   it('settles to a local branch once an empty remote list loads', async () => {

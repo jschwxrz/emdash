@@ -31,7 +31,13 @@ export const gitRepositoryContract = defineContract({
     mutations: {
       addRemote: mutation({
         input: z.object({ name: safeGitRevisionSchema, url: safeGitRemoteUrlSchema }),
-        data: z.void(),
+        data: z
+          .object({
+            remoteAdded: z.literal(true),
+            remoteListRefreshed: z.boolean(),
+            refreshError: z.string().optional(),
+          })
+          .optional(),
         error: gitCommandErrorSchema,
       }),
       removeRemote: mutation({
@@ -52,6 +58,11 @@ export const gitRepositoryContract = defineContract({
     // Null when neither the local symbolic ref nor `remote show` knows the
     // remote HEAD — the caller's resolver owns any further inference.
     data: z.object({ branch: z.string().nullable() }),
+    error: gitCommandErrorSchema,
+  }),
+  deletePrRef: fallible({
+    input: repositorySelectorSchema.extend({ prNumber: z.number().int().positive() }),
+    data: z.void(),
     error: gitCommandErrorSchema,
   }),
 

@@ -1,16 +1,26 @@
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { RepositoryIdentity } from '#runtimes/git/node/allocation/identity';
 import { bindGitDir } from '#runtimes/git/node/exec/git-exec';
 import { hostPath } from '#runtimes/git/node/testing/paths';
 import { createBoundExec } from '#services/exec/api';
 import { GitRepository } from './git-repository';
+import { deleteHiddenPrRef } from './ops/hidden-pr-ref';
 
 const execFileAsync = promisify(execFile);
+
+/** Git before 2.36 lacks `worktree list -z`, so a newline in a path cannot round-trip. */
+const gitListsNewlinePaths = (() => {
+  const [major = 0, minor = 0] = execFileSync('git', ['--version'], { encoding: 'utf8' })
+    .match(/(\d+)\.(\d+)/)
+    ?.slice(1)
+    .map(Number) ?? [0, 0];
+  return major > 2 || (major === 2 && minor >= 36);
+})();
 
 async function git(cwd: string, args: string[]): Promise<string> {
   const { stdout } = await execFileAsync('git', args, { cwd });
@@ -40,7 +50,11 @@ async function makeRepository() {
   } as RepositoryIdentity;
   const repository = new GitRepository({
     identity,
-    exec: bindGitDir(createBoundExec({ file: 'git', cwd: tmpdir() }), gitCommonDir),
+    exec: bindGitDir(
+      // LC_ALL=C keeps Git's diagnostics English, as in production, so a -z rejection is recognised.
+      createBoundExec({ file: 'git', cwd: tmpdir(), env: { ...process.env, LC_ALL: 'C' } }),
+      gitCommonDir
+    ),
   });
   const cleanup = async () => {
     await rm(repo, { recursive: true, force: true });
@@ -49,6 +63,44 @@ async function makeRepository() {
 }
 
 describe('GitRepository', () => {
+  it.each([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY])(
+    'rejects invalid hidden PR number %s',
+    async (prNumber) => {
+      const run = vi.fn();
+      const exec = { exec: run } as never;
+      await expect(deleteHiddenPrRef(exec, prNumber)).rejects.toThrow('Invalid hidden PR number');
+      expect(run).not.toHaveBeenCalled();
+    }
+  );
+
+  it('deletes a hidden PR ref directly with update-ref -d', async () => {
+    const run = vi.fn().mockResolvedValueOnce({ stdout: '', stderr: '' });
+    const exec = { exec: run } as never;
+    await expect(deleteHiddenPrRef(exec, 42)).resolves.toBeUndefined();
+    expect(run).toHaveBeenCalledExactlyOnceWith(['update-ref', '-d', 'refs/emdash/pr/42/head']);
+  });
+
+  it('deletes a hidden PR ref from a real repository idempotently', async () => {
+    const { repo, repository, cleanup } = await makeRepository();
+    try {
+      const head = (await git(repo, ['rev-parse', 'HEAD'])).trim();
+      await git(repo, ['update-ref', 'refs/emdash/pr/42/head', head]);
+      await expect(repository.deletePrRef(42)).resolves.toEqual({
+        success: true,
+        data: undefined,
+      });
+      await expect(
+        git(repo, ['rev-parse', '--verify', 'refs/emdash/pr/42/head'])
+      ).rejects.toThrow();
+      await expect(repository.deletePrRef(42)).resolves.toEqual({
+        success: true,
+        data: undefined,
+      });
+    } finally {
+      await cleanup();
+    }
+  });
+
   it.each([
     { name: 'GitHub default', sourceRef: undefined, remoteRef: 'refs/pull/42/head', isFork: false },
     {
@@ -338,6 +390,69 @@ describe('GitRepository', () => {
       await cleanup();
     }
   });
+
+  it('lists linked worktrees whose paths contain spaces and non-ASCII characters', async () => {
+    const { repo, repository, cleanup } = await makeRepository();
+    const worktreesRoot = await realpath(await mkdtemp(path.join(tmpdir(), 'emdash-worktrees-')));
+    const spaced = path.join(worktreesRoot, 'feature with spaces café');
+    const unicode = path.join(worktreesRoot, '作業 ツリー');
+    try {
+      await git(repo, ['worktree', 'add', '-q', '-b', 'feature/spaced', spaced, 'main']);
+      await git(repo, ['worktree', 'add', '-q', '-b', 'feature/unicode', unicode, 'main']);
+      await git(repo, ['worktree', 'lock', '--reason', 'offline drive', spaced]);
+
+      const worktrees = await repository.listWorktrees();
+      const find = (target: string) =>
+        worktrees.find(
+          (entry) => JSON.stringify(entry.worktreePath) === JSON.stringify(hostPath(target))
+        );
+
+      expect(worktrees).toHaveLength(3);
+      expect(find(repo)).toMatchObject({ isMain: true });
+      expect(find(repo)?.locked).toBeUndefined();
+      expect(find(await realpath(spaced))).toMatchObject({
+        isMain: false,
+        head: { kind: 'branch', ref: 'refs/heads/feature/spaced' },
+        locked: true,
+      });
+      expect(find(await realpath(unicode))).toMatchObject({
+        isMain: false,
+        head: { kind: 'branch', ref: 'refs/heads/feature/unicode' },
+      });
+      expect(find(await realpath(unicode))?.locked).toBeUndefined();
+    } finally {
+      await cleanup();
+      await rm(worktreesRoot, { recursive: true, force: true });
+    }
+  });
+
+  // A Windows filesystem cannot represent a newline in a path; the shared parser's
+  // unit tests cover that case from synthetic `-z` output.
+  it.skipIf(process.platform === 'win32' || !gitListsNewlinePaths)(
+    'lists a linked worktree whose path contains a newline',
+    async () => {
+      const { repo, repository, cleanup } = await makeRepository();
+      const worktreesRoot = await realpath(await mkdtemp(path.join(tmpdir(), 'emdash-newline-')));
+      const withNewline = path.join(worktreesRoot, 'line\nbreak');
+      try {
+        await git(repo, ['worktree', 'add', '-q', '-b', 'feature/newline', withNewline, 'main']);
+
+        const worktrees = await repository.listWorktrees();
+
+        const entry = worktrees.find(
+          (candidate) =>
+            JSON.stringify(candidate.worktreePath) === JSON.stringify(hostPath(withNewline))
+        );
+        expect(entry).toMatchObject({
+          isMain: false,
+          head: { kind: 'branch', ref: 'refs/heads/feature/newline' },
+        });
+      } finally {
+        await cleanup();
+        await rm(worktreesRoot, { recursive: true, force: true });
+      }
+    }
+  );
 
   it('exposes remote HEADs from local symbolic refs in the refs state', async () => {
     const { repo, repository, cleanup } = await makeRepository();
