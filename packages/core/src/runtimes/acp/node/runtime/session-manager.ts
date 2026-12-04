@@ -96,6 +96,9 @@ export function isAcpWakeFailure(error: unknown): error is AcpWakeFailure {
   );
 }
 
+/** How long a session ending after its process exited waits for an in-flight prompt to fail. */
+const UNSENT_SETTLE_MS = 500;
+
 type SuspendedIntentEntry = {
   unstarted: boolean;
   initialQueueConsumed: boolean;
@@ -167,6 +170,9 @@ export class SessionManager {
         this.router.register(processOwner, acpSessionId, conversationId),
       beginLoad: (processOwner, acpSessionId, conversationId) =>
         this.router.beginLoad(processOwner, acpSessionId, conversationId),
+      beginNew: (processOwner) => this.router.beginNew(processOwner),
+      childTranscriptRoute: (processOwner, conversationId, sessionId) =>
+        this.router.childTranscriptRoute(processOwner, conversationId, sessionId),
     });
     this.lifecycle = createSessionLifecycle({
       name: 'SessionManager',
@@ -424,6 +430,7 @@ export class SessionManager {
     if (!retained && !this.suspendedIntents.has(conversationId)) {
       return acpErr.conversationNotFound(conversationId);
     }
+    retained?.forgetReturnedPrompt(id); // a returned prompt the composer has taken back
     const record = this.readyRecord(conversationId);
     return record ? record.cell.removeQueuedPrompt(id) : ok();
   }
@@ -491,6 +498,18 @@ export class SessionManager {
   }
 
   async stop(conversationId: string, cause = 'user'): Promise<Result<void, never>> {
+    const ending = this.retained.get(conversationId);
+    const record = ending?.readyRecord();
+    if (ending && record && cause === 'process-exited') {
+      // The prompt in flight is known unsent only once its request fails: wait for the pipe to
+      // close (bounded), then return all of them at once and in order. One found later was in
+      // flight, so ahead of the others.
+      await record.cell.settleQueuedSend(UNSENT_SETTLE_MS);
+      const taken = record.cell.takeUnsentPrompts((late) =>
+        ending.returnPrompts(late, taken[0]?.id)
+      );
+      ending.returnPrompts(taken);
+    }
     await this.evict(conversationId, { cause, intent: 'suspend' });
     const entry = this.retained.get(conversationId);
     entry?.suspend();
@@ -673,20 +692,15 @@ export class SessionManager {
     const record = this.recordForCallbacks(conversationId);
     if (!record) return;
     this.lifecycle.recordOutput(conversationId);
+    // A conversation's session id is only what its own new or load gave it: an update on
+    // another id never re-points it (#3602).
     if (record.cell.acpSessionId !== params.sessionId) {
-      record.cell.setAcpSessionId(params.sessionId);
-      this.router.register(
-        routeOwnerId(connection.key, connection.generation),
-        params.sessionId,
-        conversationId
-      );
-      if (record.conversation.state === 'active') {
-        record.conversation.updateProviderSessionId(params.sessionId);
-        this.lifecycle.providerSessionId(conversationId, {
-          conversationId,
-          providerSessionId: params.sessionId,
-        });
-      }
+      this.deps.logger.warn('SessionManager: dropped update for another session', {
+        conversationId,
+        sessionId: params.sessionId,
+        processOwner: routeOwnerId(connection.key, connection.generation),
+      });
+      return;
     }
     record.cell.recordRaw({
       kind: 'session_update',
@@ -758,8 +772,8 @@ export class SessionManager {
         continue;
       }
       record.connectionLeaseState.release = false;
+      // Its `closed` effect ends the session (onRecordClosed → stop).
       record.cell.processClosed(exitCode);
-      void this.stop(record.input.conversationId, 'process-exited');
     }
   }
 
@@ -877,7 +891,7 @@ export class SessionManager {
           });
           // A load replays subagents before the conversation is active, when they read as
           // missing; views opened by then get their state now.
-          for (const sessionId of record.cell.subagents.sessionIds()) {
+          for (const sessionId of record.cell.subagents.observedSessionIds()) {
             this.publishSubagent(input.conversationId, sessionId);
           }
         },
@@ -1017,7 +1031,14 @@ export class SessionManager {
     const record = this.readyRecord(conversationId);
     if (!record || record.cell.sessionState.transcript === null) return undefined;
     const transcript = record.cell.subagents.get(sessionId);
-    if (!transcript) return undefined;
+    const info = record.cell.subagents.row(record.cell.transcript, sessionId);
+    if (!transcript) {
+      const config = record.cell.subagents.droppedConfig(sessionId);
+      // The child still belongs to this ready session; only its history is unavailable.
+      return config
+        ? { state: { ...closedSessionState, lifecycle: 'ready' }, config, info }
+        : undefined;
+    }
     const working = transcript.activeTurn !== null;
     return {
       state: {
@@ -1029,7 +1050,7 @@ export class SessionManager {
         isGenerating: working,
       },
       config: transcript.config,
-      info: record.cell.subagents.row(record.cell.transcript, sessionId),
+      info,
     };
   }
 

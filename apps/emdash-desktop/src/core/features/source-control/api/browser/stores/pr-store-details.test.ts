@@ -278,9 +278,30 @@ describe('PrStore missing review commits', () => {
         noTags: true,
       });
       expect(getChangedFiles).toHaveBeenCalledTimes(2);
-      expect(resource.data).toEqual(files);
+      expect(resource.data?.files).toEqual(files);
     }
   );
+
+  it('opens file diffs at the merge base the file list was diffed from, not the base tip', async () => {
+    const h = harness();
+    const pr = { ...h.pr, baseRefOid: 'base-tip', headRefOid: 'head', changedFiles: 1 };
+    const files = [{ path: 'f.txt', status: 'modified' }];
+    const getChangedFiles = vi
+      .fn()
+      .mockResolvedValue({ success: true, data: { files, mergeBase: 'fork-point' } });
+    mocks.sourceClient.mockResolvedValue({ checkout: { getChangedFiles } });
+    await h.store.getFiles(pr).load();
+    expect(getChangedFiles).toHaveBeenCalledWith(
+      expect.objectContaining({
+        target: {
+          kind: 'merge-base',
+          base: { kind: 'commit', sha: 'base-tip' },
+          head: { kind: 'commit', sha: 'head' },
+        },
+      })
+    );
+    expect(h.store.getFileDiffBaseOid(pr)).toBe('fork-point');
+  });
 
   it('fetches the PR head into a hidden ref at most once per PR head', async () => {
     const h = harness();
@@ -307,7 +328,7 @@ describe('PrStore missing review commits', () => {
       noTags: true,
     });
     expect(getChangedFiles).toHaveBeenCalledTimes(3);
-    expect(resource.data).toEqual([]);
+    expect(resource.data?.files).toEqual([]);
   });
 
   it('deletes the hidden ref when a fetch completes after the PR turned merged, and catches rejections', async () => {
@@ -435,6 +456,106 @@ describe('PrStore missing review commits', () => {
     expect(resource.data).toBeNull();
   });
 
+  it.each([
+    ['the remote fetch', false],
+    ['the PR-ref fetch', true],
+  ])(
+    'keeps the error and Retry after %s rejects until a retry loads',
+    async (_, rejectRefFetch) => {
+      const h = harness();
+      const disconnected = new Error('Wire transport disconnected');
+      h.gitRepository.fetchRemote.mockImplementation(async (_account, options) => {
+        if (Boolean(options?.refspec) === rejectRefFetch) throw disconnected;
+        return { success: true, data: undefined };
+      });
+      const files = [{ path: 'review.txt', status: 'modified' }];
+      const getChangedFiles = vi
+        .fn()
+        .mockResolvedValue({ success: false, error: { type: 'missing-commit' } });
+      mocks.sourceClient.mockResolvedValue({ checkout: { getChangedFiles } });
+      const pr = missingHeadPr(h);
+      const resource = h.store.getFiles(pr);
+      await resource.load();
+      expect(resource.error).toBe('Wire transport disconnected');
+      const fetches = h.gitRepository.fetchRemote.mock.calls.length;
+
+      // The next poll or ref change reloads without fetching again.
+      await resource.load();
+      expect(resource.error).toBe('Wire transport disconnected');
+      expect(resource.data).toBeNull();
+      expect(h.gitRepository.fetchRemote).toHaveBeenCalledTimes(fetches);
+
+      h.gitRepository.fetchRemote.mockResolvedValue({ success: true, data: undefined });
+      getChangedFiles.mockResolvedValue({ success: true, data: { files } });
+      h.store.retryFiles(pr);
+      await vi.waitFor(() => expect(resource.data?.files).toEqual(files));
+      expect(resource.error).toBeUndefined();
+    }
+  );
+
+  it.each([
+    ['an empty error', new Error(''), 'github', 'pull request'],
+    ['an empty string', '', 'github', 'pull request'],
+    ['an empty error for a GitLab merge request', new Error(''), 'gitlab', 'merge request'],
+  ])(
+    'keeps an error and Retry when a fetch rejects with %s',
+    async (_, rejection, provider, kind) => {
+      const h = harness();
+      h.gitRepository.fetchRemote.mockRejectedValue(rejection);
+      mocks.sourceClient.mockResolvedValue({
+        checkout: {
+          getChangedFiles: vi
+            .fn()
+            .mockResolvedValue({ success: false, error: { type: 'missing-commit' } }),
+        },
+      });
+      const resource = h.store.getFiles({ ...missingHeadPr(h), provider } as PullRequest);
+      await resource.load();
+      expect(resource.error).toBe(`Could not fetch the ${kind} files.`);
+      await resource.load();
+      expect(resource.error).toBe(`Could not fetch the ${kind} files.`);
+    }
+  );
+
+  it('keeps the error and Retry after re-reading the range rejects', async () => {
+    const h = harness();
+    const getChangedFiles = vi
+      .fn()
+      .mockResolvedValueOnce({ success: false, error: { type: 'missing-commit' } })
+      .mockRejectedValueOnce(new Error('Wire transport disconnected'))
+      .mockResolvedValue({ success: false, error: { type: 'missing-commit' } });
+    mocks.sourceClient.mockResolvedValue({ checkout: { getChangedFiles } });
+    const resource = h.store.getFiles(missingHeadPr(h));
+    await resource.load();
+    expect(resource.error).toBe('Wire transport disconnected');
+    await resource.load();
+    expect(resource.error).toBe('Wire transport disconnected');
+    expect(h.gitRepository.fetchRemote).toHaveBeenCalledTimes(2);
+  });
+
+  it('forgets a failed fetch once the files load, and fetches again when commits go missing later', async () => {
+    const h = harness();
+    h.gitRepository.fetchRemote.mockRejectedValueOnce(new Error('Wire transport disconnected'));
+    const files = [{ path: 'review.txt', status: 'modified' }];
+    const getChangedFiles = vi
+      .fn()
+      .mockResolvedValueOnce({ success: false, error: { type: 'missing-commit' } })
+      // The commits arrive another way, then go missing again.
+      .mockResolvedValueOnce({ success: true, data: { files } })
+      .mockResolvedValue({ success: false, error: { type: 'missing-commit' } });
+    mocks.sourceClient.mockResolvedValue({ checkout: { getChangedFiles } });
+    const resource = h.store.getFiles(missingHeadPr(h));
+    await resource.load();
+    expect(resource.error).toBe('Wire transport disconnected');
+    await resource.load();
+    expect(resource.data?.files).toEqual(files);
+    expect(resource.error).toBeUndefined();
+
+    await resource.load();
+    expect(resource.error).toBeUndefined();
+    expect(h.gitRepository.fetchRemote).toHaveBeenCalledTimes(3);
+  });
+
   it('fetches the PR ref again when the user retries after a failed fetch', async () => {
     const h = harness();
     h.gitRepository.fetchRemote
@@ -458,7 +579,7 @@ describe('PrStore missing review commits', () => {
     expect(resource.error).toBeDefined();
 
     h.store.retryFiles(pr);
-    await vi.waitFor(() => expect(resource.data).toEqual(files));
+    await vi.waitFor(() => expect(resource.data?.files).toEqual(files));
     expect(resource.error).toBeUndefined();
     expect(h.gitRepository.fetchRemote).toHaveBeenCalledTimes(4);
     expect(h.gitRepository.fetchRemote).toHaveBeenNthCalledWith(4, ...prRefFetch);
@@ -512,7 +633,7 @@ describe('PrStore missing review commits', () => {
     const pushed = h.store.getFiles({ ...pr, headRefOid: 'head-2' });
     await pushed.load();
     expect(prRefFetches(h)).toHaveLength(2);
-    expect(pushed.data).toEqual(files);
+    expect(pushed.data?.files).toEqual(files);
   });
 
   it('fetches a GitHub fork PR head from the base remote', async () => {
@@ -530,7 +651,7 @@ describe('PrStore missing review commits', () => {
     await resource.load();
     expect(h.gitRepository.fetchRemote).toHaveBeenCalledTimes(2);
     expect(h.gitRepository.fetchRemote).toHaveBeenNthCalledWith(2, ...prRefFetch);
-    expect(resource.data).toEqual(files);
+    expect(resource.data?.files).toEqual(files);
   });
 
   it('does not fetch the PR ref when fetching the base remote fails', async () => {
@@ -663,7 +784,7 @@ describe('PrStore missing review commits', () => {
 
     h.association.setAssociation([{ ...h.pr }], { kind: 'unknown' });
     expect(h.store.getFiles(pr)).toBe(resource);
-    expect(resource.data).toEqual(files);
+    expect(resource.data?.files).toEqual(files);
     expect(getChangedFiles).toHaveBeenCalledTimes(loads);
   });
 
@@ -699,6 +820,6 @@ describe('PrStore missing review commits', () => {
       changedFiles: 1,
     });
     await resource.load();
-    expect(resource.data).toEqual(files);
+    expect(resource.data?.files).toEqual(files);
   });
 });

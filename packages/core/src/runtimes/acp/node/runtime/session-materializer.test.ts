@@ -29,6 +29,68 @@ describe('SessionMaterializer', () => {
     expect(setup.release).toHaveBeenCalledOnce();
   });
 
+  it("reads the session's MCP servers under the session env", async () => {
+    const h = makeAcpHarness();
+    h.agent.loadSession.mockResolvedValueOnce({});
+    const readMcpServers = vi.spyOn(h.deps.agentHost, 'readMcpServers');
+    const env = { CLAUDE_CONFIG_DIR: '/tmp/claude-alt' };
+    const setup = materializerHarness(h, {}, { env });
+
+    const result = await setup.materializer.materialize(
+      setup.entry,
+      setup.entry.descriptor,
+      1,
+      setup.scope,
+      setup.controller.signal
+    );
+
+    expect(result.success).toBe(true);
+    expect(readMcpServers).toHaveBeenCalledWith(setup.entry.descriptor.providerId, env);
+    await setup.scope.dispose();
+  });
+
+  it("keeps the agent's explanation of a failed load, such as an invalid settings file", async () => {
+    const h = makeAcpHarness();
+    const secret = `ghp_${'a'.repeat(36)}`;
+    const explanation =
+      'Internal error: Claude Code skipped the invalid settings file /home/u/.claude/settings.json ' +
+      '(Invalid or malformed JSON), so its permission rules, sandbox settings and hooks would not ' +
+      'apply. Fix the file and start the session again.';
+    h.agent.loadSession
+      .mockRejectedValueOnce(
+        Object.assign(new Error(explanation), {
+          code: -32603,
+          data: { settingsErrors: [{ file: '/home/u/.claude/settings.json' }] },
+        })
+      )
+      .mockRejectedValueOnce(new Error(`failed with ${secret}`));
+    const setup = materializerHarness(h);
+    const materialize = () =>
+      setup.materializer.materialize(
+        setup.entry,
+        setup.entry.descriptor,
+        1,
+        setup.scope,
+        setup.controller.signal
+      );
+    try {
+      expect(await materialize()).toEqual({
+        success: false,
+        error: {
+          type: 'invalid_state',
+          message: `Could not restore this conversation. Its saved session has been preserved. ${explanation} Retry loading it.`,
+        },
+      });
+      const redacted = await materialize();
+      expect(JSON.stringify(redacted)).toContain('failed with');
+      expect(JSON.stringify(redacted)).not.toContain(secret);
+      expect(h.agent.newSession).not.toHaveBeenCalled();
+      expect(setup.entry.descriptor.sessionId).toBe('retained-session');
+    } finally {
+      await setup.scope.dispose();
+    }
+  });
+
   it('fails a new session that the agent gave a subagent session id', async () => {
     const h = makeAcpHarness();
     const setup = materializerHarness(h, {}, { sessionId: undefined });
@@ -284,6 +346,13 @@ function materializerHarness(
         if (index >= 0) loading.splice(index, 1);
       };
     },
+    beginNew: (processOwner) => ({
+      claim: (sessionId, conversationId) => {
+        routes.push({ processOwner, sessionId, conversationId });
+        return !refusedSessionIds.has(sessionId);
+      },
+      end: () => {},
+    }),
   };
   const materializer = new SessionMaterializer(
     {

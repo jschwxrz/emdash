@@ -50,6 +50,15 @@ const MAX_FALLBACK_RECORDS = 64;
 /** An attempted network fetch for a PR's commits; `error` is set when it failed. */
 type PrFilesFallback = { error: string | null };
 
+/**
+ * A PR's changed files and the merge base they were diffed from, where each file's diff starts
+ * (as on the forge). `mergeBase` is null when there are no files, or when an older git runtime
+ * did not report it.
+ */
+export type PrFiles = { files: GitChange[]; mergeBase: string | null };
+
+const NO_FILES: PrFiles = { files: [], mergeBase: null };
+
 function prFilesKey(pr: PullRequest): string {
   return `${pr.url}\0${pr.baseRefOid}\0${pr.headRefOid}`;
 }
@@ -61,7 +70,7 @@ export class PrStore {
   private readonly _scope = createScope({ label: 'pr-store' });
   private _detailsScope: Scope | null = null;
   /** File lists by PR url and commit ids, least recently used first. */
-  private readonly _prFiles = new Map<string, { url: string; resource: Resource<GitChange[]> }>();
+  private readonly _prFiles = new Map<string, { url: string; resource: Resource<PrFiles> }>();
   /**
    * Network fetches already made, by PR url and commit ids. Kept apart from the file
    * lists so evicting or recreating a list never re-arms the fetch; only retryFiles()
@@ -244,7 +253,7 @@ export class PrStore {
     return { success: true };
   }
 
-  getFiles(pr: PullRequest): Resource<GitChange[]> {
+  getFiles(pr: PullRequest): Resource<PrFiles> {
     const key = prFilesKey(pr);
     const existing = this._prFiles.get(key);
     if (existing) {
@@ -264,7 +273,7 @@ export class PrStore {
       entry.resource.dispose();
       this._prFiles.delete(staleKey);
     }
-    const resource = new Resource<GitChange[]>(
+    const resource = new Resource<PrFiles>(
       () => this._fetchPrFiles(pr, key),
       [
         { kind: 'poll', intervalMs: 60_000, pauseWhenHidden: true, demandGated: true },
@@ -289,6 +298,15 @@ export class PrStore {
     this._prFiles.set(key, { url: pr.url, resource });
     resource.start();
     return resource;
+  }
+
+  /**
+   * The commit each of the PR's file diffs starts from: the merge base its file list was diffed
+   * from, so base-branch changes made after the PR branch was cut are not shown as PR changes.
+   * Falls back to the base tip only when the git runtime did not report a merge base.
+   */
+  getFileDiffBaseOid(pr: PullRequest): string {
+    return this.getFiles(pr).data?.mergeBase ?? pr.baseRefOid;
   }
 
   /** Allow one more network fetch for a PR whose files could not be loaded, and reload. */
@@ -394,12 +412,12 @@ export class PrStore {
     this._prFilesFallbacks.clear();
   }
 
-  private async _fetchPrFiles(pr: PullRequest, key: string): Promise<GitChange[]> {
+  private async _fetchPrFiles(pr: PullRequest, key: string): Promise<PrFiles> {
     const baseRef = commitRef(pr.baseRefOid);
     const headRef = commitRef(pr.headRefOid);
     const range = mergeBaseRange(baseRef, headRef);
 
-    const tryRange = async (): Promise<GitChange[] | null> => {
+    const tryRange = async (): Promise<PrFiles | null> => {
       const client = await getSourceControlClient();
       const result = await client.checkout.getChangedFiles({
         ...checkoutSelector(this.workspaceId),
@@ -416,42 +434,57 @@ export class PrStore {
       ) {
         return null;
       }
-      return changes;
+      return { files: changes, mergeBase: result.data.mergeBase ?? null };
     };
 
     const first = await tryRange();
-    if (first) return first;
+    if (first) {
+      // The commits are here now: a failure recorded earlier no longer applies.
+      this._prFilesFallbacks.delete(key);
+      return first;
+    }
 
     // Without a base remote there is nothing to fetch the PR from — an
     // honest skip instead of a fabricated remote name.
     const baseRemote = this.gitRepositoryStore.baseRemote;
-    if (baseRemote === null) return [];
+    if (baseRemote === null) return NO_FILES;
     // One automatic network fetch per PR url and commit ids: later reloads only
     // re-read local git, so a fetch that keeps failing cannot loop.
     const attempted = this._prFilesFallbacks.get(key);
     if (attempted) {
       if (attempted.error !== null) throw new Error(attempted.error);
-      return [];
+      return NO_FILES;
     }
     const fallback: PrFilesFallback = { error: null };
     this._recordFallback(key, fallback);
+    const kind = pr.provider === 'gitlab' ? 'merge request' : 'pull request';
+    // A rejection (a lost connection, a host error) is a failure too: record it, so
+    // later reloads keep the error and Retry instead of showing an empty list.
+    const recordRejection = (error: unknown): never => {
+      const message = (error instanceof Error ? error.message : String(error)).trim();
+      // An empty message would hide the error and its Retry.
+      fallback.error = message || `Could not fetch the ${kind} files.`;
+      throw new Error(fallback.error, { cause: error });
+    };
 
     const prNumber = getPrNumber(pr);
-    let fetched = await this.gitRepositoryStore.fetchRemote();
+    let fetched = await this.gitRepositoryStore.fetchRemote().catch(recordRejection);
     let fetchedHiddenRef = false;
     if (fetched.success && prNumber !== null && prNumber > 0) {
       // The forge's PR ref lives on the base remote for fork PRs too. Fetch it into a
       // ref nobody checks out: git refuses to fetch into a checked-out branch, and a
       // local branch named after the PR head may be the user's own. `+` forces only
       // that ref; --no-tags keeps the fetch from creating or moving local tags.
-      fetched = await this.gitRepositoryStore.fetchRemote(undefined, {
-        refspec: `+${prHeadRef(prNumber, pr.provider)}:refs/emdash/pr/${prNumber}/head`,
-        noTags: true,
-      });
+      fetched = await this.gitRepositoryStore
+        .fetchRemote(undefined, {
+          refspec: `+${prHeadRef(prNumber, pr.provider)}:refs/emdash/pr/${prNumber}/head`,
+          noTags: true,
+        })
+        .catch(recordRejection);
       fetchedHiddenRef = fetched.success;
     }
 
-    const retry = await tryRange();
+    const retry = await tryRange().catch(recordRejection);
     if (fetchedHiddenRef && prNumber !== null && prNumber > 0) {
       const currentPr = this.pullRequests.find((candidate) => candidate.url === pr.url);
       if (!currentPr || currentPr.status === 'merged' || currentPr.status === 'closed') {
@@ -461,11 +494,10 @@ export class PrStore {
     }
     if (retry) return retry;
     if (!fetched.success) {
-      const kind = pr.provider === 'gitlab' ? 'merge request' : 'pull request';
       fallback.error = `Could not fetch the ${kind}: ${formatFetchErrorDetail(fetched.error)}`;
       throw new Error(fallback.error);
     }
-    return [];
+    return NO_FILES;
   }
 
   private _recordFallback(key: string, fallback: PrFilesFallback): void {

@@ -27,6 +27,9 @@ export class AcpSubagentStore {
   loading = true;
   /** The runtime has no transcript for this subagent (yet, or any more). */
   unavailable = false;
+  historyDropped = false;
+  /** Mirrors whether the transcript shows no turns, which MobX cannot observe directly. */
+  empty = true;
   /** The subagent's own config: its model and thinking level. */
   config: SessionConfigState | null = null;
   /** Its row in the transcript that announced it: title, run state, start and end. */
@@ -52,6 +55,8 @@ export class AcpSubagentStore {
     makeObservable(this, {
       loading: observable,
       unavailable: observable,
+      historyDropped: observable,
+      empty: observable,
       config: observable.ref,
       info: observable.ref,
       retry: action,
@@ -66,7 +71,7 @@ export class AcpSubagentStore {
   }
 
   retry(): void {
-    if (this.disposed) return;
+    if (this.disposed || this.historyDropped) return;
     this.loading = true;
     this.unavailable = false;
     if (!this.started || this.feeds.length === 0) {
@@ -124,8 +129,23 @@ export class AcpSubagentStore {
       this.feeds = [state, config, info];
       this.scope.add(config.onChange((next) => runInAction(() => (this.config = next))));
       this.scope.add(info.onChange((next) => runInAction(() => (this.info = next))));
-      // The first state means the runtime knows this subagent; its history may exist now.
-      this.scope.add(state.onChange(() => this.unavailable && void this.refresh()));
+      this.scope.add(
+        state.onChange((next) => {
+          runInAction(() => this.syncEmpty());
+          if (next.lifecycle !== 'ready') return;
+          const dropped = next.transcript === null;
+          runInAction(() => {
+            if (dropped) {
+              if (!this.historyDropped) this.chatState.transcript.reset();
+              this.syncEmpty();
+              this.loading = false;
+              this.unavailable = true;
+            }
+            this.historyDropped = dropped;
+          });
+          if (!dropped && next.transcript && this.unavailable) void this.refresh();
+        })
+      );
       await this.refresh();
     } catch (error) {
       if (this.disposed) return;
@@ -179,7 +199,7 @@ export class AcpSubagentStore {
       subagentSessionId: this.sessionId,
       limit: 500,
     });
-    if (this.disposed) return;
+    if (this.disposed || this.historyDropped) return;
     runInAction(() => {
       this.loading = false;
       if (!page.success || page.data.kind === 'unavailable') {
@@ -188,6 +208,12 @@ export class AcpSubagentStore {
       }
       this.unavailable = false;
       this.chatState.transcript.applyPage(page.data);
+      this.syncEmpty();
     });
+  }
+
+  private syncEmpty(): void {
+    const transcript = this.chatState.transcript.state;
+    this.empty = transcript.displayTurns.length === 0 && transcript.activeTurnSnapshot === null;
   }
 }

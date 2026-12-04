@@ -15,6 +15,7 @@ const ports = vi.hoisted(() => ({
   cancel: vi.fn(async () => {}),
   open: vi.fn(),
   drop: vi.fn(),
+  resetAutomaticStarts: vi.fn(),
   probe: vi.fn(async () => ({ platform: 'posix', home: '/home/test' })),
   install: vi.fn(async (_options: { signal?: AbortSignal }) => {}),
   installedVersion: vi.fn(async () => '1.0.0'),
@@ -47,6 +48,7 @@ vi.mock('./workspace-server/provision/provisioner', async (importOriginal) => ({
     ensure = ports.prepare;
     cancel = ports.cancel;
     drop = ports.drop;
+    resetAutomaticStarts = ports.resetAutomaticStarts;
   },
 }));
 vi.mock('./workspace-server/connect/ssh-streamlocal-transport', () => ({
@@ -206,6 +208,21 @@ describe('Hosts production supervisor ownership', () => {
       type: 'host-unavailable',
     });
   });
+
+  // 71c2e2cb00: hosts that were already connected when the host attachment registry started
+  // were never attached. The registry attaches on onReady, so readiness must reach an observer
+  // whether it subscribes before or after the host became ready.
+  it.each(['observer first', 'host ready first'] as const)(
+    'reports a ready SSH host to readiness observers (%s)',
+    async (order) => {
+      const ready = vi.fn();
+      if (order === 'observer first') fixture.service.onReady(ready);
+      fixture.service.lease('ssh-1', fixture.scope);
+      const attachment = await fixture.host().runtime.client();
+      if (order === 'host ready first') fixture.service.onReady(ready);
+      expect(ready).toHaveBeenCalledExactlyOnceWith('ssh-1', attachment);
+    }
+  );
 
   it('initializes the physical candidate before publishing readiness', async () => {
     const release = fixture.peer.stallInitialize();

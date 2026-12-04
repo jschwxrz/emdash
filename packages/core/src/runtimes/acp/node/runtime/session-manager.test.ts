@@ -12,7 +12,7 @@ import {
   makeAcpHarness,
   makeStartInput,
 } from '#runtimes/acp/node/acp-test-support';
-import { emptyRetainedPresentation } from '#runtimes/acp/node/state/live-models';
+import { emptyRetainedPresentation, subagentModelKey } from '#runtimes/acp/node/state/live-models';
 import { createRecordingConversationLifecycleReporter } from '#services/conversation-reports/node/testing';
 import { createMemorySessionIntentStore } from '#services/session-intents/api';
 import {
@@ -1827,7 +1827,7 @@ describe('AcpRuntime conversation lifecycle reports', () => {
       await rt.dispose();
     }
   });
-  it('reports the rebound provider session id when updates arrive under a new id', async () => {
+  it('keeps the loaded provider session id when a load sees updates under another id', async () => {
     const reports = createRecordingConversationLifecycleReporter();
     const h = makeAcpHarness({ conversationReports: reports });
     const rt = new AcpRuntime(h.deps);
@@ -1852,11 +1852,13 @@ describe('AcpRuntime conversation lifecycle reports', () => {
       'resume'
     );
 
+    // ACP replays a load on the requested id. Another id may be another conversation's new
+    // session on the same process (#3602), so it is dropped, never adopted.
     expect(reports.providerIds).toEqual([]);
     expect(reports.started).toEqual([
       {
         conversationId: 'conv-rebind',
-        providerSessionId: 'session-rebound',
+        providerSessionId: 'session-old',
         resumeOutcome: 'loaded',
       },
     ]);
@@ -3140,6 +3142,86 @@ describe('provider-native option persistence', () => {
       await second.sent;
 
       expect(cancelled()).toEqual(['session-1', 'child-stuck', 'session-1', 'child-2']);
+      await rt.dispose();
+    });
+
+    it('evicts settled child history at the default cap and can still stop a resumed child', async () => {
+      const conversationId = 'conv-subagent-history-cap';
+      const { rt, client, cancelled } = await enrichedRuntime(conversationId);
+      const history = (id: string) => rt.loadHistory(conversationId, undefined, undefined, id);
+      const model = rt.subagentLiveHost().models(subagentModelKey(conversationId, 'child-0'));
+      for (let i = 0; i <= 256; i++) {
+        const id = `child-${i}`;
+        await client.sessionUpdate(subagent(id));
+        await client.sessionUpdate(parentMessage(id, `run-${i}`));
+        if (i === 0) {
+          await client.sessionUpdate({
+            sessionId: id,
+            update: {
+              sessionUpdate: 'config_option_update',
+              configOptions: [
+                {
+                  id: 'model',
+                  name: 'Model',
+                  category: 'model',
+                  type: 'select',
+                  currentValue: 'haiku',
+                  options: [{ value: 'haiku', name: 'Haiku' }],
+                },
+              ],
+            },
+          });
+        }
+        await client.sessionUpdate(subagent(id, { state: 'idle', stopReason: 'end_turn' }));
+      }
+      expect(await history('child-0')).toMatchObject({ data: { kind: 'unavailable' } });
+      expect(await history('child-1')).toMatchObject({ data: { kind: 'available' } });
+      expect(peek(model.state)).toMatchObject({ lifecycle: 'ready', transcript: null });
+      expect(peek(model.config)?.options?.[0]).toMatchObject({ currentValue: 'haiku' });
+      expect(peek(model.info)).toMatchObject({ state: 'idle', outcome: 'completed' });
+
+      await client.sessionUpdate(parentMessage('child-0', 'resume'));
+      expect(peek(model.state)?.transcript?.activeTurn).toBeDefined();
+      expect(peek(model.config)?.options?.[0]).toMatchObject({ currentValue: 'haiku' });
+      await client.sessionUpdate(subagent('child-0'));
+      await rt.cancelTurn(conversationId);
+      expect(cancelled()).toContain('child-0');
+      expect(await history('child-0')).toMatchObject({
+        data: {
+          kind: 'available',
+          turns: [{ items: [expect.objectContaining({ text: 'prompt' })] }],
+        },
+      });
+      await rt.dispose();
+    });
+
+    it('keeps an evicted child’s tab on the dropped notice when a late title arrives', async () => {
+      const conversationId = 'conv-subagent-late-title';
+      const { rt, client } = await enrichedRuntime(conversationId);
+      const history = (id: string) => rt.loadHistory(conversationId, undefined, undefined, id);
+      const models = (id: string) =>
+        rt.subagentLiveHost().models(subagentModelKey(conversationId, id));
+      // The oldest child is still running while the next 256 run and settle.
+      await client.sessionUpdate(subagent('child-0'));
+      await client.sessionUpdate(parentMessage('child-0', 'run-0'));
+      for (let i = 1; i <= 257; i++) {
+        const id = `child-${i}`;
+        await client.sessionUpdate(subagent(id));
+        await client.sessionUpdate(parentMessage(id, `run-${i}`));
+        await client.sessionUpdate(subagent(id, { state: 'idle', stopReason: 'end_turn' }));
+      }
+      await client.sessionUpdate(subagent('child-0', { state: 'idle', stopReason: 'end_turn' }));
+      const evicted = models('child-1');
+      expect(peek(evicted.state)).toMatchObject({ lifecycle: 'ready', transcript: null });
+
+      await client.sessionUpdate({
+        sessionId: 'child-1',
+        update: { sessionUpdate: 'session_info_update', title: 'Late title' },
+      });
+      expect(peek(evicted.state)).toMatchObject({ lifecycle: 'ready', transcript: null });
+      expect(await history('child-1')).toMatchObject({ data: { kind: 'unavailable' } });
+      expect(await history('child-0')).toMatchObject({ data: { kind: 'available' } });
+      expect(peek(models('child-0').state)?.transcript).not.toBeNull();
       await rt.dispose();
     });
   });

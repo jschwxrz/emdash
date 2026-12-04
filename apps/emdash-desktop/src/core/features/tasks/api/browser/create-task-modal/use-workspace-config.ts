@@ -177,6 +177,18 @@ export function useWorkspaceConfig(opts: {
   taskName: string;
   linkedIssue: LinkedIssue | null;
   createBranchAndWorktreeDefault?: boolean;
+  /**
+   * The caller does not use the generated branch name (automations name the
+   * branch when they run), so a project prefix that is still loading does not
+   * block it.
+   */
+  branchNameUnused?: boolean;
+  /**
+   * A branch the caller already stores a checkout of (an automation saved with it).
+   * A worktree for it is reported in `branchConflict` but does not make the form
+   * invalid: refusing it would only block saving the caller's other fields.
+   */
+  storedCheckoutBranch?: string;
   resetKey?: unknown;
   initial?: WorkspaceConfigInitial;
 }): WorkspaceConfigState {
@@ -191,6 +203,8 @@ export function useWorkspaceConfig(opts: {
     taskName,
     linkedIssue,
     createBranchAndWorktreeDefault = true,
+    branchNameUnused = false,
+    storedCheckoutBranch,
     resetKey,
     initial,
   } = opts;
@@ -293,7 +307,10 @@ export function useWorkspaceConfig(opts: {
     linkedIssue,
     projectId,
     resetKey,
+    unused: branchNameUnused,
   });
+
+  const branchPrefixPending = !branchNameUnused && branchNameState.branchPrefixPending;
 
   // ── Resolved config ──────────────────────────────────────────────────────
 
@@ -420,20 +437,28 @@ export function useWorkspaceConfig(opts: {
     if (presetId === 'checkout-pr' || presetId === 'pr-new-branch') {
       if (!pr) return false;
       if (presetId === 'pr-new-branch') {
-        return branchNameState.branchName.trim().length > 0 && !branchNameState.branchAlreadyExists;
+        return (
+          branchNameState.branchName.trim().length > 0 &&
+          !branchNameState.branchAlreadyExists &&
+          !branchPrefixPending
+        );
       }
       return true;
     }
 
     // new-worktree — checkout existing branch
     if (!branchSelection.createBranchAndWorktree) {
-      return branchSelection.selectedBranch !== undefined && !branchConflict;
+      return (
+        branchSelection.selectedBranch !== undefined &&
+        (!branchConflict || branchSelection.selectedBranch.branch === storedCheckoutBranch)
+      );
     }
 
     // new-worktree — create new branch
     return (
       branchNameState.branchName.trim().length > 0 &&
       !branchNameState.branchAlreadyExists &&
+      !branchPrefixPending &&
       branchSelection.selectedBranch !== undefined
     );
   }, [
@@ -445,9 +470,11 @@ export function useWorkspaceConfig(opts: {
     workspaceOptions,
     branchNameState.branchName,
     branchNameState.branchAlreadyExists,
+    branchPrefixPending,
     branchSelection.selectedBranch,
     branchSelection.createBranchAndWorktree,
     branchConflict,
+    storedCheckoutBranch,
   ]);
   const isValid = presetValid && !missingPushRemote && !pushRemotePending;
 

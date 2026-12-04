@@ -30,6 +30,25 @@ function unrolledPlus(plain: string, special: string): string {
   return String.raw`(?=${plain}|${special})${unrolled(plain, special)}`;
 }
 
+/**
+ * Where a key or token may start: a word boundary (`WORD_START`, which marks the place in each
+ * pattern), or just after a JSON escape of whitespace (`\n`, `\r`, `\t`, `\f`, `\b`, or `\u00XX` for
+ * a whitespace character), which `\b` does not see as one. Checking for the escape slows every
+ * pattern, so the patterns check for it only on text where an escape is followed by a name.
+ */
+const WORD_START = String.raw`\b(?:)`;
+const ESCAPED_SPACE = String.raw`\\(?:[bfnrt]|u00(?:0[89a-dA-D]|20|[aA]0|85))`;
+const KEY_START = String.raw`(?:\b|(?<=${ESCAPED_SPACE}))`;
+const ESCAPED_SPACE_END = new RegExp(`${ESCAPED_SPACE}$`);
+const afterEscapedSpace = (pattern: RegExp): RegExp =>
+  new RegExp(pattern.source.replaceAll(WORD_START, KEY_START), pattern.flags);
+
+/** Whether a key or token starting at `index` starts where `KEY_START` matches. */
+function isKeyStart(value: string, index: number): boolean {
+  if (index === 0 || !isWordCode(value.charCodeAt(index - 1))) return true;
+  return ESCAPED_SPACE_END.test(value.slice(Math.max(0, index - 6), index));
+}
+
 const SECRET_KEY_NAMES =
   'authorization|api[_-]?key|token|password|passphrase|secret|access[_-]?token|refresh[_-]?token|client[_-]?secret';
 
@@ -83,7 +102,10 @@ export function credentialField(name: string): false | 'credential' | 'container
  * lookbehind runs only where such a header starts; its indentation is bounded too. Run at every
  * position with an unbounded `[ \t]+`, it rescanned a whole run of blanks from each position.
  */
-const HEADER_POSITION = String.raw`\b(?=(?:${CREDENTIAL_HEADER_FAMILY})[ \t]*:)(?<=(?:^|[\r\n"']|\\n)(?:[ \t]{1,64}|[^\s\\"'=]{1,40}[ \t]{1,64})?)`;
+/** A space or tab, raw or as any JSON escape. */
+const ESCAPED_BLANK = String.raw`\\+(?:t|u00(?:09|20))`;
+const INDENT = String.raw`(?:[ \t]|${ESCAPED_BLANK})`;
+const HEADER_POSITION = String.raw`${WORD_START}(?=(?:${CREDENTIAL_HEADER_FAMILY})[ \t]*:)(?<=(?:^|[\r\n\v\f"']|\\+[nrf]|\\u000[a-dA-D])(?:${INDENT}{1,64}|[^\s\\"'=]{1,40}${INDENT}{1,64})?)`;
 
 /**
  * The value of a credential header, up to the end of its line. Redaction runs on raw text and on
@@ -182,7 +204,7 @@ const AUTH_PARAM_CONTINUATION = new RegExp(
 function credentialHeader(position: string, names: string, stopChars = ''): Redaction {
   return [
     new RegExp(
-      String.raw`${position}\b(${names})([ \t]*:[ \t]*)${credentialHeaderValue(stopChars)}(?<continuation>(?:${CONTINUATION_LEAD}${AUTH_PARAM_LINE})*)`,
+      String.raw`${position}${WORD_START}(${names})([ \t]*:[ \t]*)${credentialHeaderValue(stopChars)}(?<continuation>(?:${CONTINUATION_LEAD}${AUTH_PARAM_LINE})*)`,
       'gi'
     ),
     (...args: unknown[]) => {
@@ -214,15 +236,49 @@ function pemLabelEnd(value: string, start: number): number {
 }
 
 /**
- * Replaces each `-----BEGIN <label>-----` … `-----END <label>-----` block in one forward pass. After
- * a BEGIN line the next `-----` must open the END line; otherwise scanning resumes from there. A lazy
- * regex instead rescans to the end of the input from every BEGIN line, which is quadratic on a line
- * of repeated BEGIN headers.
+ * The end of the first `-----END <label>-----` line starting at or after `from`, or -1. A candidate
+ * without a valid label is skipped, so dash runs inside the block (a PGP `Comment:` line, a dashed
+ * divider) do not end the search.
+ */
+function pemEndLineEnd(value: string, from: number): number {
+  for (let at = value.indexOf(PEM_END, from); at !== -1; at = value.indexOf(PEM_END, at + 1)) {
+    const end = pemLabelEnd(value, at + PEM_END.length);
+    if (end !== -1) return end;
+  }
+  return -1;
+}
+
+/**
+ * The end of the string a block with no END line sits in: the first quote after `from` with an even
+ * run of backslashes before it (one that closes a JSON string at the top level, whatever escape
+ * level the block is at), or the end of the text. Stopping there keeps a serialized line valid JSON.
+ */
+function enclosingStringEnd(value: string, from: number): number {
+  let backslashes = 0;
+  for (let index = from; index < value.length; index++) {
+    const code = value.charCodeAt(index);
+    if (code === 34 && backslashes % 2 === 0) return index;
+    backslashes = code === 92 ? backslashes + 1 : 0;
+  }
+  return value.length;
+}
+
+/**
+ * Replaces each `-----BEGIN <label>-----` … `-----END <label>-----` block in one forward pass, with
+ * the pairing of v1.2.13's `/-----BEGIN[^-\n]{1,40}-----[\s\S]+?-----END[^-\n]{1,40}-----/`: each
+ * BEGIN line runs to the first END line after at least one character of body. That lazy regex
+ * rescanned to the end of the input from every BEGIN line with no END after it, which is quadratic
+ * on a line of repeated BEGIN headers; here, once no END line follows a position, none is looked
+ * for again.
+ *
+ * A BEGIN line with no END line after it (a truncated key) is redacted to the end of its string,
+ * where v1.2.13 wrote it in full.
  */
 function redactPemBlocks(value: string): string {
   let redacted = '';
   let copiedUpTo = 0;
   let searchFrom = 0;
+  let noEndLineFrom = value.length + 1;
   for (;;) {
     const begin = value.indexOf(PEM_BEGIN, searchFrom);
     if (begin === -1) break;
@@ -231,12 +287,10 @@ function redactPemBlocks(value: string): string {
       searchFrom = begin + PEM_BEGIN.length;
       continue;
     }
-    const next = value.indexOf(PEM_DASHES, bodyStart);
-    if (next === -1) break;
-    const end = value.startsWith(PEM_END, next) ? pemLabelEnd(value, next + PEM_END.length) : -1;
-    if (end === -1 || next === bodyStart) {
-      searchFrom = next;
-      continue;
+    let end = bodyStart + 1 < noEndLineFrom ? pemEndLineEnd(value, bodyStart + 1) : -1;
+    if (end === -1) {
+      noEndLineFrom = Math.min(noEndLineFrom, bodyStart + 1);
+      end = enclosingStringEnd(value, bodyStart);
     }
     redacted += `${value.slice(copiedUpTo, begin)}[REDACTED_PEM_BLOCK]`;
     copiedUpTo = searchFrom = end;
@@ -244,7 +298,7 @@ function redactPemBlocks(value: string): string {
   return copiedUpTo === 0 ? value : redacted + value.slice(copiedUpTo);
 }
 
-/** A JSON string at the top level of a serialized line, or one serialization level deeper. */
+/** A JSON string at the top level of a serialized line, or one or two serialization levels deeper. */
 const JSON_LEVELS = [
   {
     literal: '"',
@@ -256,7 +310,15 @@ const JSON_LEVELS = [
     quote: String.raw`\\"`,
     string: String.raw`\\"${unrolled(String.raw`[^"\\\r\n]`, String.raw`\\\\(?:\\.|[^"\\])|\\[^"\\]`)}\\"`,
   },
+  {
+    literal: '\\\\\\"',
+    quote: String.raw`\\\\\\"`,
+    string: String.raw`\\\\\\"${unrolled(String.raw`[^"\\\r\n]`, String.raw`\\\\\\\\(?:\\\\\\.|[^"\\])|\\\\?[^"\\]`)}\\\\\\"`,
+  },
 ];
+
+/** A JSON string at any of `JSON_LEVELS`. */
+const JSON_STRING = JSON_LEVELS.map(({ string }) => string).join('|');
 
 /** JSON whitespace, raw or serialized. */
 const JSON_SPACE = unrolled(String.raw`[ \t\r\n]`, String.raw`\\+[nrt]`);
@@ -312,9 +374,9 @@ const PREFIXED_JSON_SPACE = unrolled(
   String.raw`\\+[nrt]|(?<=\n|\\n)[^\s\\"'=]{1,40}(?=[ \t])`
 );
 
-/** `[REDACTED]` in the same quotes as `value`: `"…"`, `\"…\"`, or `'…'`. */
+/** `[REDACTED]` in the same quotes as `value`: `"…"`, `\"…\"`, `\\\"…\\\"`, or `'…'`. */
 function quotedRedaction(value: string): string {
-  const quote = value.startsWith('\\') ? '\\"' : value[0];
+  const quote = value.slice(0, value.search(/["']/) + 1);
   return `${quote}[REDACTED]${quote}`;
 }
 
@@ -392,7 +454,7 @@ function prefixedToken(
     candidates.lastIndex = from;
     for (let found = candidates.exec(value); found; found = candidates.exec(value)) {
       const start = found.index;
-      if (start > 0 && isWordCode(value.charCodeAt(start - 1))) continue;
+      if (!isKeyStart(value, start)) continue;
       const bodyStart = start + found[0].length;
       const { end, max } = greedyBodyEnd(value, bodyStart, body, min);
       if (end !== -1) return { start, end, resume: end };
@@ -416,7 +478,7 @@ function redactJwts(value: string): string {
   const find = (input: string, from: number): TokenMatch | null => {
     for (let start = input.indexOf('eyJ', from); start !== -1; start = input.indexOf('eyJ', from)) {
       from = start + 1;
-      if (start > 0 && isWordCode(input.charCodeAt(start - 1))) continue;
+      if (!isKeyStart(input, start)) continue;
       const runStop = runEnd(input, start, isWordOrDashCode);
       const first = segmentEnd(start + 3, 8);
       const second =
@@ -430,20 +492,35 @@ function redactJwts(value: string): string {
   return replaceTokens(value, 'REDACTED_JWT', find);
 }
 
-/** A raw or serialized line break at `index`, as its length, or 0. */
-function lineBreakLength(value: string, index: number): number {
-  const code = value.charCodeAt(index);
-  if (code === 13) return value.charCodeAt(index + 1) === 10 ? 2 : 1;
-  if (code === 10) return 1;
+/** The length of a serialized escape at `index` (a backslash run, then `letter`), or 0. */
+function escapeLength(value: string, index: number, letter: number): number {
   let end = index;
   while (value.charCodeAt(end) === 92) end++;
-  if (end === index) return 0;
-  const letter = value.charCodeAt(end);
-  if (letter === 110) return end + 1 - index;
-  if (letter !== 114) return 0;
-  // A serialized "\r\n" is one break.
-  const next = lineBreakLength(value, end + 1);
-  return end + 1 - index + (next > 0 && value.charCodeAt(end + next) === 110 ? next : 0);
+  return end > index && value.charCodeAt(end) === letter ? end + 1 - index : 0;
+}
+
+/**
+ * A raw or serialized line break at `index`, as its length, or 0. A run of carriage returns
+ * followed by a line feed is one break, as terminal output writes a line ending (`\r\r\n`); a `\r`
+ * not followed that way is a break on its own, as is a lone `\n`. Raw and serialized forms are
+ * read alike, with loops, so a long run is scanned once per call.
+ */
+function lineBreakLength(value: string, index: number): number {
+  const code = value.charCodeAt(index);
+  if (code === 10) return 1;
+  if (code === 13) {
+    let end = index + 1;
+    while (value.charCodeAt(end) === 13) end++;
+    return value.charCodeAt(end) === 10 ? end + 1 - index : 1;
+  }
+  const newline = escapeLength(value, index, 110);
+  if (newline > 0) return newline;
+  const first = escapeLength(value, index, 114);
+  if (first === 0) return 0;
+  let end = index;
+  for (let next = first; next > 0; next = escapeLength(value, end, 114)) end += next;
+  const lineFeed = escapeLength(value, end, 110);
+  return lineFeed > 0 ? end + lineFeed - index : first;
 }
 
 /** The start of the line containing `index`: just after the previous raw or serialized break. */
@@ -457,7 +534,7 @@ function lineStart(value: string, index: number): number {
 }
 
 const NEXT_LINE_KEY = new RegExp(
-  String.raw`\b(${SECRET_KEY_NAMES}|${CREDENTIAL_HEADER_NAMES}|${CREDENTIAL_HEADER_FAMILY})\b(?:[ \t]*([:=]))?[ \t]*(?:(?:basic|bearer|token|digest|negotiate|ntlm)[ \t]*)?(?=\r|\n|\\+[nr])`,
+  String.raw`${WORD_START}(${SECRET_KEY_NAMES}|${CREDENTIAL_HEADER_NAMES}|${CREDENTIAL_HEADER_FAMILY})\b(?:[ \t]*([:=]))?[ \t]*(?:(?:basic|bearer|token|digest|negotiate|ntlm)[ \t]*)?(?=\r|\n|\\+[nr])`,
   'gi'
 );
 const HEADER_KEY = new RegExp(
@@ -555,11 +632,11 @@ function matchAt(pattern: RegExp, value: string, index: number): string | null {
  * key (`username: x`), a stack frame, or not immediately next is never consumed. Each candidate looks at its own
  * two lines only.
  */
-function redactNextLineValues(value: string): string {
+function redactNextLineValues(value: string, keys = NEXT_LINE_KEY): string {
   let redacted = '';
   let copiedUpTo = 0;
-  NEXT_LINE_KEY.lastIndex = 0;
-  for (let match = NEXT_LINE_KEY.exec(value); match; match = NEXT_LINE_KEY.exec(value)) {
+  keys.lastIndex = 0;
+  for (let match = keys.exec(value); match; match = keys.exec(value)) {
     const header = HEADER_KEY.test(match[1]);
     let separated = match[2] !== undefined;
     let at = match.index + match[0].length;
@@ -606,7 +683,7 @@ function redactNextLineValues(value: string): string {
     const replacement = quoted ? quotedRedaction(scalar) : '[REDACTED]';
     redacted += `${value.slice(copiedUpTo, at)}${replacement}`;
     copiedUpTo = at + scalar.length;
-    NEXT_LINE_KEY.lastIndex = copiedUpTo;
+    keys.lastIndex = copiedUpTo;
   }
   return copiedUpTo === 0 ? value : redacted + value.slice(copiedUpTo);
 }
@@ -626,7 +703,7 @@ const SECRET_PATTERNS: Redaction[] = [
   // matched independently of the key's, as main did.
   [
     new RegExp(
-      String.raw`(\\?")(${QUOTED_SECRET_KEY_NAMES})\1(${JSON_SPACE}:${PREFIXED_JSON_SPACE})(${JSON_LEVELS[0].string}|${JSON_LEVELS[1].string})`,
+      String.raw`(\\\\\\"|\\?")(${QUOTED_SECRET_KEY_NAMES})\1(${JSON_SPACE}:${PREFIXED_JSON_SPACE})(${JSON_STRING})`,
       'gi'
     ),
     (_match: string, quote: string, keyName: string, separator: string, value: string) =>
@@ -649,7 +726,7 @@ const SECRET_PATTERNS: Redaction[] = [
   // value, so it may follow a line break without swallowing the next line's text.
   [
     new RegExp(
-      String.raw`\b(${SECRET_KEY_NAMES})(${JSON_SPACE}[:=]${JSON_SPACE})(${JSON_LEVELS[0].string}|${JSON_LEVELS[1].string}|'[^'\\\r\n]*')`,
+      String.raw`${WORD_START}(${SECRET_KEY_NAMES})(${JSON_SPACE}[:=]${JSON_SPACE})(${JSON_STRING}|'[^'\\\r\n]*')`,
       'gi'
     ),
     (_match: string, keyName: string, separator: string, value: string) =>
@@ -659,7 +736,7 @@ const SECRET_PATTERNS: Redaction[] = [
   // credential itself is redacted; nothing here crosses a line break.
   [
     new RegExp(
-      String.raw`\b(${SECRET_KEY_NAMES})([ \t]*[:=][ \t]*)(?:(?:basic|bearer|token)[ \t]+)?${SECRET_VALUE}`,
+      String.raw`${WORD_START}(${SECRET_KEY_NAMES})(${unrolled('[ \\t]', ESCAPED_BLANK)}[:=]${unrolled('[ \\t]', ESCAPED_BLANK)})(?:(?:basic|bearer|token)${unrolledPlus('[ \\t]', ESCAPED_BLANK)})?${SECRET_VALUE}`,
       'gi'
     ),
     '$1$2[REDACTED]',
@@ -671,14 +748,14 @@ const SECRET_PATTERNS: Redaction[] = [
   // value also stops at an encoded space, comma, or quote.
   [
     new RegExp(
-      String.raw`(?:\b|(?<=%[0-9A-F]{2}))(${CREDENTIAL_HEADER_NAMES}|${CREDENTIAL_HEADER_FAMILY})(%3A${PERCENT_SPACES})${unrolledPlus(String.raw`[^\s&#"'\\%]`, '%(?!26|0A|0D)[0-9A-F]{2}')}`,
+      String.raw`(?:${WORD_START}|(?<=%[0-9A-F]{2}))(${CREDENTIAL_HEADER_NAMES}|${CREDENTIAL_HEADER_FAMILY})(%3A${PERCENT_SPACES})${unrolledPlus(String.raw`[^\s&#"'\\%]`, '%(?!26|0A|0D)[0-9A-F]{2}')}`,
       'gi'
     ),
     '$1$2[REDACTED]',
   ],
   [
     new RegExp(
-      String.raw`(?:\b|(?<=%[0-9A-F]{2}))(${SECRET_KEY_NAMES})(%3[AD]${PERCENT_SPACES})(?:(?:basic|bearer|token)(?=%20|\+)${PERCENT_SPACES})?${unrolledPlus(String.raw`[^\s&#"'\\%+,]`, '%(?!26|0A|0D|20|2C|22|27)[0-9A-F]{2}')}`,
+      String.raw`(?:${WORD_START}|(?<=%[0-9A-F]{2}))(${SECRET_KEY_NAMES})(%3[AD]${PERCENT_SPACES})(?:(?:basic|bearer|token)(?=%20|\+)${PERCENT_SPACES})?${unrolledPlus(String.raw`[^\s&#"'\\%+,]`, '%(?!26|0A|0D|20|2C|22|27)[0-9A-F]{2}')}`,
       'gi'
     ),
     '$1$2[REDACTED]',
@@ -686,17 +763,39 @@ const SECRET_PATTERNS: Redaction[] = [
   // PEM blocks (private keys)
   redactPemBlocks,
   // Known token prefixes — order matters: vendor-specific before generic.
-  [/\bgh[oprsu]_[A-Za-z0-9]{36,255}\b/g, '[REDACTED_GITHUB_TOKEN]'],
-  [/\bgithub_pat_[A-Za-z0-9_]{22,255}\b/g, '[REDACTED_GITHUB_TOKEN]'],
+  [
+    new RegExp(String.raw`${WORD_START}gh[oprsu]_[A-Za-z0-9]{36,255}\b`, 'g'),
+    '[REDACTED_GITHUB_TOKEN]',
+  ],
+  [
+    new RegExp(String.raw`${WORD_START}github_pat_[A-Za-z0-9_]{22,255}\b`, 'g'),
+    '[REDACTED_GITHUB_TOKEN]',
+  ],
   prefixedToken(/glpat-/, isWordOrDashCode, 20, 'REDACTED_GITLAB_TOKEN'),
   prefixedToken(/npm_/, isAlnumCode, 36, 'REDACTED_NPM_TOKEN'),
-  [/\bAKIA[0-9A-Z]{16}\b/g, '[REDACTED_AWS_KEY]'],
+  [new RegExp(String.raw`${WORD_START}AKIA[0-9A-Z]{16}\b`, 'g'), '[REDACTED_AWS_KEY]'],
   prefixedToken(/[spr]k_(?:live|test)_/, isAlnumCode, 20, 'REDACTED_STRIPE_KEY'),
   prefixedToken(/sk-ant-/, isWordOrDashCode, 20, 'REDACTED_ANTHROPIC_KEY'),
   prefixedToken(/sk-/, isWordOrDashCode, 20, 'REDACTED_OPENAI_KEY'),
   prefixedToken(/xox[baprs]-/, isAlnumOrDashCode, 20, 'REDACTED_SLACK_TOKEN'),
   redactJwts,
 ];
+
+/** The secret patterns with keys and tokens also starting after an escape of whitespace. */
+const NEXT_LINE_KEY_AFTER_ESCAPE = afterEscapedSpace(NEXT_LINE_KEY);
+const SECRET_PATTERNS_AFTER_ESCAPE: Redaction[] = SECRET_PATTERNS.map((redaction) =>
+  redaction === redactNextLineValues
+    ? (value: string) => redactNextLineValues(value, NEXT_LINE_KEY_AFTER_ESCAPE)
+    : typeof redaction === 'function'
+      ? redaction
+      : [afterEscapedSpace(redaction[0]), redaction[1]]
+);
+const NAME_AFTER_ESCAPE = new RegExp(
+  String.raw`${ESCAPED_SPACE}(?:${SECRET_KEY_NAMES}|${CREDENTIAL_HEADER_NAMES}|${CREDENTIAL_HEADER_FAMILY}|gh[oprsu]_|github_pat_|AKIA)`,
+  'i'
+);
+const secretPatterns = (value: string): Redaction[] =>
+  NAME_AFTER_ESCAPE.test(value) ? SECRET_PATTERNS_AFTER_ESCAPE : SECRET_PATTERNS;
 
 /** `runEnd`, under a name the IP scanners can use where `runEnd` is a parameter. */
 const runEndOf = runEnd;
@@ -934,7 +1033,7 @@ function failSafe(value: string, redact: (value: string) => string): string {
 }
 
 export function redactSecrets(value: string): string {
-  return failSafe(value, (text) => applyRedactions(text, SECRET_PATTERNS));
+  return failSafe(value, (text) => applyRedactions(text, secretPatterns(text)));
 }
 
 export function redactPii(value: string): string {
@@ -943,7 +1042,7 @@ export function redactPii(value: string): string {
 
 export function redactAll(value: string): string {
   return failSafe(value, (text) =>
-    applyRedactions(applyRedactions(text, SECRET_PATTERNS), PII_PATTERNS)
+    applyRedactions(applyRedactions(text, secretPatterns(text)), PII_PATTERNS)
   );
 }
 

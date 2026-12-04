@@ -51,8 +51,6 @@ export const AcpSubagentPanel = observer(function AcpSubagentPanel() {
 
   if (!store) return null;
 
-  const transcript = store.chatState.transcript.state;
-  const empty = transcript.displayTurns.length === 0 && transcript.activeTurnSnapshot === null;
   return (
     <div className="surface-paper relative h-full overflow-hidden bg-(--em-surface)">
       <ChatTranscript
@@ -69,7 +67,14 @@ export const AcpSubagentPanel = observer(function AcpSubagentPanel() {
           <SubagentFooter iconSrc={iconSrc} config={store.config} info={store.info} />,
           footerSlot
         )}
-      {empty && (store.loading || store.unavailable) && (
+      {store.historyDropped ? (
+        <p
+          role="status"
+          className="pointer-events-none absolute inset-0 flex items-center justify-center text-sm text-foreground-muted"
+        >
+          This subagent’s history was dropped to save memory.
+        </p>
+      ) : store.empty && (store.loading || store.unavailable) ? (
         <div className="absolute inset-0 flex items-center justify-center text-sm text-foreground-muted">
           {store.loading ? (
             'Loading subagent…'
@@ -82,7 +87,7 @@ export const AcpSubagentPanel = observer(function AcpSubagentPanel() {
             </span>
           )}
         </div>
-      )}
+      ) : null}
     </div>
   );
 });
