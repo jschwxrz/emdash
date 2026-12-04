@@ -161,7 +161,7 @@ function ModelChoices({
           {option.options.length ? 'No matching models' : 'No models available'}
         </div>
       </Combobox.Empty>
-      <Combobox.List id={listId} aria-label={option.name}>
+      <Combobox.List id={listId} aria-label={option.name} scrollChaining>
         {groups.length
           ? (group: (typeof groups)[number]) => (
               <Combobox.Group key={group.group} items={group.items}>
@@ -388,8 +388,22 @@ function OptionSelect({
         {renderChoices(
           option,
           (choice) => (
-            <Select.Item key={choice.value} value={choice.value} {...choiceDescription(choice)}>
-              {choice.name}
+            <Select.Item
+              key={choice.value}
+              value={choice.value}
+              aria-label={access ? choice.name : undefined}
+              {...choiceDescription(choice)}
+            >
+              {access && choice.description ? (
+                <span className="flex max-w-64 min-w-0 flex-col items-start">
+                  <span>{choice.name}</span>
+                  <span className="text-xs whitespace-normal text-foreground-muted">
+                    {choice.description}
+                  </span>
+                </span>
+              ) : (
+                choice.name
+              )}
             </Select.Item>
           ),
           (id, name, children) => (
@@ -409,6 +423,7 @@ export function AcpModelPicker({
   cachedValues,
   onChange,
   providerIcon,
+  providerName,
   loading,
 }: {
   options: ProviderConfigOption[];
@@ -416,6 +431,7 @@ export function AcpModelPicker({
   cachedValues?: ProviderOptionValues;
   onChange?: ChangeOption;
   providerIcon?: ReactNode;
+  providerName?: string;
   loading?: boolean;
 }) {
   const searchRef = useRef<HTMLInputElement>(null);
@@ -457,9 +473,10 @@ export function AcpModelPicker({
     if (!cachedValues) return option.currentValue;
     const saved = cachedValues[option.id];
     if (saved !== undefined && acceptsProviderValue(option, saved)) return saved;
+    if (option === ultracode) return undefined;
     if (option.type === 'boolean') return option.currentValue;
     // Older adapters expose these toggles as compatible on/off selects.
-    if ((option === ultracode || isFastOption(option)) && isOnOffOption(option)) {
+    if (isFastOption(option) && isOnOffOption(option)) {
       return option.currentValue;
     }
     return undefined;
@@ -480,7 +497,7 @@ export function AcpModelPicker({
   const hasSettings = Boolean(effort || additional.length);
   const hasFooter = Boolean(ultracode || access || speeds.length);
   const speedLabel = marks === 2 ? 'Ultrafast' : marks === 1 ? 'Fast' : undefined;
-  const activeTraits = [speedLabel, ultracodeActive ? 'Ultracode' : undefined]
+  const activeTraits = [providerName, speedLabel, ultracodeActive ? 'Ultracode' : undefined]
     .filter(Boolean)
     .join(', ');
   const columns = model && hasSettings;
@@ -490,7 +507,7 @@ export function AcpModelPicker({
       <Popover.Trigger
         render={<Button variant="ghost" size="xs" className="max-w-56" />}
         aria-description={activeTraits || undefined}
-        title={selectedModel?.name ?? 'Model settings'}
+        title={[providerName, selectedModel?.name ?? 'Model settings'].filter(Boolean).join(' · ')}
       >
         {icon}
         <span className="truncate">

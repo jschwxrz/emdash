@@ -208,10 +208,12 @@ function bytesToBase64(bytes: Uint8Array): string {
 const ComposerForStore = observer(function ComposerForStore({
   store,
   composerSlot,
+  providerName,
   onViewerOpen,
 }: {
   store: AcpChatStore;
   composerSlot: HTMLElement;
+  providerName?: string;
   onViewerOpen: (src?: string, alt?: string) => void;
 }) {
   const editorApiRef = useRef<PromptEditorRef | null>(null);
@@ -627,6 +629,7 @@ const ComposerForStore = observer(function ComposerForStore({
                 onChange={
                   store.canSetOptions ? (id, value) => store.setOption(id, value) : undefined
                 }
+                providerName={providerName}
                 providerIcon={providerId && <AgentIcon id={providerId} size={14} />}
                 loading={providerOptions === undefined}
               />
@@ -964,6 +967,7 @@ export const AcpChatPanel = observer(function AcpChatPanel() {
           key={store.conversationId}
           store={store}
           composerSlot={composerSlot}
+          providerName={agent?.name ?? providerId ?? undefined}
           onViewerOpen={handleViewerOpen}
         />
       )}

@@ -677,7 +677,7 @@ it.each([
     await act(async () => root.render(<AcpChatPanel />));
     if (cached) {
       const trigger = page.getByRole('button', { name: 'Cached model Medium' });
-      await expect.element(trigger).toHaveAttribute('aria-description', 'Fast');
+      await expect.element(trigger).toHaveAttribute('aria-description', 'codex, Fast');
       await expect
         .element(page.getByRole('combobox', { name: 'Access mode' }))
         .not.toBeInTheDocument();

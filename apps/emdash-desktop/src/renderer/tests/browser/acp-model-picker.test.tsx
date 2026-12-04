@@ -6,6 +6,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import { page, userEvent } from 'vitest/browser';
 import { AcpModelPicker } from '@core/features/conversations/browser/acp/acp-model-picker';
+import '@renderer/index.css';
 
 const model = {
   id: 'model',
@@ -69,11 +70,14 @@ it('keeps the picker open and follows confirmed Claude settings after a keyboard
     currentValue: true,
   } satisfies ProviderConfigOption;
   const render = (options: ProviderConfigOption[]) =>
-    act(async () => root.render(<AcpModelPicker options={options} onChange={change} />));
+    act(async () =>
+      root.render(<AcpModelPicker options={options} onChange={change} providerName="Claude" />)
+    );
   await render([model, effort, ultracode, fast]);
 
   const trigger = page.getByRole('button', { name: 'Default (recommended) Extra High' });
-  await expect.element(trigger).toHaveAttribute('aria-description', 'Fast');
+  await expect.element(trigger).toHaveAttribute('aria-description', 'Claude, Fast');
+  await expect.element(trigger).toHaveAttribute('title', 'Claude · Default (recommended)');
   expect(trigger.element().querySelectorAll('svg.lucide-zap')).toHaveLength(1);
   await act(async () => trigger.click());
   const picker = page.getByRole('dialog', { name: 'Model settings' });
@@ -156,7 +160,11 @@ it('keeps Fast and Workspace access in one footer row with direct option menus',
       currentValue: 'workspace-write',
       options: [
         { value: 'workspace-write', name: 'Workspace access' },
-        { value: 'full-access', name: 'Full access' },
+        {
+          value: 'full-access',
+          name: 'Full access',
+          description: 'Unrestricted file and network access',
+        },
       ],
     },
     {
@@ -242,7 +250,10 @@ it('keeps Fast and Workspace access in one footer row with direct option menus',
   await expect.element(page.getByText('Ultrafast')).not.toBeInTheDocument();
   await expect.element(page.getByRole('button', { name: 'More options' })).not.toBeInTheDocument();
   await act(async () => access.click());
-  await act(async () => page.getByRole('option', { name: 'Full access' }).click());
+  await act(async () => userEvent.keyboard('{ArrowDown}'));
+  const fullAccess = page.getByRole('option', { name: 'Full access' });
+  await expect.element(fullAccess.getByText('Unrestricted file and network access')).toBeVisible();
+  await act(async () => fullAccess.click());
   expect(change).toHaveBeenLastCalledWith('mode', 'full-access');
   await act(async () => page.getByRole('switch', { name: 'Detailed updates' }).click());
   expect(change).toHaveBeenLastCalledWith('other-boolean', true);
@@ -267,12 +278,18 @@ it('puts legacy on/off Ultracode in the footer and passes its original values th
     ],
   };
   await act(async () =>
-    root.render(<AcpModelPicker options={[model, legacy]} onChange={change} />)
+    root.render(<AcpModelPicker options={[model, legacy]} cachedValues={{ model: 'default' }} />)
   );
   const trigger = page.getByRole('button', { name: 'Default (recommended)' });
-  await expect.element(trigger).toHaveAttribute('aria-description', 'Ultracode');
+  expect(trigger.element().getAttribute('aria-description')).toBeNull();
   await act(async () => trigger.click());
   const button = page.getByRole('button', { name: 'Ultracode' });
+  await expect.element(button).toHaveAttribute('aria-pressed', 'false');
+  await expect.element(button).toBeDisabled();
+  await act(async () =>
+    root.render(<AcpModelPicker options={[model, legacy]} onChange={change} />)
+  );
+  await expect.element(trigger).toHaveAttribute('aria-description', 'Ultracode');
   await expect.element(button).toHaveAttribute('aria-pressed', 'true');
   const footer = button.element().parentElement!;
   expect(button.element().getBoundingClientRect().left).toBeCloseTo(
@@ -333,4 +350,29 @@ it('renders grouped models and exactly the advertised speed choices with opaque 
   await act(async () => page.getByRole('option', { name: 'Default (recommended)' }).click());
   expect(change).toHaveBeenLastCalledWith('model', 'default');
   await expect.element(trigger).toHaveAttribute('aria-expanded', 'true');
+});
+
+it('allows model list wheel scrolling to continue into the picker on short screens', async () => {
+  await page.viewport(700, 500);
+  container.style.left = '240px';
+  const options = Array.from({ length: 15 }, (_, i) => ({
+    name: `Model ${i + 1}`,
+    value: String(i + 1),
+  }));
+  await act(async () =>
+    root.render(
+      <AcpModelPicker
+        options={[{ ...model, options, currentValue: '1' }, effort, ultracode]}
+        onChange={vi.fn()}
+      />
+    )
+  );
+  await act(async () => page.getByRole('button', { name: 'Model 1 Extra High' }).click());
+  const list = page.getByRole('listbox', { name: 'Model' }).element();
+  const viewport = list.closest('.scroll-fade__viewport')!;
+  expect(viewport.scrollHeight).toBeGreaterThan(viewport.clientHeight);
+  expect(getComputedStyle(viewport).overscrollBehaviorY).toBe('auto');
+  const picker = page.getByRole('dialog', { name: 'Model settings' }).element();
+  const pickerBody = picker.querySelector('.overflow-y-auto')!;
+  expect(getComputedStyle(pickerBody).overflowY).toBe('auto');
 });
