@@ -48,6 +48,12 @@ import { DebugContext } from './components/contexts/debug-context';
 import { ThemeContext } from './components/contexts/ThemeContext';
 import { TurnStateContext } from './components/contexts/TurnStateContext';
 import { createFrameScheduler } from './components/engine/frame-scheduler';
+import {
+  MINIMAP_JUMP_INSET,
+  MINIMAP_MIN_PROMPTS,
+  promptIndexAtOrAfter,
+} from './components/engine/timeline-minimap';
+import { TimelineMinimap, type MinimapViewport } from './components/engine/TimelineMinimap';
 import { createTweenRegistry } from './components/engine/tween-registry';
 import { SEGMENTERS, UNIT_REGISTRY } from './components/engine/unit-registry';
 import { UnitRow } from './components/engine/UnitRow';
@@ -56,13 +62,15 @@ import type { ChatCaches } from './core/caches';
 import type { ThemeVarKey } from './core/config';
 import type { MeasureCtx } from './core/define';
 import { genericEstimate } from './core/layout/generic-estimate';
+import { parseMarkdownToBlocks } from './core/markdown/parse';
+import { blockPlainText } from './core/markdown/plain-text';
 import { STICK_THRESHOLD_PX } from './core/stick-to-bottom';
 import { unitReservedHeight } from './core/units';
 import { Virtualizer } from './core/virtualizer';
 import type { ChatItem, ChatMessage, TranscriptTurn } from './model';
 import type { ChatState, ScrollMode } from './state/chat-state';
 import { flattenTier, makeUnitsView, collectUserTurnUnits } from './state/flatten';
-import type { UnitsView } from './state/flatten';
+import type { ItemNode, UnitsView } from './state/flatten';
 import type { LayoutSnapshot, PinSnapshot } from './state/geometry';
 import { samePin, sameRange } from './state/geometry';
 import {
@@ -88,9 +96,7 @@ import {
 import './chat-fonts.css';
 import { vars } from './styles/theme.css';
 
-// Centered content column. The scroll container stays full width (so the
-// scrollbar sits at the viewport edge) while rows are measured and laid out
-// against this capped, centered canvas — matching the desktop composer width.
+// Rows use the capped, centered canvas that matches the desktop composer width.
 const DEFAULT_CONTENT_CLASS = defaultContentClass;
 
 // Vertical breathing room added above the first row and below the last row.
@@ -258,6 +264,7 @@ export type ChatRootProps = {
    * transcript while scrolling. Defaults to false.
    */
   pinUserMessages?: boolean;
+  compactActivity?: boolean;
   /**
    * Controls whether ChatRoot renders an internal composer slot.
    * - `'slot'`: render a sticky bottom slot; internal ResizeObserver drives padBottom.
@@ -325,7 +332,13 @@ export function ChatRoot(props: ChatRootProps) {
   // composer === 'slot') or by the external padBottom prop.
   // TRANSCRIPT_VERTICAL_PADDING is added on both paths so there is always
   // 32px of breathing room below the last row.
-  const [slotPadBottom, setSlotPadBottom] = createSignal(0);
+  const [slotPadBottom, setSlotPadBottomSignal] = createSignal(0);
+  const setSlotPadBottom = (height: number) => {
+    if (height === untrack(slotPadBottom)) return;
+    // Composer growth can turn a fitting transcript into an overflowing one.
+    needsProject = true;
+    setSlotPadBottomSignal(height);
+  };
   const padBottom = () => {
     if (props.composer === 'slot') return slotPadBottom() + TRANSCRIPT_VERTICAL_PADDING;
     const v = props.padBottom;
@@ -464,14 +477,11 @@ export function ChatRoot(props: ChatRootProps) {
   // INVARIANT: derives from virt.total() (real measured heights) and is added
   // only in contentH — never fed back into virt — so there is no feedback loop
   // and the heightmap is never polluted with reserve padding.
-  //
-  // Gated by pinUserMessages so views that don't need this behavior are unaffected.
-  // lastUserUnitIdx() is memoized on transcript changes, not per streaming tick.
   const activeTurnReserve = () => {
     if (!props.pinUserMessages) return 0;
-    const idx = lastUserUnitIdx();
-    if (idx < 0) return 0;
-    const tailHeight = totalHeight() - virt.top(idx);
+    const index = lastUserUnitIdx();
+    if (index < 0) return 0;
+    const tailHeight = totalHeight() - virt.top(index);
     // Subtract padBottom (composer height + TRANSCRIPT_VERTICAL_PADDING) so the
     // reserve grants exactly enough room to bring the user message flush to the
     // top edge, not past it. Without this, a short agent response allows the
@@ -479,7 +489,11 @@ export function ChatRoot(props: ChatRootProps) {
     return Math.max(0, viewHeight() - padBottom() - tailHeight);
   };
 
-  const contentH = () => totalHeight() + padTop() + padBottom() + activeTurnReserve();
+  const contentH = () => {
+    const height = totalHeight() + padTop() + padBottom();
+    // A fitting transcript needs no scroll range, even when a new prompt is pinned.
+    return height > viewHeight() ? height + activeTurnReserve() : height;
+  };
   const maxScrollTop = () => Math.max(0, contentH() - viewHeight());
 
   // ── Flat unit view (two-tier, incremental) ────────────────────────────────
@@ -487,6 +501,7 @@ export function ChatRoot(props: ChatRootProps) {
     caches: caches(),
     expanded: (_id: string) => false,
     active,
+    compactActivity: props.compactActivity,
     plan: () => state().session.state.plan,
     pendingToolCallIds: () => state().session.state.pendingToolCallIds,
     terminalOutput: (terminalId: string) => state().session.state.terminalOutput(terminalId),
@@ -571,35 +586,37 @@ export function ChatRoot(props: ChatRootProps) {
     setCommittedUnitsVersion((v) => v + 1);
   });
 
-  const activeUnits = createMemo(() => {
-    committedUnitsVersion();
+  const pendingUserMessage = createMemo(() => {
+    const prompt = state().session.state.pendingPrompt;
+    if (!prompt) return undefined;
+    return {
+      kind: 'message',
+      role: 'user',
+      id: prompt.id,
+      seq: 0,
+      text: prompt.text,
+      attachments: prompt.attachments,
+    } as const satisfies ChatMessage;
+  });
+
+  const activeTierTurns = createMemo(() => {
     const at = state().transcript.state.activeTurnSnapshot;
-    const pendingPrompt = state().session.state.pendingPrompt;
-    if ((!at || at.items.length === 0) && !pendingPrompt)
-      return [] as ReturnType<typeof flattenTier>;
-    const prevKind =
-      committedUnitsArr.length > 0
-        ? committedUnitsArr[committedUnitsArr.length - 1].kind
-        : undefined;
+    const pendingPrompt = pendingUserMessage();
     const pendingTurn = pendingPrompt
       ? ({
           id: `pending:${pendingPrompt.id}:turn`,
           seq: 0,
           initiator: 'user',
-          items: [
-            {
-              kind: 'message',
-              id: pendingPrompt.id,
-              seq: 0,
-              role: 'user',
-              text: pendingPrompt.text,
-              attachments: pendingPrompt.attachments,
-            } as TranscriptTurn['items'][number],
-          ],
+          items: [pendingPrompt as TranscriptTurn['items'][number]],
         } satisfies TranscriptTurn)
       : null;
-    const turns = [...(at ? [at] : []), ...(pendingTurn ? [pendingTurn] : [])];
-    return flattenTier(turns, segmentCtx(true), SEGMENTERS, UNIT_REGISTRY, prevKind);
+    return [...(at?.items.length ? [at] : []), ...(pendingTurn ? [pendingTurn] : [])];
+  });
+
+  const activeUnits = createMemo(() => {
+    committedUnitsVersion();
+    const prevKind = committedUnitsArr.at(-1)?.kind;
+    return flattenTier(activeTierTurns(), segmentCtx(true), SEGMENTERS, UNIT_REGISTRY, prevKind);
   });
 
   const units = createMemo<UnitsView>(() => {
@@ -608,6 +625,40 @@ export function ChatRoot(props: ChatRootProps) {
   });
 
   const userTopGap = UNIT_REGISTRY.message?.margin?.top ?? 8;
+
+  let activityJump: { itemId: string; groupId: string; state: ChatState } | undefined;
+
+  function revealActivityJump(visibleRows: readonly number[]) {
+    const jump = activityJump;
+    if (!jump) return;
+    if (jump.state !== state()) {
+      activityJump = undefined;
+      return;
+    }
+    const groupIndex = firstUnitIndexOf(jump.groupId);
+    if (!visibleRows.includes(groupIndex)) return;
+    activityJump = undefined;
+    // The row may have just been mounted by the virtualizer in this frame.
+    queueMicrotask(() => {
+      const row = rowEls.get(groupIndex);
+      if (!row?.isConnected || jump.state !== state()) return;
+      const item = row.querySelector<HTMLElement>(
+        `[data-activity-item="${CSS.escape(jump.itemId)}"]`
+      );
+      if (!item) return;
+      let details = item.closest<HTMLElement>('[data-activity-details]');
+      while (details) {
+        const { top, bottom } = item.getBoundingClientRect();
+        const viewportTop = details.getBoundingClientRect().top + details.clientTop;
+        if (top < viewportTop || bottom - top > details.clientHeight) {
+          details.scrollTop += top - viewportTop;
+        } else {
+          details.scrollTop += Math.max(0, bottom - viewportTop - details.clientHeight);
+        }
+        details = details.parentElement?.closest<HTMLElement>('[data-activity-details]') ?? null;
+      }
+    });
+  }
 
   // ── Write-phase-owned geometry output signals ─────────────────────────────
   // These are the ONLY write targets for the visible-row set and the pin
@@ -700,41 +751,65 @@ export function ChatRoot(props: ChatRootProps) {
     );
   });
 
-  // ── Last user message unit index ──────────────────────────────────────────
-  // Finds the first unit index (in the full units() view) for the last user-
-  // role message. Scans activeTurn first so the reserve picks up the freshly-
-  // sent message during streaming (ACP bundles the prompt + response into one
-  // activeTurn), then falls back to committed. Used by reservedBottom below.
-  //
-  // Memoized on committedUnitsVersion + activeTurn identity so it does not
-  // recompute on every streaming text patch (only on structural turn changes).
-  const lastUserUnitIdx = createMemo(() => {
-    committedUnitsVersion();
-    const transcript = state().transcript.state;
-    let targetId: string | null = null;
+  const minimapRows = createMemo(
+    () => {
+      const history = userTurns();
+      const active = collectUserTurnUnits(activeTierTurns(), makeUnitsView([], activeUnits()));
+      return active.length
+        ? [...history, ...active.map((row) => row + committedUnitsArr.length)]
+        : history;
+    },
+    undefined,
+    { equals: (a, b) => a.length === b.length && a.every((row, i) => row === b[i]) }
+  );
+  const hasMinimapNavigation = () => minimapRows().length >= MINIMAP_MIN_PROMPTS;
+  const showMinimap = () =>
+    hasMinimapNavigation() && totalHeight() + padTop() + padBottom() > viewHeight();
+  const [minimapViewport, setMinimapViewport] = createSignal<MinimapViewport>(
+    { start: null, end: null, current: null, next: null },
+    {
+      equals: (a, b) =>
+        a.start === b.start && a.end === b.end && a.current === b.current && a.next === b.next,
+    }
+  );
 
-    // 1. Scan activeTurn backward for the latest user message.
-    const active = transcript.activeTurnSnapshot;
-    if (active) {
-      for (let i = active.items.length - 1; i >= 0; i--) {
-        const item = active.items[i];
-        if (item && item.kind === 'message' && (item as ChatMessage).role === 'user') {
-          targetId = item.id;
-          break;
-        }
+  const minimapPreview = (row: number) => {
+    const id = units().at(row)?.itemId;
+    let prompt: ChatMessage | undefined;
+    let reply: ChatMessage | undefined;
+    const plainText = (message?: ChatMessage) =>
+      message
+        ? parseMarkdownToBlocks(message.id, message.text.slice(0, 1200))
+            .map(blockPlainText)
+            .join(' ')
+        : '';
+    for (const turn of [...state().transcript.state.displayTurns, ...activeTierTurns()]) {
+      for (const item of turn.items) {
+        if (item.kind !== 'message') continue;
+        if (item.id === id && item.role === 'user') prompt = item;
+        else if (prompt && item.role === 'user') {
+          return { prompt: plainText(prompt), reply: plainText(reply) };
+        } else if (prompt && item.role === 'assistant') reply = item;
       }
     }
+    return { prompt: plainText(prompt), reply: plainText(reply) };
+  };
 
-    // 2. Include outgoing turns retained while their history page is pending.
-    if (targetId === null) {
-      targetId = findLastUserMessageId(transcript.displayTurns);
-    }
-
-    if (targetId === null) return -1;
-
-    // 3. Map itemId to its first unit index via the O(1) committed map +
-    //    O(activeTurn) scan — no full units() scan needed.
-    return firstUnitIndexOf(targetId);
+  // Reserve space for the latest user prompt in an overflowing transcript,
+  // including when it moves between the optimistic, active, and history rows.
+  const lastUserUnitIdx = createMemo(() => {
+    committedUnitsVersion();
+    const model = state();
+    const transcript = model.transcript.state;
+    const pending = model.session.state.pendingPrompt;
+    const active = transcript.activeTurnSnapshot;
+    const id =
+      pending?.id ??
+      (active ? findLastUserMessageId([active]) : null) ??
+      findLastUserMessageId(transcript.displayTurns);
+    // A pending prompt follows the active tier, whose length can change independently.
+    if (pending) activeUnits();
+    return id === null ? -1 : firstUnitIndexOf(id);
   });
 
   // ── Pure geometry compute functions (called from write phase only) ─────────
@@ -927,6 +1002,26 @@ export function ChatRoot(props: ChatRootProps) {
     return firstUnitIndexOf(id);
   }
 
+  function enclosingToolGroup(id: string) {
+    function pathToItem(node: ItemNode): string[] | undefined {
+      if (node.item.id === id) return [];
+      for (const child of node.children) {
+        const path = pathToItem(child);
+        if (path) return [node.item.id, ...path];
+      }
+      return undefined;
+    }
+
+    const currentUnits = units();
+    for (let index = 0; index < currentUnits.length; index++) {
+      const unit = currentUnits.at(index);
+      if (unit?.kind !== 'tool-group') continue;
+      const path = pathToItem(unit.data as ItemNode);
+      if (path) return { index, itemId: unit.itemId, path };
+    }
+    return undefined;
+  }
+
   // The ONE function that writes scrollTop. Flush canvas height first so the
   // browser never clamps scrollTop to a stale (outgoing) canvas height — this
   // is the root cause of "open at top after tab switch".
@@ -936,12 +1031,24 @@ export function ChatRoot(props: ChatRootProps) {
     if (canvasEl) canvasEl.style.height = `${contentH()}px`;
 
     if (m.kind === 'anchor') {
-      const i = unitIndexOf(m.itemId);
+      let scrollAnchor = m;
+      let i = unitIndexOf(m.itemId);
+      if (i < 0 && props.compactActivity) {
+        const group = enclosingToolGroup(m.itemId);
+        if (group) {
+          // A work block can absorb the row the reader was anchored to on completion.
+          scrollAnchor = { kind: 'anchor', itemId: group.itemId, edge: 'top', offset: 0 };
+          setAnchor(scrollAnchor);
+          i = group.index;
+        }
+      }
       if (i >= 0) {
         const rowTop = virt.top(i) + padTop();
         const target =
-          m.edge === 'top' ? rowTop + m.offset : rowTop + virt.size(i) - viewHeight() + m.offset;
-        const next = Math.max(0, target);
+          scrollAnchor.edge === 'top'
+            ? rowTop + scrollAnchor.offset
+            : rowTop + virt.size(i) - viewHeight() + scrollAnchor.offset;
+        const next = Math.max(0, Math.min(target, maxScrollTop()));
         // Sub-pixel no-op guard: if the settle correction is smaller than 1 px
         // (anchor already matches the current position), skip the write so the
         // browser thumb is never perturbed by a near-zero adjustment.
@@ -1156,6 +1263,32 @@ export function ChatRoot(props: ChatRootProps) {
       pin: nextPin,
     };
     commit(next, nextVisible);
+    revealActivityJump(nextVisible);
+
+    if (showMinimap()) {
+      // Convert viewport offsets directly through the virtualizer so the rail agrees with the rows.
+      const top = shadowScrollTop - pt;
+      const bottom = top + shadowViewHeight - padBottom() + TRANSCRIPT_VERTICAL_PADDING;
+      if (bottom <= 0 || top >= virt.total()) {
+        setMinimapViewport({ start: null, end: null, current: null, next: null });
+      } else {
+        const start = virt.findIndex(top);
+        // Treat the bottom edge as exclusive.
+        const end = virt.findIndex(bottom - 0.01);
+        const rows = minimapRows();
+        const prompt = promptIndexAtOrAfter(rows, start);
+        const current = rows[prompt] <= end ? prompt : prompt > 0 ? prompt - 1 : null;
+        const insetRow = virt.findIndex(top + MINIMAP_JUMP_INSET + 1);
+        const nextPrompt = promptIndexAtOrAfter(rows, insetRow);
+        const next =
+          maxScrollTop() - shadowScrollTop <= 1
+            ? null
+            : rows[nextPrompt] <= end
+              ? nextPrompt + 1
+              : nextPrompt;
+        setMinimapViewport({ start, end, current, next });
+      }
+    }
 
     emitAtBottom(maxScrollTop() - shadowScrollTop <= STICK_THRESHOLD_PX);
 
@@ -1289,6 +1422,7 @@ export function ChatRoot(props: ChatRootProps) {
 
   // ── Scroll helpers ────────────────────────────────────────────────────────
   const doScrollToTop = (opts?: { behavior?: ScrollBehavior }) => {
+    activityJump = undefined;
     const el = scrollEl;
     if (!el) return;
     const firstUnit = units().at(0);
@@ -1305,6 +1439,7 @@ export function ChatRoot(props: ChatRootProps) {
   };
 
   const doScrollToBottom = (opts?: { behavior?: ScrollBehavior }) => {
+    activityJump = undefined;
     const el = scrollEl;
     if (!el) return;
     const target = maxScrollTop();
@@ -1319,22 +1454,28 @@ export function ChatRoot(props: ChatRootProps) {
   };
 
   const doScrollToItem = (id: string, opts?: ScrollToItemOptions) => {
+    activityJump = undefined;
     const el = scrollEl;
     if (!el) return;
 
     const us = units();
-    let unitIdx = -1;
-    for (let i = 0; i < us.length; i++) {
-      if (us.at(i)?.itemId === id) {
-        unitIdx = i;
-        break;
+    let targetId = id;
+    let unitIdx = firstUnitIndexOf(id);
+    if (unitIdx < 0 && props.compactActivity) {
+      const group = enclosingToolGroup(id);
+      if (group) {
+        for (const parent of group.path) viewState().setCollapsed(parent, true);
+        activityJump = { itemId: id, groupId: group.itemId, state: state() };
+        targetId = group.itemId;
+        unitIdx = group.index;
+        scheduler.request();
       }
     }
     if (unitIdx < 0) return;
 
     let itemTotalH = 0;
     for (let i = unitIdx; i < us.length; i++) {
-      if (us.at(i)?.itemId !== id) break;
+      if (us.at(i)?.itemId !== targetId) break;
       itemTotalH += virt.size(i);
     }
 
@@ -1356,7 +1497,7 @@ export function ChatRoot(props: ChatRootProps) {
       } else {
         target = rowTop;
       }
-      return Math.max(0, target + extraOffset);
+      return Math.max(0, Math.min(target + extraOffset, maxScrollTop()));
     };
 
     const t0 = computeTarget();
@@ -1370,11 +1511,11 @@ export function ChatRoot(props: ChatRootProps) {
         kind: 'anchor',
         itemId: anchorUnit.itemId,
         edge: 'top',
-        offset: newOffset + extraOffset,
+        offset: newOffset,
       });
     }
 
-    if (behavior === 'smooth') {
+    if (behavior === 'smooth' && Math.abs(el.scrollTop - t0) >= 1) {
       smoothScrolling = true;
       smoothScrollTarget = t0;
       el.scrollTo({ top: t0, behavior: 'smooth' });
@@ -1498,20 +1639,32 @@ export function ChatRoot(props: ChatRootProps) {
       if (el.offsetParent === null) return;
       scheduler.request();
     };
+    const onScrollEnd = () => {
+      if (!smoothScrolling) return;
+      smoothScrolling = false;
+      smoothScrollTarget = undefined;
+      scheduler.request();
+    };
     el.addEventListener('scroll', onScroll, { passive: true });
+    el.addEventListener('scrollend', onScrollEnd);
     onCleanup(() => {
       el.removeEventListener('scroll', onScroll);
+      el.removeEventListener('scrollend', onScrollEnd);
       cancelPrefetch();
     });
 
     // On dispose: snapshot measured row heights and scroll anchor into ChatState
     // so the next mount can seed the Virtualizer and restore position without
-    // scrollbar drift (e.g. when switching conversation tabs).
+    // drift (e.g. when switching conversation tabs).
     onCleanup(() => snapshotInto(state()));
 
     const roHeight = new ResizeObserver((entries) => {
       const h = entries[0]?.contentRect.height;
-      if (h && h > 0) setViewHeight(h);
+      if (h && h > 0 && h !== viewHeight()) {
+        // A resize can change whether there's room to restore the current anchor.
+        needsProject = true;
+        setViewHeight(h);
+      }
     });
     roHeight.observe(el);
     onCleanup(() => roHeight.disconnect());
@@ -1657,6 +1810,10 @@ export function ChatRoot(props: ChatRootProps) {
                     scrollEl = el;
                   }}
                   data-chat-scroll
+                  data-minimap-navigation={hasMinimapNavigation()}
+                  role="region"
+                  aria-label="Chat transcript"
+                  tabIndex={contentH() > viewHeight() ? 0 : undefined}
                   class={`${scrollContainer}${props.class ? ` ${props.class}` : ''}`}
                   style={scrollElStyle}
                 >
@@ -1711,6 +1868,9 @@ export function ChatRoot(props: ChatRootProps) {
                                 virt={virt}
                                 onHeightChanged={onHeightChanged}
                                 tweenRegistry={tweenRegistry}
+                                animateDisclosures={
+                                  !props.compactActivity || u()!.kind === 'message'
+                                }
                                 isActiveTurn={isActiveTurn()}
                                 caches={caches()}
                                 measureEpoch={measureEpoch()}
@@ -1723,20 +1883,38 @@ export function ChatRoot(props: ChatRootProps) {
                     </For>
                   </div>
                 </div>
+                <Show when={showMinimap() && state()} keyed>
+                  <TimelineMinimap
+                    rows={minimapRows()}
+                    viewport={minimapViewport()}
+                    sideGutter={contentColumnLeft()}
+                    scrollElement={scrollEl!}
+                    themeStyle={scrollElStyle}
+                    preview={minimapPreview}
+                    onSelect={(row) => {
+                      const id = units().at(row)?.itemId;
+                      if (!id) return;
+                      doScrollToItem(id, {
+                        offset: -MINIMAP_JUMP_INSET,
+                        behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches
+                          ? 'auto'
+                          : 'smooth',
+                      });
+                    }}
+                  />
+                </Show>
                 <Show when={pin()}>
                   {(ps) => {
                     // Resolve the ChatMessage reactively via itemId (stable) so
                     // a stale unit-index lookup can never hand a wrong item to
-                    // PinnedUserMessage. findItemById searches committed-then-active
-                    // so live active-turn user messages resolve too.
+                    // PinnedUserMessage. The optimistic card has no transcript item yet.
                     const pinnedItem = (): ChatMessage | undefined => {
                       const itemId = ps().itemId;
                       if (!itemId) return undefined;
-                      const transcript = state().transcript;
-                      const item = transcript.findItemById(itemId);
-                      return item && item.kind === 'message' && item.role === 'user'
-                        ? (item as ChatMessage)
-                        : undefined;
+                      const item = state().transcript.findItemById(itemId);
+                      if (item?.kind === 'message' && item.role === 'user') return item;
+                      const pending = pendingUserMessage();
+                      return pending?.id === itemId ? pending : undefined;
                     };
                     return (
                       <Show when={pinnedItem()}>
