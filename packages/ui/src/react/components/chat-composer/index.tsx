@@ -928,6 +928,19 @@ export function ChatComposer({
   // The permission band takes priority over the notice band.
   const hasBand = canShowQueuedPrompts || !!(permissionRequest ?? notice);
   const shouldHandleSubmitAttempt = !disabled && (isWorking ? !!onSubmitWhileWorking : canSubmit);
+  const stopButton = (
+    <Button
+      variant="primary"
+      tone="destructive"
+      size="xs"
+      icon
+      className={styles.sendButtonRound}
+      onClick={onStop}
+      aria-label="Stop generation"
+    >
+      <span className={styles.stopIcon} aria-hidden="true" />
+    </Button>
+  );
   const resolvedPlaceholder = disabled
     ? 'Session closed'
     : isWorking
@@ -1050,14 +1063,20 @@ export function ChatComposer({
             value={queuedEditText}
             viewportClassName={styles.editorArea}
             placeholder="Edit queued prompt"
+            ariaLabel="Edit queued prompt"
+            onEscape={finishQueuedEdit}
             disabled={disabled || savingQueuedEdit}
             onChange={setQueuedEditText}
             onSubmit={canSaveQueuedEdit ? (text) => void saveQueuedEdit(text) : undefined}
             clearOnSubmit={false}
             allowEmptySubmit={editingPrompt.hasAttachments}
-            mentionProvider={mentionProvider}
             renderMentionIcon={renderMentionIcon}
-            queryMentions={queryMentions}
+            queryMentions={async (query) => {
+              const items = await (mentionProvider
+                ? mentionProvider.search(query)
+                : queryMentions?.(query));
+              return items?.filter((item) => item.kind === 'file') ?? [];
+            }}
             popupClassName={composerThemeScope}
           />
         )}
@@ -1280,6 +1299,7 @@ export function ChatComposer({
               </Button>
             )}
 
+            {showSubmitButton && editingPrompt && isWorking && onStop && stopButton}
             {showSubmitButton ? (
               editingPrompt ? (
                 <Button
@@ -1295,17 +1315,7 @@ export function ChatComposer({
                   <Check />
                 </Button>
               ) : isWorking && !canQueuePrompt ? (
-                <Button
-                  variant="primary"
-                  tone="destructive"
-                  size="xs"
-                  icon
-                  className={styles.sendButtonRound}
-                  onClick={onStop}
-                  aria-label="Stop generation"
-                >
-                  <span className={styles.stopIcon} aria-hidden="true" />
-                </Button>
+                stopButton
               ) : (
                 <Button
                   variant="primary"

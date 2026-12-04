@@ -220,7 +220,8 @@ it('edits and sends queued prompts from explicit row actions without disturbing 
     return ok(undefined);
   });
   const sendPrompt = vi.fn();
-  const changeQueuePromptOrder = vi.fn(async () => ok(undefined));
+  const reordered = deferred<ReturnType<typeof ok<undefined>>>();
+  const changeQueuePromptOrder = vi.fn(() => reordered.promise);
   const cancelTurn = vi.fn(async () => ok(undefined));
   const store = new AcpChatStore('startup-diagnostic', 'project-1', 'task-1');
   fixture.store = store;
@@ -233,6 +234,7 @@ it('edits and sends queued prompts from explicit row actions without disturbing 
         current: () => ({
           canSubmit: true,
           canCancel: true,
+          activeTurnId: 'active-turn',
           isGenerating: true,
           pendingPermissions: [],
           queuedPrompts: queued.get(),
@@ -272,12 +274,13 @@ it('edits and sends queued prompts from explicit row actions without disturbing 
     await expect.element(visibleEditor).toHaveTextContent('Unsent follow-up draft');
     expect(edit.element().querySelector('svg.lucide-pencil')).not.toBeNull();
     await start();
-    await expect.element(visibleEditor).toHaveFocus();
+    await expect.element(page.getByRole('textbox', { name: 'Edit queued prompt' })).toHaveFocus();
+    await expect.element(page.getByRole('button', { name: 'Stop generation' })).toBeVisible();
     await expect.element(visibleEditor).toHaveTextContent(original.text);
     expect(parent.querySelector('textarea')).toBeNull();
     expect(save.element().querySelector('svg.lucide-check')).not.toBeNull();
     await editText('Discard this');
-    await act(async () => discard.click());
+    await act(async () => userEvent.keyboard('{Escape}'));
     await expect.element(visibleEditor).toHaveTextContent('Unsent follow-up draft');
     expect(editQueuedPrompt).not.toHaveBeenCalled();
     expect(queued.get()[0]?.text).toBe(original.text);
@@ -305,11 +308,14 @@ it('edits and sends queued prompts from explicit row actions without disturbing 
 
     await act(async () => runInAction(() => queued.set(prompts)));
     vi.mocked(openModal).mockClear();
-    await act(async () =>
-      page.getByRole('button', { name: 'Send queued prompt now' }).nth(1).click()
-    );
+    const sendNow = page.getByRole('button', { name: 'Send queued prompt now' }).nth(1);
+    await act(async () => {
+      await sendNow.click();
+      await sendNow.click();
+    });
     expect(changeQueuePromptOrder).toHaveBeenCalledExactlyOnceWith(['queued-2', 'queued-1']);
-    expect(cancelTurn).toHaveBeenCalledTimes(1);
+    await act(async () => reordered.resolve(ok(undefined)));
+    expect(cancelTurn).toHaveBeenCalledExactlyOnceWith('active-turn');
     expect(openModal).not.toHaveBeenCalled();
     await expect.element(visibleEditor).toHaveTextContent('Unsent follow-up draft');
   } finally {

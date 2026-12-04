@@ -132,6 +132,7 @@ export class AcpChatStore {
   private _historyRefreshTask: Promise<void> | null = null;
   private _historyEpoch = 0;
   private _disposed = false;
+  private _sendingQueuedPromptNow = false;
   private _attachmentRecovery: Scope | null = null;
   private _attachedHostGeneration: number | undefined;
   private _bootstrapFailed = false;
@@ -602,8 +603,13 @@ export class AcpChatStore {
   }
 
   sendQueuedPromptNow(id: string): void {
-    if (!this.liveActionsEnabled) return;
-    void this._sendQueuedPromptNow(id);
+    if (!this.liveActionsEnabled || this._sendingQueuedPromptNow) return;
+    this._sendingQueuedPromptNow = true;
+    void this._sendQueuedPromptNow(id)
+      .catch((error: unknown) => this._toastError('Failed to send queued prompt', error))
+      .finally(() => {
+        this._sendingQueuedPromptNow = false;
+      });
   }
 
   exportTranscript(kind: 'parsed' | 'raw'): void {
@@ -848,21 +854,25 @@ export class AcpChatStore {
   }
 
   private async _sendQueuedPromptNow(id: string): Promise<void> {
-    const current = this._queuedPromptModels();
-    if (!current.some((prompt) => prompt.id === id)) return;
+    const session = this.session;
+    if (!session) return;
+    const { activeTurnId, queuedPrompts } = session.sessionState.current();
+    if (!queuedPrompts.some((prompt) => prompt.id === id)) return;
 
-    const shouldCancelActiveTurn = this.affordances.isWorking;
-    const ids = [id, ...current.map((prompt) => prompt.id).filter((promptId) => promptId !== id)];
-    const reorderResult = await this.session?.changeQueuePromptOrder(ids);
-    if (!reorderResult?.success) {
-      this._toastError('Failed to send queued prompt', reorderResult?.error);
+    const ids = [
+      id,
+      ...queuedPrompts.map((prompt) => prompt.id).filter((promptId) => promptId !== id),
+    ];
+    const reorderResult = await session.changeQueuePromptOrder(ids);
+    if (!reorderResult.success) {
+      this._toastError('Failed to send queued prompt', reorderResult.error);
       return;
     }
 
-    if (!shouldCancelActiveTurn) return;
-    const cancelResult = await this.session?.cancelTurn();
-    if (!cancelResult?.success) {
-      this._toastError('Failed to send queued prompt', cancelResult?.error);
+    if (!activeTurnId || this.session !== session || this._disposed) return;
+    const cancelResult = await session.cancelTurn(activeTurnId);
+    if (!cancelResult.success) {
+      this._toastError('Failed to send queued prompt', cancelResult.error);
     }
   }
 
