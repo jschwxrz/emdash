@@ -716,9 +716,9 @@ export function ChatRoot(props: ChatRootProps) {
     undefined,
     { equals: (a, b) => a.length === b.length && a.every((row, i) => row === b[i]) }
   );
+  const hasMinimapNavigation = () => minimapRows().length >= MINIMAP_MIN_PROMPTS;
   const showMinimap = () =>
-    minimapRows().length >= MINIMAP_MIN_PROMPTS &&
-    totalHeight() + padTop() + padBottom() > viewHeight();
+    hasMinimapNavigation() && totalHeight() + padTop() + padBottom() > viewHeight();
   const [minimapViewport, setMinimapViewport] = createSignal<MinimapViewport>(
     { start: null, end: null, current: null, next: null },
     {
@@ -1723,6 +1723,7 @@ export function ChatRoot(props: ChatRootProps) {
                     scrollEl = el;
                   }}
                   data-chat-scroll
+                  data-minimap-navigation={hasMinimapNavigation()}
                   role="region"
                   aria-label="Chat transcript"
                   tabIndex={contentH() > viewHeight() ? 0 : undefined}

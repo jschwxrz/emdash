@@ -28,7 +28,8 @@ export function TimelineMinimap(props: TimelineMinimapProps) {
   let root!: HTMLDivElement;
   let rail!: HTMLDivElement;
   const [height, setHeight] = createSignal(64);
-  const [active, setActive] = createSignal<number | null>(null);
+  const [hoverIndex, setHoverIndex] = createSignal<number | null>(null);
+  const [keyboardIndex, setKeyboardIndex] = createSignal<number | null>(null);
   const [passThrough, setPassThrough] = createSignal(false);
   let pressedOnRail = false;
   let stopWatchingMouse: (() => void) | undefined;
@@ -77,7 +78,7 @@ export function TimelineMinimap(props: TimelineMinimapProps) {
     });
   });
   const activeIndex = () => {
-    const index = active();
+    const index = keyboardIndex() ?? hoverIndex();
     return index !== null && index < props.rows.length ? index : null;
   };
   const activeMark = () => {
@@ -97,8 +98,9 @@ export function TimelineMinimap(props: TimelineMinimapProps) {
   const select = (index: number | null) => {
     if (index !== null && props.rows[index] !== undefined) props.onSelect(props.rows[index]);
   };
+  const currentKeyboardIndex = () => keyboardIndex() ?? props.viewport.current ?? 0;
   const move = (delta: number) =>
-    setActive((index) => Math.max(0, Math.min(props.rows.length - 1, (index ?? 0) + delta)));
+    setKeyboardIndex(Math.max(0, Math.min(props.rows.length - 1, currentKeyboardIndex() + delta)));
 
   const previous = () => (props.viewport.current === null ? null : props.viewport.current - 1);
   const next = () => props.viewport.next;
@@ -173,15 +175,15 @@ export function TimelineMinimap(props: TimelineMinimapProps) {
           aria-label={
             preview()?.prompt ? `Jump to message: ${preview()?.prompt}` : 'Jump to message'
           }
-          onFocus={() => setActive((index) => index ?? props.viewport.current ?? 0)}
-          onBlur={() => setActive(null)}
+          onFocus={() => setKeyboardIndex(props.viewport.current ?? 0)}
+          onBlur={() => setKeyboardIndex(null)}
           onMouseDown={(event) => event.preventDefault()}
           onMouseMove={(event) => {
-            if (event.buttons === 0 || pressedOnRail) setActive(pointIndex(event));
+            if (event.buttons === 0 || pressedOnRail) setHoverIndex(pointIndex(event));
           }}
-          onMouseLeave={() => setActive(null)}
+          onMouseLeave={() => setHoverIndex(null)}
           onClick={(event) => {
-            select(event.detail === 0 ? activeIndex() : pointIndex(event));
+            select(event.detail === 0 ? currentKeyboardIndex() : pointIndex(event));
             if (event.detail > 0) event.currentTarget.blur();
           }}
           onKeyDown={(event) => {
@@ -194,14 +196,15 @@ export function TimelineMinimap(props: TimelineMinimapProps) {
                 move(-1);
                 break;
               case 'Home':
-                setActive(0);
+                setKeyboardIndex(0);
                 break;
               case 'End':
-                setActive(props.rows.length - 1);
+                setKeyboardIndex(props.rows.length - 1);
                 break;
               case 'Escape':
                 if (activeIndex() === null) return;
-                setActive(null);
+                setKeyboardIndex(null);
+                setHoverIndex(null);
                 break;
               default:
                 return;

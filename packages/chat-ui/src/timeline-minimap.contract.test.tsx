@@ -6,7 +6,7 @@ import { createChatView } from '@/chat-view';
 import { createChatState } from '@/state/chat-state';
 
 describe('chat timeline minimap', () => {
-  it.each([2, 12])('renders navigation marks only when %i prompts overflow', async (count) => {
+  it.each([1, 2, 12])('renders navigation marks only when %i prompts overflow', async (count) => {
     const context = createChatContext({ theme: DEFAULT_THEME });
     const state = createChatState(context);
     state.transcript.history.seed(
@@ -27,7 +27,7 @@ describe('chat timeline minimap', () => {
             id: `minimap-reply-${i}`,
             seq: 1,
             role: 'assistant',
-            text: `Reply ${i + 1}`,
+            text: count === 1 ? 'A long reply. '.repeat(400) : `Reply ${i + 1}`,
           },
         ],
         outcome: { kind: 'done' },
@@ -39,13 +39,14 @@ describe('chat timeline minimap', () => {
     const view = createChatView({ context, state, parent: host });
     const scroll = host.querySelector<HTMLElement>('[data-chat-scroll]')!;
     try {
-      await expect.poll(() => getComputedStyle(scroll).scrollbarWidth).toBe('none');
-      await expect.poll(() => scroll.scrollHeight > scroll.clientHeight).toBe(count > 2);
+      await expect
+        .poll(() => getComputedStyle(scroll).scrollbarWidth)
+        .toBe(count === 1 ? 'auto' : 'none');
+      await expect.poll(() => scroll.scrollHeight > scroll.clientHeight).toBe(count !== 2);
       const getMinimap = () => host.querySelector('[data-timeline-minimap]');
       await expect.poll(() => Boolean(getMinimap())).toBe(count > 2);
       const minimap = getMinimap();
-      if (count === 2) {
-        expect(scroll.scrollHeight).toBe(scroll.clientHeight);
+      if (count <= 2) {
         expect(minimap).toBeNull();
         return;
       }
@@ -72,7 +73,10 @@ describe('chat timeline minimap', () => {
       expect(target.textContent).toContain('Prompt 12');
       expect(target.textContent).toContain('Reply 12');
       target.focus();
-      await userEvent.keyboard('{End}{Enter}');
+      await userEvent.keyboard('{End}');
+      target.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientY: box.top + 1 }));
+      target.dispatchEvent(new MouseEvent('mouseleave'));
+      await userEvent.keyboard('{Enter}');
       await expect.poll(() => marks.at(-1)?.getAttribute('data-in-view')).toBe('true');
       expect(marks[0].getAttribute('data-in-view')).toBe('false');
 

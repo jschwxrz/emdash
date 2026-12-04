@@ -38,7 +38,14 @@ export const scrollContainer = style({
   width: '100%',
   overflowX: 'hidden',
   overflowY: 'auto',
-  scrollbarWidth: 'none',
+  scrollbarGutter: 'stable',
+  '@media': {
+    '(pointer: fine)': {
+      selectors: {
+        '&[data-minimap-navigation="true"]': { scrollbarWidth: 'none' },
+      },
+    },
+  },
   // Horizontal breathing room so the centered content column never touches the
   // viewport edge when the viewport is narrower than CONTAINER_WIDTH. Applied on
   // this flow ancestor (not the content column) so the width probe and the
