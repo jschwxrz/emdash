@@ -422,7 +422,9 @@ export class SessionManager {
       return acpErr.conversationNotFound(conversationId);
     }
     const record = this.readyRecord(conversationId);
-    return record ? record.cell.editQueuedPrompt(id, input) : ok();
+    return record
+      ? record.cell.editQueuedPrompt(id, input)
+      : acpErr.invalidState('Prompt is no longer queued');
   }
 
   removeQueuedPrompt(conversationId: string, id: string): Result<void, AcpDeleteQueuedPromptError> {
