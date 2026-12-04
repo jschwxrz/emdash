@@ -464,14 +464,11 @@ export function ChatRoot(props: ChatRootProps) {
   // INVARIANT: derives from virt.total() (real measured heights) and is added
   // only in contentH — never fed back into virt — so there is no feedback loop
   // and the heightmap is never polluted with reserve padding.
-  //
-  // Gated by pinUserMessages so views that don't need this behavior are unaffected.
-  // lastUserUnitIdx() is memoized on transcript changes, not per streaming tick.
   const activeTurnReserve = () => {
     if (!props.pinUserMessages) return 0;
-    const idx = lastUserUnitIdx();
-    if (idx < 0) return 0;
-    const tailHeight = totalHeight() - virt.top(idx);
+    const user = lastUserUnit();
+    if (!user?.reserve || user.index < 0) return 0;
+    const tailHeight = totalHeight() - virt.top(user.index);
     // Subtract padBottom (composer height + TRANSCRIPT_VERTICAL_PADDING) so the
     // reserve grants exactly enough room to bring the user message flush to the
     // top edge, not past it. Without this, a short agent response allows the
@@ -479,7 +476,11 @@ export function ChatRoot(props: ChatRootProps) {
     return Math.max(0, viewHeight() - padBottom() - tailHeight);
   };
 
-  const contentH = () => totalHeight() + padTop() + padBottom() + activeTurnReserve();
+  const contentH = () => {
+    const height = totalHeight() + padTop() + padBottom();
+    // A fitting transcript needs no scroll range, even when a new prompt is pinned.
+    return height > viewHeight() ? height + activeTurnReserve() : height;
+  };
   const maxScrollTop = () => Math.max(0, contentH() - viewHeight());
 
   // ── Flat unit view (two-tier, incremental) ────────────────────────────────
@@ -700,42 +701,41 @@ export function ChatRoot(props: ChatRootProps) {
     );
   });
 
-  // ── Last user message unit index ──────────────────────────────────────────
-  // Finds the first unit index (in the full units() view) for the last user-
-  // role message. Scans activeTurn first so the reserve picks up the freshly-
-  // sent message during streaming (ACP bundles the prompt + response into one
-  // activeTurn), then falls back to committed. Used by reservedBottom below.
-  //
-  // Memoized on committedUnitsVersion + activeTurn identity so it does not
-  // recompute on every streaming text patch (only on structural turn changes).
-  const lastUserUnitIdx = createMemo(() => {
+  // ── Last user message unit ────────────────────────────────────────────────
+  const lastUserUnit = createMemo<{
+    model: ChatState;
+    id: string;
+    index: number;
+    reserve: boolean;
+  } | null>((previous) => {
     committedUnitsVersion();
-    const transcript = state().transcript.state;
-    let targetId: string | null = null;
-
-    // 1. Scan activeTurn backward for the latest user message.
+    const model = state();
+    const transcript = model.transcript.state;
+    const pending = model.session.state.pendingPrompt;
     const active = transcript.activeTurnSnapshot;
-    if (active) {
-      for (let i = active.items.length - 1; i >= 0; i--) {
-        const item = active.items[i];
-        if (item && item.kind === 'message' && (item as ChatMessage).role === 'user') {
-          targetId = item.id;
-          break;
-        }
-      }
-    }
+    const liveId = pending?.id ?? (active ? findLastUserMessageId([active]) : null);
+    const displayed = transcript.displayTurns;
+    const id = liveId ?? findLastUserMessageId(displayed);
+    if (id === null) return null;
 
-    // 2. Include outgoing turns retained while their history page is pending.
-    if (targetId === null) {
-      targetId = findLastUserMessageId(transcript.displayTurns);
-    }
-
-    if (targetId === null) return -1;
-
-    // 3. Map itemId to its first unit index via the O(1) committed map +
-    //    O(activeTurn) scan — no full units() scan needed.
-    return firstUnitIndexOf(targetId);
-  });
+    // The displayed history also contains outgoing turns awaiting acknowledgment.
+    const committed = transcript.committedTurns;
+    const outgoing =
+      liveId === null &&
+      displayed.length > committed.length &&
+      id !== findLastUserMessageId(committed);
+    // Keep the prompt in place when history acknowledges the turn in this view.
+    // On attach to completed history, only the real rows contribute to scroll height.
+    const reservedHere = previous?.model === model && previous.id === id && previous.reserve;
+    // A pending prompt follows the active tier, whose length can change independently.
+    if (pending) activeUnits();
+    return {
+      model,
+      id,
+      index: firstUnitIndexOf(id),
+      reserve: liveId !== null || outgoing || reservedHere,
+    };
+  }, null);
 
   // ── Pure geometry compute functions (called from write phase only) ─────────
   //
@@ -782,7 +782,7 @@ export function ChatRoot(props: ChatRootProps) {
     if (!props.pinUserMessages) return null;
     const committedTurns = userTurns();
     // Include the active-turn user message so it can pin to the top too.
-    const activeIdx = lastUserUnitIdx();
+    const activeIdx = lastUserUnit()?.index ?? -1;
     const turns =
       activeIdx >= 0 &&
       (committedTurns.length === 0 || activeIdx > committedTurns[committedTurns.length - 1])
@@ -834,7 +834,7 @@ export function ChatRoot(props: ChatRootProps) {
    * computePin. Called from writePhase using the frame's shadow geometry.
    */
   function computeActiveUserVisible(st: number, vh: number, pt: number): boolean {
-    const idx = lastUserUnitIdx();
+    const idx = lastUserUnit()?.index ?? -1;
     if (idx < 0) return true; // no user message yet — nothing to chase
     const us = units();
     const itemId = us.at(idx)?.itemId;
@@ -910,7 +910,7 @@ export function ChatRoot(props: ChatRootProps) {
   // committedUnitsArr); active tier falls back to a small linear scan
   // (activeTurn is always short — typically ≤ 5 units per streaming turn).
   // Called from projectAnchor every frame when intent is 'anchor', and from
-  // lastUserUnitIdx. Declared as a function (not const) so it is hoisted and
+  // lastUserUnit. Declared as a function (not const) so it is hoisted and
   // accessible from memos created earlier in the component body.
   function firstUnitIndexOf(id: string): number {
     const committedIdx = committedIndexById.get(id);

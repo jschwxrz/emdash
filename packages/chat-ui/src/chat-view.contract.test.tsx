@@ -12,7 +12,7 @@ import { createChatContext } from '@/chat-context';
 import { createChatView } from '@/chat-view';
 import { generateMockTranscript } from '@/mock-transcript';
 import type { ChatPlanEntry, TranscriptTurn } from '@/model';
-import { createChatState } from '@/state/chat-state';
+import { createChatState, pinTopMode } from '@/state/chat-state';
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -262,6 +262,98 @@ describe('plan preview fade', () => {
 });
 
 describe('ChatView.setModel', () => {
+  it.each(['saved history', 'a previously live turn'])(
+    'opens a short completed chat at its normal inset after %s',
+    async (source) => {
+      const ctx = createChatContext({ theme: DEFAULT_THEME });
+      const other = createChatState(ctx, { uri: 'other-chat' });
+      const short = createChatState(ctx, { uri: 'short-chat' });
+      const turn: TranscriptTurn = {
+        id: 'short-turn',
+        seq: 0,
+        initiator: 'user',
+        items: [
+          {
+            kind: 'message',
+            id: 'short-user',
+            seq: 0,
+            role: 'user',
+            text: 'Hi',
+            promptId: 'pending-user',
+          },
+          {
+            kind: 'message',
+            id: 'short-reply',
+            seq: 1,
+            role: 'assistant',
+            text: 'Hi! What can I help with?',
+          },
+        ],
+      };
+      other.transcript.history.seed(generateMockTranscript(12, 2));
+      if (source === 'saved history') {
+        short.transcript.history.seed([{ ...turn, outcome: { kind: 'done' } }]);
+      }
+
+      const host = document.createElement('div');
+      host.style.cssText = 'position:fixed;top:0;left:0;width:800px;height:720px;';
+      document.body.appendChild(host);
+      const view = createChatView({
+        context: ctx,
+        state: other,
+        parent: host,
+        composer: 'slot',
+        stickToBottom: true,
+        pinUserMessages: true,
+      });
+
+      try {
+        const composer = document.createElement('div');
+        composer.style.height = '82px';
+        view.composerSlot!.appendChild(composer);
+        const scroll = host.querySelector<HTMLElement>('[data-chat-scroll]')!;
+        const promptCard = (id: string) =>
+          host.querySelector<HTMLElement>(`[data-chat-canvas] [data-user-card="${id}"]`);
+        const shortLayout = (id = 'short-user') => {
+          const prompt = promptCard(id);
+          if (!prompt) return null;
+          return {
+            inset: prompt.getBoundingClientRect().top - scroll.getBoundingClientRect().top,
+            scrollTop: scroll.scrollTop,
+            overflow: scroll.scrollHeight - scroll.clientHeight,
+          };
+        };
+        const fittedLayout = { inset: 32, scrollTop: 0, overflow: 0 };
+
+        view.setModel(short);
+        if (source === 'saved history') {
+          await expect.poll(shortLayout).toEqual(fittedLayout);
+        } else {
+          short.session.setPendingPrompt({ id: 'pending-user', text: 'Hi', attachments: [] });
+          view.setScrollMode(pinTopMode('pending-user'));
+          await expect.poll(() => shortLayout('pending-user')).toEqual(fittedLayout);
+
+          short.transcript.activeTurn.set(turn);
+          await expect.poll(shortLayout).toEqual(fittedLayout);
+          short.transcript.activeTurn.commit();
+          await expect.poll(shortLayout).toEqual(fittedLayout);
+        }
+
+        view.setModel(other);
+        await expect.poll(() => scroll.scrollTop).toBeGreaterThan(32);
+        expect(promptCard('short-user')).toBeNull();
+        view.setModel(short);
+        await expect.poll(shortLayout).toEqual(fittedLayout);
+      } finally {
+        view.dispose();
+        short.dispose();
+        other.dispose();
+        ctx.dispose();
+        host.remove();
+      }
+    }
+  );
+
   it('swaps models without throwing', async () => {
     const ctx = createChatContext({ theme: DEFAULT_THEME });
     const stateA = createChatState(ctx, { uri: 'conv-a' });
