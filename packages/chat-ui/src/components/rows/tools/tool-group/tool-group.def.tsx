@@ -161,6 +161,7 @@ function ChildStack(props: { node: ItemNode; ctx: RenderCtx; vars: ToolGroupVars
     <For each={props.node.children}>
       {(child, i) => (
         <div
+          data-activity-item={child.item.id}
           style={{
             'margin-top': i() > 0 ? `${props.vars.childGap}px` : undefined,
           }}

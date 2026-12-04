@@ -160,6 +160,28 @@ describe('Markdown table overflow', () => {
     expect(viewport.clientHeight).toBe(table.offsetHeight);
   });
 
+  it('fits the height reserved for mixed prose and long tokens in narrow cells', async () => {
+    const { host, context } = mountTable(
+      [
+        '| First column | Description of the table | Other column |',
+        '| --- | --- | --- |',
+        `| row | Many words after ${'A'.repeat(60)} long boundary | value |`,
+        '| row | Mixed 日本語 with emoji 🙂 and /some-long/path/to-a-file.ts | value |',
+      ].join('\n'),
+      300
+    );
+    await waitForFontMeasurement(context);
+
+    const table = host.querySelector('table')!;
+    const viewport = table.parentElement!;
+    expect(viewport.clientHeight).toBeGreaterThanOrEqual(table.offsetHeight);
+    expect(viewport.scrollHeight).toBe(viewport.clientHeight);
+    const reservedHeight = viewport.clientHeight;
+    host.style.width = '800px';
+    await expect.poll(() => viewport.clientHeight).toBeLessThan(reservedHeight);
+    expect(viewport.scrollHeight).toBe(viewport.clientHeight);
+  });
+
   it('scrolls only the table when its minimum column widths exceed the chat lane', async () => {
     const columns = Array.from({ length: 10 }, (_, i) => `Column ${i + 1}`);
     const { host, context } = mountTable(

@@ -612,6 +612,40 @@ export function ChatRoot(props: ChatRootProps) {
 
   const userTopGap = UNIT_REGISTRY.message?.margin?.top ?? 8;
 
+  let activityJump: { itemId: string; groupId: string; state: ChatState } | undefined;
+
+  function revealActivityJump(visibleRows: readonly number[]) {
+    const jump = activityJump;
+    if (!jump) return;
+    if (jump.state !== state()) {
+      activityJump = undefined;
+      return;
+    }
+    const groupIndex = firstUnitIndexOf(jump.groupId);
+    if (!visibleRows.includes(groupIndex)) return;
+    activityJump = undefined;
+    // The row may have just been mounted by the virtualizer in this frame.
+    queueMicrotask(() => {
+      const row = rowEls.get(groupIndex);
+      if (!row?.isConnected || jump.state !== state()) return;
+      const item = row.querySelector<HTMLElement>(
+        `[data-activity-item="${CSS.escape(jump.itemId)}"]`
+      );
+      if (!item) return;
+      let details = item.closest<HTMLElement>('[data-activity-details]');
+      while (details) {
+        const { top, bottom } = item.getBoundingClientRect();
+        const viewportTop = details.getBoundingClientRect().top + details.clientTop;
+        if (top < viewportTop || bottom - top > details.clientHeight) {
+          details.scrollTop += top - viewportTop;
+        } else {
+          details.scrollTop += Math.max(0, bottom - viewportTop - details.clientHeight);
+        }
+        details = details.parentElement?.closest<HTMLElement>('[data-activity-details]') ?? null;
+      }
+    });
+  }
+
   // ── Write-phase-owned geometry output signals ─────────────────────────────
   // These are the ONLY write targets for the visible-row set and the pin
   // overlay. They are written exclusively by commit() in the write phase, using
@@ -910,6 +944,26 @@ export function ChatRoot(props: ChatRootProps) {
     return firstUnitIndexOf(id);
   }
 
+  function enclosingToolGroup(id: string) {
+    function pathToItem(node: ItemNode): string[] | undefined {
+      if (node.item.id === id) return [];
+      for (const child of node.children) {
+        const path = pathToItem(child);
+        if (path) return [node.item.id, ...path];
+      }
+      return undefined;
+    }
+
+    const currentUnits = units();
+    for (let index = 0; index < currentUnits.length; index++) {
+      const unit = currentUnits.at(index);
+      if (unit?.kind !== 'tool-group') continue;
+      const path = pathToItem(unit.data as ItemNode);
+      if (path) return { index, itemId: unit.itemId, path };
+    }
+    return undefined;
+  }
+
   // The ONE function that writes scrollTop. Flush canvas height first so the
   // browser never clamps scrollTop to a stale (outgoing) canvas height — this
   // is the root cause of "open at top after tab switch".
@@ -919,11 +973,23 @@ export function ChatRoot(props: ChatRootProps) {
     if (canvasEl) canvasEl.style.height = `${contentH()}px`;
 
     if (m.kind === 'anchor') {
-      const i = unitIndexOf(m.itemId);
+      let scrollAnchor = m;
+      let i = unitIndexOf(m.itemId);
+      if (i < 0 && props.compactActivity) {
+        const group = enclosingToolGroup(m.itemId);
+        if (group) {
+          // A work block can absorb the row the reader was anchored to on completion.
+          scrollAnchor = { kind: 'anchor', itemId: group.itemId, edge: 'top', offset: 0 };
+          setAnchor(scrollAnchor);
+          i = group.index;
+        }
+      }
       if (i >= 0) {
         const rowTop = virt.top(i) + padTop();
         const target =
-          m.edge === 'top' ? rowTop + m.offset : rowTop + virt.size(i) - viewHeight() + m.offset;
+          scrollAnchor.edge === 'top'
+            ? rowTop + scrollAnchor.offset
+            : rowTop + virt.size(i) - viewHeight() + scrollAnchor.offset;
         const next = Math.max(0, Math.min(target, maxScrollTop()));
         // Sub-pixel no-op guard: if the settle correction is smaller than 1 px
         // (anchor already matches the current position), skip the write so the
@@ -1139,6 +1205,7 @@ export function ChatRoot(props: ChatRootProps) {
       pin: nextPin,
     };
     commit(next, nextVisible);
+    revealActivityJump(nextVisible);
 
     emitAtBottom(maxScrollTop() - shadowScrollTop <= STICK_THRESHOLD_PX);
 
@@ -1272,6 +1339,7 @@ export function ChatRoot(props: ChatRootProps) {
 
   // ── Scroll helpers ────────────────────────────────────────────────────────
   const doScrollToTop = (opts?: { behavior?: ScrollBehavior }) => {
+    activityJump = undefined;
     const el = scrollEl;
     if (!el) return;
     const firstUnit = units().at(0);
@@ -1288,6 +1356,7 @@ export function ChatRoot(props: ChatRootProps) {
   };
 
   const doScrollToBottom = (opts?: { behavior?: ScrollBehavior }) => {
+    activityJump = undefined;
     const el = scrollEl;
     if (!el) return;
     const target = maxScrollTop();
@@ -1302,6 +1371,7 @@ export function ChatRoot(props: ChatRootProps) {
   };
 
   const doScrollToItem = (id: string, opts?: ScrollToItemOptions) => {
+    activityJump = undefined;
     const el = scrollEl;
     if (!el) return;
 
@@ -1309,23 +1379,13 @@ export function ChatRoot(props: ChatRootProps) {
     let targetId = id;
     let unitIdx = firstUnitIndexOf(id);
     if (unitIdx < 0 && props.compactActivity) {
-      function enclosingGroups(node: ItemNode): string[] | undefined {
-        if (node.item.id === id) return [];
-        for (const child of node.children) {
-          const parents = enclosingGroups(child);
-          if (parents) return [node.item.id, ...parents];
-        }
-        return undefined;
-      }
-      for (let i = 0; i < us.length; i++) {
-        const unit = us.at(i);
-        if (unit?.kind !== 'tool-group') continue;
-        const parents = enclosingGroups(unit.data as ItemNode);
-        if (!parents) continue;
-        for (const parent of parents) viewState().setCollapsed(parent, true);
-        targetId = unit.itemId;
-        unitIdx = i;
-        break;
+      const group = enclosingToolGroup(id);
+      if (group) {
+        for (const parent of group.path) viewState().setCollapsed(parent, true);
+        activityJump = { itemId: id, groupId: group.itemId, state: state() };
+        targetId = group.itemId;
+        unitIdx = group.index;
+        scheduler.request();
       }
     }
     if (unitIdx < 0) return;

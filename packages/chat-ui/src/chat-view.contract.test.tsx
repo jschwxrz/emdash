@@ -666,11 +666,16 @@ describe('compact transcript activity', () => {
       expect(header()?.textContent).not.toContain('Worked so far');
 
       // Programmatic navigation opens the containing disclosure for a hidden item.
-      view.scrollToItem('read-0');
+      view.scrollToItem('read-27');
       await expect.poll(() => header()?.getAttribute('aria-expanded')).toBe('true');
       const detail = host.querySelector<HTMLElement>('[data-activity-details]')!;
       expect(detail.clientHeight).toBeLessThanOrEqual(320);
       expect(detail.scrollHeight).toBeGreaterThan(detail.clientHeight);
+      const target = detail.querySelector<HTMLElement>('[data-activity-item="read-27"]')!;
+      await expect.poll(() => detail.scrollTop).toBeGreaterThan(0);
+      expect(target.getBoundingClientRect().bottom).toBeLessThanOrEqual(
+        detail.getBoundingClientRect().bottom + 1
+      );
 
       state.transcript.activeTurn.set({
         ...turn,
@@ -846,6 +851,64 @@ describe('compact transcript activity', () => {
         'Command'
       );
       expect(details.textContent?.match(/ls src/g)).toHaveLength(1);
+    } finally {
+      view.dispose();
+      state.dispose();
+      context.dispose();
+      host.remove();
+    }
+  });
+
+  it('keeps the settled work row in view when the anchor moves into its disclosure', async () => {
+    const context = createChatContext({ theme: DEFAULT_THEME });
+    const state = createChatState(context);
+    const host = document.createElement('div');
+    host.style.cssText = 'position:fixed;top:0;left:0;width:840px;height:340px;';
+    document.body.append(host);
+    const view = createChatView({ context, state, parent: host, compactActivity: true });
+    const turn: TranscriptTurn = {
+      id: 'anchor-turn',
+      seq: 0,
+      initiator: 'user',
+      items: [
+        { kind: 'message', id: 'question', seq: 0, role: 'user', text: 'Inspect the repository' },
+        {
+          kind: 'message',
+          id: 'progress',
+          seq: 1,
+          role: 'assistant',
+          text: 'Inspecting the build configuration',
+        },
+        {
+          kind: 'read-tool-call',
+          id: 'read-config',
+          seq: 2,
+          toolCallId: 'read-config',
+          title: 'Read configuration',
+          status: 'done',
+        },
+        { ...assistantReply, text: assistantReply.text.repeat(160) },
+      ],
+    };
+
+    try {
+      state.transcript.activeTurn.set(turn, 'generating');
+      await nextPaint();
+      view.scrollToItem('progress');
+      await nextPaint();
+      await expect.poll(() => state.scroll.get()).toMatchObject({ itemId: 'progress' });
+
+      state.transcript.activeTurn.commit('done');
+      const fold = () => host.querySelector<HTMLElement>('[data-activity-group="turn"]');
+      await expect
+        .poll(() => state.scroll.get())
+        .toMatchObject({
+          kind: 'anchor',
+          itemId: 'anchor-turn:work:progress',
+        });
+      const top = fold()!.getBoundingClientRect().top;
+      expect(top).toBeGreaterThanOrEqual(-1);
+      expect(top).toBeLessThan(60);
     } finally {
       view.dispose();
       state.dispose();

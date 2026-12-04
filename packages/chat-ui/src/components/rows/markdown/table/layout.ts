@@ -1,6 +1,6 @@
 /** Pure geometry for a Markdown table with wrapping cells. */
 
-import { layout, measureNaturalWidth, prepareWithSegments } from '@chenglou/pretext';
+import { layoutWithLines, measureNaturalWidth, prepareWithSegments } from '@chenglou/pretext';
 import type { FontConfig } from '@core/config';
 import type { TableLaidOut } from '@core/layout/layout-types';
 import { reserveHeight } from '@core/layout/reserve-height';
@@ -58,9 +58,10 @@ export function layoutTable(
   const rows = [block.header, ...block.rows].map((row, rowIndex) => {
     const { font } = rowIndex === 0 ? fonts.bold : fonts.body;
     return cellChrome.map((chrome, index) => {
-      const cell = prepareWithSegments(row[index] ?? '', font);
+      const text = row[index] ?? '';
+      const cell = prepareWithSegments(text, font);
       preferred[index] = Math.max(preferred[index], Math.ceil(measureNaturalWidth(cell)) + chrome);
-      return cell;
+      return { cell, text };
     });
   });
 
@@ -68,14 +69,18 @@ export function layoutTable(
   const tableWidth = colWidths.reduce((sum, width) => sum + width, 0);
   const { lineHeight } = fonts.body;
   let content = 0;
-  for (const row of rows) {
+  // Render the measured line breaks so the cells cannot outgrow the reserved height.
+  const [header, ...body] = rows.map((row) => {
     let rowHeight = lineHeight;
-    row.forEach((cell, index) => {
+    const cells = row.map(({ cell, text }, index) => {
       const width = Math.max(1, colWidths[index] - cellChrome[index]);
-      rowHeight = Math.max(rowHeight, layout(cell, width, lineHeight).height);
+      const { lines, height } = layoutWithLines(cell, width, lineHeight);
+      rowHeight = Math.max(rowHeight, height);
+      return { text, lines: lines.map((line) => line.text) };
     });
     content += rowHeight + 2 * TABLE_CELL_PAD_Y;
-  }
+    return cells;
+  });
   const height =
     reserveHeight({ content, border: TABLE_BORDER, borderLines: rows.length + 1 }) +
     (tableWidth > available ? TABLE_SCROLLBAR_SIZE : 0);
@@ -88,7 +93,7 @@ export function layoutTable(
     contentWidth: tableWidth,
     colWidths,
     tableWidth,
-    header: block.header,
-    rows: block.rows,
+    header,
+    rows: body,
   };
 }
