@@ -62,7 +62,7 @@ import { Virtualizer } from './core/virtualizer';
 import type { ChatItem, ChatMessage, TranscriptTurn } from './model';
 import type { ChatState, ScrollMode } from './state/chat-state';
 import { flattenTier, makeUnitsView, collectUserTurnUnits } from './state/flatten';
-import type { UnitsView } from './state/flatten';
+import type { ItemNode, UnitsView } from './state/flatten';
 import type { LayoutSnapshot, PinSnapshot } from './state/geometry';
 import { samePin, sameRange } from './state/geometry';
 import {
@@ -258,6 +258,7 @@ export type ChatRootProps = {
    * transcript while scrolling. Defaults to false.
    */
   pinUserMessages?: boolean;
+  compactActivity?: boolean;
   /**
    * Controls whether ChatRoot renders an internal composer slot.
    * - `'slot'`: render a sticky bottom slot; internal ResizeObserver drives padBottom.
@@ -488,6 +489,7 @@ export function ChatRoot(props: ChatRootProps) {
     caches: caches(),
     expanded: (_id: string) => false,
     active,
+    compactActivity: props.compactActivity,
     plan: () => state().session.state.plan,
     pendingToolCallIds: () => state().session.state.pendingToolCallIds,
     terminalOutput: (terminalId: string) => state().session.state.terminalOutput(terminalId),
@@ -1304,9 +1306,24 @@ export function ChatRoot(props: ChatRootProps) {
     if (!el) return;
 
     const us = units();
-    let unitIdx = -1;
-    for (let i = 0; i < us.length; i++) {
-      if (us.at(i)?.itemId === id) {
+    let targetId = id;
+    let unitIdx = firstUnitIndexOf(id);
+    if (unitIdx < 0 && props.compactActivity) {
+      function enclosingGroups(node: ItemNode): string[] | undefined {
+        if (node.item.id === id) return [];
+        for (const child of node.children) {
+          const parents = enclosingGroups(child);
+          if (parents) return [node.item.id, ...parents];
+        }
+        return undefined;
+      }
+      for (let i = 0; i < us.length; i++) {
+        const unit = us.at(i);
+        if (unit?.kind !== 'tool-group') continue;
+        const parents = enclosingGroups(unit.data as ItemNode);
+        if (!parents) continue;
+        for (const parent of parents) viewState().setCollapsed(parent, true);
+        targetId = unit.itemId;
         unitIdx = i;
         break;
       }
@@ -1315,7 +1332,7 @@ export function ChatRoot(props: ChatRootProps) {
 
     let itemTotalH = 0;
     for (let i = unitIdx; i < us.length; i++) {
-      if (us.at(i)?.itemId !== id) break;
+      if (us.at(i)?.itemId !== targetId) break;
       itemTotalH += virt.size(i);
     }
 
@@ -1696,6 +1713,9 @@ export function ChatRoot(props: ChatRootProps) {
                                 virt={virt}
                                 onHeightChanged={onHeightChanged}
                                 tweenRegistry={tweenRegistry}
+                                animateDisclosures={
+                                  !props.compactActivity || u()!.kind === 'message'
+                                }
                                 isActiveTurn={isActiveTurn()}
                                 caches={caches()}
                                 measureEpoch={measureEpoch()}

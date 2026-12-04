@@ -2,11 +2,11 @@
  * Table — Solid component rendering a TableLaidOut block.
  *
  * Uses BlockFrame (not MeasuredBlockFrame) because the height is fully
- * determined by the formula in layoutTable — no DOM write-back needed.
+ * determined by the wrapped cell measurements in layoutTable.
  *
  * Pretext-measured column widths are projected through <colgroup> and fixed
- * table layout. Wide tables scroll horizontally inside the wrapper without
- * making the DOM a second source of geometry.
+ * table layout. Cells wrap at those widths and wide tables scroll only when
+ * the minimum column widths exceed the lane.
  *
  * Each cell receives a native `title` attribute so the full content is
  * accessible on hover via the browser tooltip.
@@ -40,7 +40,7 @@ export function Table(props: TableProps) {
             <tr>
               <For each={props.block.header}>
                 {(cell) => (
-                  <th class={thCell} title={cell}>
+                  <th scope="col" class={thCell} title={cell}>
                     {cell}
                   </th>
                 )}

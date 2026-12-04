@@ -25,6 +25,10 @@ export const pchatTable = style({
 globalStyle(`${pchatTable} th, ${pchatTable} td`, {
   padding: `${TABLE_CELL_PAD_Y}px ${TABLE_CELL_PAD_X}px`,
   textAlign: 'left',
+  verticalAlign: 'top',
+  whiteSpace: 'normal',
+  wordBreak: 'normal',
+  overflowWrap: 'break-word',
 });
 
 globalStyle(`${pchatTable} th`, {
