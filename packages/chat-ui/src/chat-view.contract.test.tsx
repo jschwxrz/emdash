@@ -261,6 +261,114 @@ describe('plan preview fade', () => {
   });
 });
 
+describe('pinned prompts in overflowing chats', () => {
+  it.each(['reopen', 'history acknowledgment', 'resize'] as const)(
+    'preserves the prompt position after %s',
+    async (handoff) => {
+      const ctx = createChatContext({ theme: DEFAULT_THEME });
+      const state = createChatState(ctx, { uri: 'pinned-chat' });
+      const other = createChatState(ctx, { uri: 'other-chat' });
+      const previous: TranscriptTurn = {
+        id: 'previous-turn',
+        seq: 0,
+        initiator: 'user',
+        items: [
+          { kind: 'message', id: 'previous-prompt', seq: 0, role: 'user', text: 'Write a list' },
+          {
+            kind: 'message',
+            id: 'previous-answer',
+            seq: 1,
+            role: 'assistant',
+            text: Array.from({ length: 10 }, (_, index) => `Line ${index + 1}`).join('\n\n'),
+          },
+        ],
+        outcome: { kind: 'done' },
+      };
+      const turn: TranscriptTurn = {
+        id: 'short-turn',
+        seq: 1,
+        initiator: 'user',
+        items: [
+          {
+            kind: 'message',
+            id: 'actual-prompt',
+            promptId: 'optimistic-prompt',
+            seq: 0,
+            role: 'user',
+            text: 'Hello',
+          },
+          { kind: 'message', id: 'reply', seq: 1, role: 'assistant', text: 'Hi!' },
+        ],
+      };
+      const position = {
+        generation: 'pinning',
+        historyRevision: 0,
+        lastCommittedTurnSeq: 0,
+      };
+      state.transcript.applyPage({
+        kind: 'available',
+        turns: [previous],
+        nextCursor: null,
+        position,
+        coverage: { fromSeq: null, beforeSeq: null },
+      });
+
+      const host = document.createElement('div');
+      host.style.cssText = 'position:fixed;top:0;left:0;width:800px;height:280px;';
+      if (handoff === 'resize') host.style.height = '720px';
+      document.body.appendChild(host);
+      const view = createChatView({ context: ctx, state, parent: host, pinUserMessages: true });
+      const scroll = host.querySelector<HTMLElement>('[data-chat-scroll]')!;
+      const inset = (id: string) => {
+        const card = host.querySelector<HTMLElement>(`[data-chat-canvas] [data-user-card="${id}"]`);
+        return card
+          ? Math.round(card.getBoundingClientRect().top - scroll.getBoundingClientRect().top)
+          : null;
+      };
+
+      try {
+        await expect.poll(() => scroll.clientHeight).toBe(handoff === 'resize' ? 720 : 280);
+        state.session.setPendingPrompt({ id: 'optimistic-prompt', text: 'Hello', attachments: [] });
+        view.setScrollMode(pinTopMode('optimistic-prompt'));
+
+        if (handoff === 'resize') {
+          await expect.poll(() => inset('optimistic-prompt')).toBeGreaterThan(32);
+          expect(scroll.scrollHeight).toBe(scroll.clientHeight);
+          host.style.height = '280px';
+          await expect.poll(() => inset('optimistic-prompt')).toBe(8);
+        } else {
+          await expect.poll(() => inset('optimistic-prompt')).toBe(8);
+          if (handoff === 'reopen') {
+            state.transcript.activeTurn.set(turn);
+            await expect.poll(() => inset('actual-prompt')).toBe(8);
+          }
+          const completed = { ...turn, outcome: { kind: 'done' as const } };
+          state.transcript.applyPage({
+            kind: 'available',
+            turns: [previous, completed],
+            nextCursor: null,
+            position: { ...position, historyRevision: 1, lastCommittedTurnSeq: 1 },
+            coverage: { fromSeq: null, beforeSeq: null },
+          });
+          await expect.poll(() => inset('actual-prompt')).toBe(8);
+          if (handoff === 'reopen') {
+            view.setModel(other);
+            await nextPaint();
+            view.setModel(state);
+            await expect.poll(() => inset('actual-prompt')).toBe(8);
+          }
+        }
+      } finally {
+        view.dispose();
+        state.dispose();
+        other.dispose();
+        ctx.dispose();
+        host.remove();
+      }
+    }
+  );
+});
+
 describe('ChatView.setModel', () => {
   it.each(['saved history', 'a previously live turn'])(
     'opens a short completed chat at its normal inset after %s',

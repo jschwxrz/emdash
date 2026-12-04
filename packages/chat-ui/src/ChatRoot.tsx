@@ -466,9 +466,9 @@ export function ChatRoot(props: ChatRootProps) {
   // and the heightmap is never polluted with reserve padding.
   const activeTurnReserve = () => {
     if (!props.pinUserMessages) return 0;
-    const user = lastUserUnit();
-    if (!user?.reserve || user.index < 0) return 0;
-    const tailHeight = totalHeight() - virt.top(user.index);
+    const index = lastUserUnitIdx();
+    if (index < 0) return 0;
+    const tailHeight = totalHeight() - virt.top(index);
     // Subtract padBottom (composer height + TRANSCRIPT_VERTICAL_PADDING) so the
     // reserve grants exactly enough room to bring the user message flush to the
     // top edge, not past it. Without this, a short agent response allows the
@@ -701,41 +701,22 @@ export function ChatRoot(props: ChatRootProps) {
     );
   });
 
-  // ── Last user message unit ────────────────────────────────────────────────
-  const lastUserUnit = createMemo<{
-    model: ChatState;
-    id: string;
-    index: number;
-    reserve: boolean;
-  } | null>((previous) => {
+  // Reserve space for the latest user prompt in an overflowing transcript,
+  // including when it moves between the optimistic, active, and history rows.
+  const lastUserUnitIdx = createMemo(() => {
     committedUnitsVersion();
     const model = state();
     const transcript = model.transcript.state;
     const pending = model.session.state.pendingPrompt;
     const active = transcript.activeTurnSnapshot;
-    const liveId = pending?.id ?? (active ? findLastUserMessageId([active]) : null);
-    const displayed = transcript.displayTurns;
-    const id = liveId ?? findLastUserMessageId(displayed);
-    if (id === null) return null;
-
-    // The displayed history also contains outgoing turns awaiting acknowledgment.
-    const committed = transcript.committedTurns;
-    const outgoing =
-      liveId === null &&
-      displayed.length > committed.length &&
-      id !== findLastUserMessageId(committed);
-    // Keep the prompt in place when history acknowledges the turn in this view.
-    // On attach to completed history, only the real rows contribute to scroll height.
-    const reservedHere = previous?.model === model && previous.id === id && previous.reserve;
+    const id =
+      pending?.id ??
+      (active ? findLastUserMessageId([active]) : null) ??
+      findLastUserMessageId(transcript.displayTurns);
     // A pending prompt follows the active tier, whose length can change independently.
     if (pending) activeUnits();
-    return {
-      model,
-      id,
-      index: firstUnitIndexOf(id),
-      reserve: liveId !== null || outgoing || reservedHere,
-    };
-  }, null);
+    return id === null ? -1 : firstUnitIndexOf(id);
+  });
 
   // ── Pure geometry compute functions (called from write phase only) ─────────
   //
@@ -782,7 +763,7 @@ export function ChatRoot(props: ChatRootProps) {
     if (!props.pinUserMessages) return null;
     const committedTurns = userTurns();
     // Include the active-turn user message so it can pin to the top too.
-    const activeIdx = lastUserUnit()?.index ?? -1;
+    const activeIdx = lastUserUnitIdx();
     const turns =
       activeIdx >= 0 &&
       (committedTurns.length === 0 || activeIdx > committedTurns[committedTurns.length - 1])
@@ -834,7 +815,7 @@ export function ChatRoot(props: ChatRootProps) {
    * computePin. Called from writePhase using the frame's shadow geometry.
    */
   function computeActiveUserVisible(st: number, vh: number, pt: number): boolean {
-    const idx = lastUserUnit()?.index ?? -1;
+    const idx = lastUserUnitIdx();
     if (idx < 0) return true; // no user message yet — nothing to chase
     const us = units();
     const itemId = us.at(idx)?.itemId;
@@ -910,7 +891,7 @@ export function ChatRoot(props: ChatRootProps) {
   // committedUnitsArr); active tier falls back to a small linear scan
   // (activeTurn is always short — typically ≤ 5 units per streaming turn).
   // Called from projectAnchor every frame when intent is 'anchor', and from
-  // lastUserUnit. Declared as a function (not const) so it is hoisted and
+  // lastUserUnitIdx. Declared as a function (not const) so it is hoisted and
   // accessible from memos created earlier in the component body.
   function firstUnitIndexOf(id: string): number {
     const committedIdx = committedIndexById.get(id);
@@ -941,7 +922,7 @@ export function ChatRoot(props: ChatRootProps) {
         const rowTop = virt.top(i) + padTop();
         const target =
           m.edge === 'top' ? rowTop + m.offset : rowTop + virt.size(i) - viewHeight() + m.offset;
-        const next = Math.max(0, target);
+        const next = Math.max(0, Math.min(target, maxScrollTop()));
         // Sub-pixel no-op guard: if the settle correction is smaller than 1 px
         // (anchor already matches the current position), skip the write so the
         // browser thumb is never perturbed by a near-zero adjustment.
@@ -1511,7 +1492,11 @@ export function ChatRoot(props: ChatRootProps) {
 
     const roHeight = new ResizeObserver((entries) => {
       const h = entries[0]?.contentRect.height;
-      if (h && h > 0) setViewHeight(h);
+      if (h && h > 0 && h !== viewHeight()) {
+        // A resize can change whether there's room to restore the current anchor.
+        needsProject = true;
+        setViewHeight(h);
+      }
     });
     roHeight.observe(el);
     onCleanup(() => roHeight.disconnect());
