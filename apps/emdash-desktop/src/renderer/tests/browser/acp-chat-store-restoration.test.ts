@@ -9,11 +9,26 @@ import { deferred } from '@emdash/shared/testing';
 import { observable, runInAction } from 'mobx';
 import { expect, it, vi } from 'vitest';
 import { installChatUiRuntime } from '@core/features/conversations/api/browser/chat/chat-ui-runtime';
+import { conversationRegistry } from '@core/features/conversations/api/browser/stores/conversation-registry';
+import { AcpChatStateCache } from '@core/features/conversations/browser/acp/acp-chat-state-cache';
 import { AcpChatStore } from '@core/features/conversations/browser/acp/acp-chat-store';
 import { AcpLiveSession } from '@core/features/conversations/browser/acp/acp-live-session';
+import {
+  clearPrefetchedAcpHistory,
+  prefetchAcpCachedHistory,
+} from '@core/features/conversations/browser/acp/acp-transcript-prefetch';
 import type { ProjectHostAccessState } from '@core/features/projects/api/browser/stores/project-context';
 import { availableHistory, transcriptSnapshot } from './acp-transcript-fixtures';
-const fixture = vi.hoisted(() => ({ context: undefined as unknown }));
+const fixture = vi.hoisted(() => ({
+  context: undefined as unknown,
+  getCachedHistory: vi.fn(async () => null as unknown),
+}));
+vi.mock('@core/features/conversations/api/browser/client', () => ({
+  getConversationsClient: async () => ({
+    acp: { getCachedHistory: fixture.getCachedHistory },
+    attachments: {},
+  }),
+}));
 vi.mock('@core/features/conversations/api/browser/chat/shared-chat-context', () => ({
   getSharedChatContext: () => fixture.context,
 }));
@@ -182,3 +197,499 @@ it.each(['live', 'submitted', 'disposed', 'unavailable', 'reattached'] as const)
     }
   }
 );
+
+it('records started sessionId in conversationRegistry so reopening does not flash empty composer', async () => {
+  installChatUiRuntime(chatUi);
+  const context = chatUi.createChatContext();
+  fixture.context = context;
+  const entry = observable({
+    data: {
+      id: 'conv-reopen',
+      projectId: 'project-reopen',
+      taskId: 'task-reopen',
+      providerId: 'claude',
+      title: 'New chat',
+      sessionId: undefined as string | undefined,
+      initialQueue: undefined as Array<{ text: string }> | undefined,
+      lastInteractedAt: null,
+      isInitialConversation: false,
+      type: 'acp' as const,
+    },
+  });
+  const registrySpy = vi.spyOn(conversationRegistry, 'get').mockReturnValue({
+    conversations: new Map([['conv-reopen', entry]]),
+  } as never);
+  const live = {
+    sessionState: remote<SessionState>({
+      lifecycle: 'ready',
+      activeTurnId: null,
+      transcript: transcriptSnapshot(null),
+      pendingPermissions: [],
+      lastStopReason: null,
+      lastTurnErrored: false,
+      queuedPrompts: [],
+      agentTurnActive: false,
+      backgroundAgentCount: 0,
+      isGenerating: false,
+      canSubmit: true,
+      canCancel: false,
+    }),
+    plan: remote(null),
+    config: remote({ availableCommands: [], options: [] }),
+    usage: remote(null),
+    terminals: remote([]),
+    mcpServers: remote([]),
+    startSession: vi.fn(async () => ok({ sessionId: 'provider-sess-42' })),
+    loadHistory: vi.fn(async () => ok(availableHistory([previous]))),
+    sendPrompt: vi.fn(async () => ok({ queued: false })),
+    usable: true,
+    revalidate: vi.fn(async () => {}),
+    dispose: vi.fn(),
+  };
+  const create = vi
+    .spyOn(AcpLiveSession, 'create')
+    .mockResolvedValue(live as unknown as AcpLiveSession);
+
+  let firstStore: AcpChatStore | undefined;
+  let queuedStore: AcpChatStore | undefined;
+  let reopenedStore: AcpChatStore | undefined;
+  try {
+    // Unstarted conversation with initialQueue must not assume empty history.
+    runInAction(() => {
+      entry.data.initialQueue = [{ text: 'First queued prompt' }];
+    });
+    queuedStore = new AcpChatStore('conv-reopen', 'project-reopen', 'task-reopen');
+    expect(queuedStore.historyKnown).toBe(false);
+    queuedStore.dispose();
+
+    // Brand-new conversation without initialQueue starts empty, then records sessionId on start.
+    runInAction(() => {
+      entry.data.initialQueue = undefined;
+    });
+    firstStore = new AcpChatStore('conv-reopen', 'project-reopen', 'task-reopen');
+    expect(firstStore.historyKnown).toBe(true);
+    firstStore.bootstrap();
+    await vi.waitFor(() => expect(firstStore!.historyLoading).toBe(false));
+    expect(entry.data.sessionId).toBe('provider-sess-42');
+    firstStore.dispose();
+
+    // Reopening after grace disposal sees sessionId and waits for history instead of flashing empty.
+    reopenedStore = new AcpChatStore('conv-reopen', 'project-reopen', 'task-reopen');
+    expect(reopenedStore.historyKnown).toBe(false);
+    expect(reopenedStore.isEmpty).toBe(false);
+  } finally {
+    firstStore?.dispose();
+    queuedStore?.dispose();
+    reopenedStore?.dispose();
+    context.dispose();
+    create.mockRestore();
+    registrySpy.mockRestore();
+  }
+});
+
+it('renders cached turns immediately while session startup is pending and reconciles on loadHistory', async () => {
+  installChatUiRuntime(chatUi);
+  const context = chatUi.createChatContext({});
+  fixture.context = context;
+  fixture.getCachedHistory.mockResolvedValueOnce({
+    turns: [previous],
+    nextCursor: null,
+    sessionId: 'sess-cached',
+    updatedAt: Date.now(),
+  });
+
+  const startGate = deferred<ReturnType<typeof ok<{ sessionId: string }>>>();
+  const entry = observable({
+    data: {
+      id: 'conv-cached',
+      taskId: 'task-cached',
+      title: 'Cached',
+      providerId: 'claude',
+      sessionId: 'sess-cached' as string | null,
+      createdAt: '2026-04-01T00:00:00.000Z',
+      updatedAt: '2026-04-01T00:00:00.000Z',
+      lastInteractedAt: null,
+      isInitialConversation: false,
+      type: 'acp' as const,
+    },
+  });
+  const registrySpy = vi.spyOn(conversationRegistry, 'get').mockReturnValue({
+    conversations: new Map([['conv-cached', entry]]),
+  } as never);
+  const live = {
+    sessionState: remote<SessionState>({
+      lifecycle: 'replaying',
+      activeTurnId: null,
+      transcript: null,
+      pendingPermissions: [],
+      lastStopReason: null,
+      lastTurnErrored: false,
+      queuedPrompts: [],
+      agentTurnActive: false,
+      backgroundAgentCount: 0,
+      isGenerating: false,
+      canSubmit: true,
+      canCancel: false,
+    }),
+    plan: remote(null),
+    config: remote({ availableCommands: [], options: [] }),
+    usage: remote(null),
+    terminals: remote([]),
+    mcpServers: remote([]),
+    startSession: vi.fn(() => startGate.promise),
+    loadHistory: vi.fn(async () => ok(availableHistory([previous, current], 2))),
+    sendPrompt: vi.fn(async () => ok({ queued: false })),
+    usable: true,
+    revalidate: vi.fn(async () => {}),
+    dispose: vi.fn(),
+  };
+  const create = vi
+    .spyOn(AcpLiveSession, 'create')
+    .mockResolvedValue(live as unknown as AcpLiveSession);
+
+  let store: AcpChatStore | undefined;
+  try {
+    store = new AcpChatStore('conv-cached', 'project-cached', 'task-cached');
+    expect(store.historyKnown).toBe(false);
+    expect(store.isEmpty).toBe(false);
+
+    store.bootstrap();
+
+    // Cached turns render while startSession is still blocked.
+    await vi.waitFor(() => expect(store!.messageCount).toBe(1));
+    expect(store.historyKnown).toBe(true);
+    expect(store.isEmpty).toBe(false);
+    expect(store.chatState.transcript.isCached).toBe(true);
+    expect(store.chatState.transcript.state.displayTurns.map((t) => t.id)).toEqual(['previous']);
+
+    // Completing startup + authoritative loadHistory replaces cached turns atomically.
+    live.sessionState.set({
+      ...live.sessionState.current(),
+      lifecycle: 'ready',
+      transcript: transcriptSnapshot(null, 2, 1),
+    });
+    startGate.resolve(ok({ sessionId: 'sess-cached' }));
+    await vi.waitFor(() => expect(store!.historyLoading).toBe(false));
+    expect(store.chatState.transcript.isCached).toBe(false);
+    expect(store.chatState.transcript.state.displayTurns.map((t) => t.id)).toEqual([
+      'previous',
+      'current',
+    ]);
+    expect(store.messageCount).toBe(2);
+  } finally {
+    fixture.getCachedHistory.mockResolvedValue(null);
+    store?.dispose();
+    context.dispose();
+    create.mockRestore();
+    registrySpy.mockRestore();
+  }
+});
+
+it('defers startSession on cached suspended chats until prompt submit, then reconciles history', async () => {
+  installChatUiRuntime(chatUi);
+  const context = chatUi.createChatContext({});
+  fixture.context = context;
+  fixture.getCachedHistory.mockResolvedValueOnce({
+    turns: [previous],
+    nextCursor: null,
+    sessionId: 'sess-lazy',
+    updatedAt: Date.now(),
+  });
+
+  const entry = observable({
+    data: {
+      id: 'conv-lazy',
+      taskId: 'task-lazy',
+      title: 'Lazy',
+      providerId: 'claude',
+      sessionId: 'sess-lazy' as string | null,
+      createdAt: '2026-04-01T00:00:00.000Z',
+      updatedAt: '2026-04-01T00:00:00.000Z',
+      lastInteractedAt: null,
+      isInitialConversation: false,
+      type: 'acp' as const,
+    },
+  });
+  const registrySpy = vi.spyOn(conversationRegistry, 'get').mockReturnValue({
+    conversations: new Map([['conv-lazy', entry]]),
+  } as never);
+  const live = {
+    sessionState: remote<SessionState>({
+      lifecycle: 'closed',
+      suspended: true,
+      activeTurnId: null,
+      transcript: null,
+      pendingPermissions: [],
+      lastStopReason: null,
+      lastTurnErrored: false,
+      queuedPrompts: [],
+      agentTurnActive: false,
+      backgroundAgentCount: 0,
+      isGenerating: false,
+      canSubmit: true,
+      canCancel: false,
+    }),
+    plan: remote(null),
+    config: remote({ availableCommands: [], options: [] }),
+    usage: remote(null),
+    terminals: remote([]),
+    mcpServers: remote([]),
+    startSession: vi.fn(async () => ok({ sessionId: 'sess-lazy' })),
+    loadHistory: vi.fn(async () => ok(availableHistory([previous, current], 2))),
+    sendPrompt: vi.fn(async () => {
+      // Simulate runtime waking during sendPrompt and publishing live transcript snapshot.
+      live.sessionState.set({
+        ...live.sessionState.current(),
+        lifecycle: 'ready',
+        suspended: undefined,
+        transcript: transcriptSnapshot(null, 2, 1),
+      });
+      return ok({ queued: false });
+    }),
+    exportTranscript: vi.fn(async () => ok('{}')),
+    usable: true,
+    revalidate: vi.fn(async () => {}),
+    dispose: vi.fn(),
+  };
+  const create = vi
+    .spyOn(AcpLiveSession, 'create')
+    .mockResolvedValue(live as unknown as AcpLiveSession);
+
+  let store: AcpChatStore | undefined;
+  try {
+    store = new AcpChatStore('conv-lazy', 'project-lazy', 'task-lazy');
+    store.bootstrap();
+
+    await vi.waitFor(() => expect(store!.historyLoading).toBe(false));
+    expect(live.startSession).not.toHaveBeenCalled();
+    expect(live.loadHistory).not.toHaveBeenCalled();
+    expect(store.historyKnown).toBe(true);
+    expect(store.isEmpty).toBe(false);
+    expect(store.affordances.canSubmit).toBe(true);
+    expect(store.chatState.transcript.isCached).toBe(true);
+    expect(store.chatState.transcript.state.displayTurns.map((t) => t.id)).toEqual(['previous']);
+
+    // Submitting a prompt wakes via sendPrompt and reconciles cached turns with authoritative history.
+    store.submitPrompt('Follow up');
+    await vi.waitFor(() => expect(live.sendPrompt).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(live.loadHistory).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(store!.chatState.transcript.isCached).toBe(false));
+    expect(store.chatState.transcript.state.displayTurns.map((t) => t.id)).toEqual([
+      'previous',
+      'current',
+    ]);
+  } finally {
+    fixture.getCachedHistory.mockResolvedValue(null);
+    store?.dispose();
+    context.dispose();
+    create.mockRestore();
+    registrySpy.mockRestore();
+  }
+});
+
+it('wakes a suspended lazy chat on demand for export and surfaces auth_required on failed submit', async () => {
+  installChatUiRuntime(chatUi);
+  const context = chatUi.createChatContext({});
+  fixture.context = context;
+  fixture.getCachedHistory.mockResolvedValueOnce({
+    turns: [previous],
+    nextCursor: null,
+    sessionId: 'sess-lazy-err',
+    updatedAt: Date.now(),
+  });
+
+  const entry = observable({
+    data: {
+      id: 'conv-lazy-err',
+      taskId: 'task-lazy-err',
+      title: 'Lazy Err',
+      providerId: 'claude',
+      sessionId: 'sess-lazy-err' as string | null,
+      createdAt: '2026-04-01T00:00:00.000Z',
+      updatedAt: '2026-04-01T00:00:00.000Z',
+      lastInteractedAt: null,
+      isInitialConversation: false,
+      type: 'acp' as const,
+    },
+  });
+  const registrySpy = vi.spyOn(conversationRegistry, 'get').mockReturnValue({
+    conversations: new Map([['conv-lazy-err', entry]]),
+  } as never);
+  const live = {
+    sessionState: remote<SessionState>({
+      lifecycle: 'closed',
+      suspended: true,
+      activeTurnId: null,
+      transcript: null,
+      pendingPermissions: [],
+      lastStopReason: null,
+      lastTurnErrored: false,
+      queuedPrompts: [],
+      agentTurnActive: false,
+      backgroundAgentCount: 0,
+      isGenerating: false,
+      canSubmit: true,
+      canCancel: false,
+    }),
+    plan: remote(null),
+    config: remote({ availableCommands: [], options: [] }),
+    usage: remote(null),
+    terminals: remote([]),
+    mcpServers: remote([]),
+    startSession: vi.fn(async () => ({
+      success: false as const,
+      error: { type: 'invalid_state' as const, message: 'export wake stopped' },
+    })),
+    loadHistory: vi.fn(async () => ok(availableHistory([previous]))),
+    sendPrompt: vi.fn(async () => ({
+      success: false as const,
+      error: {
+        type: 'auth_required' as const,
+        cause: { name: 'AuthError', message: 'Sign in required' },
+      },
+    })),
+    exportTranscript: vi.fn(async () => ok('{}')),
+    usable: true,
+    revalidate: vi.fn(async () => {}),
+    dispose: vi.fn(),
+  };
+  const create = vi
+    .spyOn(AcpLiveSession, 'create')
+    .mockResolvedValue(live as unknown as AcpLiveSession);
+
+  let store: AcpChatStore | undefined;
+  try {
+    store = new AcpChatStore('conv-lazy-err', 'project-lazy-err', 'task-lazy-err');
+    store.bootstrap();
+    await vi.waitFor(() => expect(store!.historyLoading).toBe(false));
+    expect(live.startSession).not.toHaveBeenCalled();
+
+    // Export wakes the suspended session on demand.
+    store.exportTranscript('parsed');
+    await vi.waitFor(() => expect(live.startSession).toHaveBeenCalledOnce());
+    expect(live.exportTranscript).not.toHaveBeenCalled();
+
+    // Failed wake on submit surfaces auth_required and restores the unsent prompt.
+    store.submitPrompt('Needs auth');
+    await vi.waitFor(() => expect(store!.loadError?.kind).toBe('auth_required'));
+    expect(store.draftText).toBe('Needs auth');
+  } finally {
+    fixture.getCachedHistory.mockResolvedValue(null);
+    store?.dispose();
+    context.dispose();
+    create.mockRestore();
+    registrySpy.mockRestore();
+  }
+});
+
+it('reuses a parked ChatState across store disposal and consumes prefetched cached history without duplicate IPC', async () => {
+  installChatUiRuntime(chatUi);
+  const context = chatUi.createChatContext({});
+  fixture.context = context;
+  const cache = new AcpChatStateCache({ maxEntries: 4, ttlMs: 60_000 });
+
+  const entry = observable({
+    data: {
+      id: 'conv-lru',
+      taskId: 'task-lru',
+      title: 'LRU Chat',
+      providerId: 'claude',
+      sessionId: 'sess-lru' as string | null,
+      createdAt: '2026-04-01T00:00:00.000Z',
+      updatedAt: '2026-04-01T00:00:00.000Z',
+      lastInteractedAt: null,
+      isInitialConversation: false,
+      type: 'acp' as const,
+    },
+  });
+  const registrySpy = vi.spyOn(conversationRegistry, 'get').mockReturnValue({
+    conversations: new Map([['conv-lru', entry]]),
+  } as never);
+  const makeSuspendedLive = () => ({
+    sessionState: remote<SessionState>({
+      lifecycle: 'closed',
+      suspended: true,
+      activeTurnId: null,
+      transcript: null,
+      pendingPermissions: [],
+      lastStopReason: null,
+      lastTurnErrored: false,
+      queuedPrompts: [],
+      agentTurnActive: false,
+      backgroundAgentCount: 0,
+      isGenerating: false,
+      canSubmit: true,
+      canCancel: false,
+    }),
+    plan: remote(null),
+    config: remote({ availableCommands: [], options: [] }),
+    usage: remote(null),
+    terminals: remote([]),
+    mcpServers: remote([]),
+    startSession: vi.fn(async () => ok({ sessionId: 'sess-lru' })),
+    loadHistory: vi.fn(async () => ok(availableHistory([previous]))),
+    sendPrompt: vi.fn(async () => ok({ queued: false })),
+    usable: true,
+    revalidate: vi.fn(async () => {}),
+    dispose: vi.fn(),
+  });
+  const live1 = makeSuspendedLive();
+  const live2 = makeSuspendedLive();
+  const create = vi
+    .spyOn(AcpLiveSession, 'create')
+    .mockResolvedValueOnce(live1 as unknown as AcpLiveSession)
+    .mockResolvedValueOnce(live2 as unknown as AcpLiveSession);
+
+  let store1: AcpChatStore | undefined;
+  let store2: AcpChatStore | undefined;
+  try {
+    // 1. Prefetch before store1 is constructed; bootstrap consumes it without a second IPC.
+    fixture.getCachedHistory.mockClear();
+    fixture.getCachedHistory.mockResolvedValueOnce({
+      turns: [previous],
+      nextCursor: null,
+      sessionId: 'sess-lru',
+      updatedAt: Date.now(),
+    });
+    prefetchAcpCachedHistory('conv-lru');
+    await vi.waitFor(() => expect(fixture.getCachedHistory).toHaveBeenCalledTimes(1));
+
+    store1 = new AcpChatStore('conv-lru', 'project-lru', 'task-lru', undefined, {
+      chatStateCache: cache,
+    });
+    store1.bootstrap();
+    await vi.waitFor(() => expect(store1!.historyLoading).toBe(false));
+    expect(fixture.getCachedHistory).toHaveBeenCalledTimes(1);
+    expect(live1.startSession).not.toHaveBeenCalled();
+
+    // 2. Disposing store1 tears down live Wire session but parks ChatState in the LRU cache.
+    const originalChatState = store1.chatState;
+    store1.dispose();
+    store1 = undefined;
+    expect(live1.dispose).toHaveBeenCalledOnce();
+    expect(cache.has('conv-lru')).toBe(true);
+
+    // 3. Reopening takes the warm ChatState immediately on frame 0 and skips getCachedHistory + startSession.
+    store2 = new AcpChatStore('conv-lru', 'project-lru', 'task-lru', undefined, {
+      chatStateCache: cache,
+    });
+    expect(store2.chatState).toBe(originalChatState);
+    expect(store2.historyKnown).toBe(true);
+    expect(store2.messageCount).toBe(1);
+
+    store2.bootstrap();
+    await vi.waitFor(() => expect(store2!.historyLoading).toBe(false));
+    expect(fixture.getCachedHistory).toHaveBeenCalledTimes(1);
+    expect(live2.startSession).not.toHaveBeenCalled();
+    expect(live2.loadHistory).not.toHaveBeenCalled();
+  } finally {
+    clearPrefetchedAcpHistory();
+    fixture.getCachedHistory.mockResolvedValue(null);
+    store1?.dispose();
+    store2?.dispose();
+    cache.clear();
+    context.dispose();
+    create.mockRestore();
+    registrySpy.mockRestore();
+  }
+});

@@ -73,8 +73,17 @@ export type ActiveTurn = {
 export type TranscriptApi = {
   /** Imperative history write surface (seed / prepend / append). */
   history: ChatHistory;
+  /**
+   * Seed cached turns for instant cold-open display before any live snapshot or
+   * authoritative page has arrived. Leaves generation/revision unset so the first
+   * authoritative `applyPage` replaces the cached turns atomically.
+   * Returns `false` (no-op) if turns are empty or live/authoritative state already exists.
+   */
+  seedCachedTurns(turns: readonly TranscriptTurn[]): boolean;
+  /** True while displayed turns come from `seedCachedTurns` and await authoritative history. */
+  readonly isCached: boolean;
   /** Apply a coherent live snapshot. Returns whether history needs catching up. */
-  observe(snapshot: TranscriptSnapshot | null): boolean;
+  observe(snapshot: TranscriptSnapshot | null, suspended?: boolean): boolean;
   /** Merge only the page's authoritative range; reject obsolete responses. */
   applyPage(page: HistoryPage): boolean;
   readonly needsHistory: boolean;
@@ -151,7 +160,9 @@ export function createTranscript(): TranscriptApi {
     return displayed;
   };
   let head: TranscriptSnapshot | undefined;
+  let finalHead = false;
   let unavailable = true;
+  let cached = false;
   let historyGeneration: string | undefined;
   let displayGeneration: string | undefined;
   let appliedRevision = -1;
@@ -217,6 +228,7 @@ export function createTranscript(): TranscriptApi {
 
     seed(turns) {
       assertOrderedTurns(turns, 'history.seed');
+      cached = false;
       batch(() => {
         setCommitted(turns);
         setRetained([]);
@@ -227,6 +239,7 @@ export function createTranscript(): TranscriptApi {
 
     replace(turns) {
       assertOrderedTurns(turns, 'history.replace');
+      cached = false;
       rebuildItemMap(turns);
       batch(() => {
         setCommitted(turns);
@@ -269,7 +282,7 @@ export function createTranscript(): TranscriptApi {
 
     set(turn, status) {
       // A trailing live delivery cannot resurrect a turn history already acknowledged.
-      if (turn && committedIds.has(turn.id)) return;
+      if (turn && !cached && committedIds.has(turn.id)) return;
       batch(() => {
         if (live.activeTurn && live.activeTurn.id !== turn?.id) {
           // Preserve exactly what was observed: settlement and running tool outcomes
@@ -310,7 +323,29 @@ export function createTranscript(): TranscriptApi {
 
   return {
     history,
-    observe(snapshot) {
+    seedCachedTurns(turns) {
+      if (
+        turns.length === 0 ||
+        historyGeneration !== undefined ||
+        head !== undefined ||
+        committed().length > 0 ||
+        live.activeTurn !== null
+      ) {
+        return false;
+      }
+      assertOrderedTurns(turns, 'seedCachedTurns');
+      cached = true;
+      rebuildItemMap(turns);
+      batch(() => {
+        setCommitted(turns);
+        setRetained([]);
+      });
+      return true;
+    },
+    get isCached() {
+      return cached;
+    },
+    observe(snapshot, suspended = false) {
       if (snapshot === null) {
         unavailable = true;
         activeTurnApi.set(null);
@@ -327,6 +362,7 @@ export function createTranscript(): TranscriptApi {
       unavailable = false;
       if (head && head.generation !== snapshot.generation) retiredGenerations.add(head.generation);
       head = snapshot;
+      finalHead = suspended;
       displayGeneration ??= snapshot.generation;
       // Keep the prior generation visible until replacement history is ready.
       if (displayGeneration === snapshot.generation) {
@@ -334,14 +370,24 @@ export function createTranscript(): TranscriptApi {
         activeTurnApi.set(
           turn && turn.seq > (snapshot.lastCommittedTurnSeq ?? -Infinity) ? turn : null
         );
+        if (finalHead && !cached) {
+          // A suspended, readable transcript is final. Unlike a transient null
+          // snapshot, it can revoke an optimistic turn (including a provider echo).
+          const end = snapshot.lastCommittedTurnSeq ?? -Infinity;
+          setRetained((turns) => turns.filter((entry) => entry.seq <= end));
+          if (committed().some((entry) => entry.seq > end))
+            history.replace(committed().filter((entry) => entry.seq <= end));
+        }
       }
       return (
         (snapshot.generation !== historyGeneration || snapshot.historyRevision > appliedRevision) &&
-        (previous
-          ? wasUnavailable ||
-            previous.generation !== snapshot.generation ||
-            previous.historyRevision !== snapshot.historyRevision
-          : historyGeneration !== undefined)
+        (finalHead ||
+          cached ||
+          (previous
+            ? wasUnavailable ||
+              previous.generation !== snapshot.generation ||
+              previous.historyRevision !== snapshot.historyRevision
+            : historyGeneration !== undefined))
       );
     },
     applyPage(page) {
@@ -349,6 +395,7 @@ export function createTranscript(): TranscriptApi {
       const position = page.position;
       if (
         retiredGenerations.has(position.generation) ||
+        (finalHead && head && position.historyRevision < head.historyRevision) ||
         (head && position.generation !== head.generation)
       )
         return false;
@@ -426,7 +473,9 @@ export function createTranscript(): TranscriptApi {
         setCommitted([]);
         setRetained([]);
         head = undefined;
+        finalHead = false;
         unavailable = true;
+        cached = false;
         historyGeneration = undefined;
         displayGeneration = undefined;
         appliedRevision = -1;
