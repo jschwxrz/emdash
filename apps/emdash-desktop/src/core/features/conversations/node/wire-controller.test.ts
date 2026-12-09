@@ -188,6 +188,7 @@ describe('createConversationsWireController', () => {
     'supplies trusted initial prompts and environment for $sessionId with $config',
     async ({ sessionId, config, expectedQueue }) => {
       const attach = vi.fn(async (_input: unknown) => ok({ sessionId: null }));
+      const startSession = vi.fn(async (_input: unknown) => ok({ sessionId: 'started' }));
       const getProviderEnv = vi.fn(async () => ({
         CLAUDE_CONFIG_DIR: '/provider/config',
         PROVIDER_ONLY: 'provider',
@@ -232,7 +233,7 @@ describe('createConversationsWireController', () => {
         terminalFileSources: { prepare: vi.fn() },
         db: db as never,
         logger: { warn: vi.fn() } as never,
-        runtimes: { client: async () => ok({ acp: { attach } }) } as never,
+        runtimes: { client: async () => ok({ acp: { attach, startSession } }) } as never,
         workspaceIdentity: {
           resolve: vi.fn(async () => ({ host: LOCAL_HOST_REF, path: target.workspacePath })),
         },
@@ -245,24 +246,39 @@ describe('createConversationsWireController', () => {
         hostIsReachable: () => true,
       });
 
+      // Lightweight attach skips provider env and launch-context resolution.
       await expect(
         controller.call('acp.attach', { conversationId: target.conversationId })
       ).resolves.toEqual(ok({ sessionId: null }));
+      expect(getProviderEnv).not.toHaveBeenCalled();
+      expect(resolveLaunchContext).not.toHaveBeenCalled();
+      if (expectedQueue)
+        expect(attach.mock.calls[0]?.[0]).toHaveProperty('initialQueue', expectedQueue);
+      else expect(attach.mock.calls[0]?.[0]).not.toHaveProperty('initialQueue');
 
-      expect(attach).toHaveBeenCalledWith(
+      // Materializing startSession resolves trusted provider + project env and initialQueue.
+      await expect(
+        controller.call('acp.startSession', {
+          conversationId: target.conversationId,
+          mode: 'resume',
+        })
+      ).resolves.toEqual(ok({ sessionId: 'started' }));
+
+      expect(startSession).toHaveBeenCalledWith(
         expect.objectContaining({
           sessionId,
+          mode: 'resume',
           env: {
             CLAUDE_CONFIG_DIR: '/project/config',
             PROVIDER_ONLY: 'provider',
             PROJECT_ONLY: 'project',
           },
         }),
-        {}
+        { timeoutMs: 0 }
       );
       if (expectedQueue)
-        expect(attach.mock.calls[0]?.[0]).toHaveProperty('initialQueue', expectedQueue);
-      else expect(attach.mock.calls[0]?.[0]).not.toHaveProperty('initialQueue');
+        expect(startSession.mock.calls[0]?.[0]).toHaveProperty('initialQueue', expectedQueue);
+      else expect(startSession.mock.calls[0]?.[0]).not.toHaveProperty('initialQueue');
       expect(resolveLaunchContext).toHaveBeenCalledWith({
         projectId: target.projectId,
         taskId: target.taskId,
@@ -366,6 +382,8 @@ describe('createConversationsWireController', () => {
       sessionId: 'sess-1',
       turns: [cachedTurn],
       nextCursor: null,
+      generation: 'g1',
+      historyRevision: 1,
     });
 
     // Older paginated loadHistory does NOT overwrite the latest-page cache.
@@ -888,6 +906,7 @@ describe('createConversationsWireController', () => {
     );
     const cancelTurn = vi.fn(async () => ok());
     const attach = vi.fn(async () => ok({ sessionId: 'session-1' }));
+    const sendPrompt = vi.fn(async () => ok({ queued: false }));
     const controller = createConversationsWireController({
       terminalFileSources: { prepare: vi.fn() },
       db: db as never,
@@ -899,6 +918,7 @@ describe('createConversationsWireController', () => {
               attach,
               loadHistory,
               cancelTurn,
+              sendPrompt,
               session: {
                 state: () => ({ asLiveSource: () => fakeSource }),
               },
@@ -917,6 +937,7 @@ describe('createConversationsWireController', () => {
       hostIsReachable: () => true,
     });
 
+    await controller.call('acp.attach', { conversationId: target.conversationId });
     await controller.call('acp.loadHistory', { conversationId: target.conversationId, limit: 100 });
     await controller.call('acp.cancelTurn', { conversationId: target.conversationId });
     const topic = encodeTopic(conversationsContract.acp.session.states.state.id, {
@@ -929,9 +950,115 @@ describe('createConversationsWireController', () => {
     expect(getProviderEnv).not.toHaveBeenCalled();
     expect(resolveLaunchContext).not.toHaveBeenCalled();
 
-    await controller.call('acp.attach', { conversationId: target.conversationId });
+    // First sendPrompt after a lightweight attach hydrates env once via attach before dispatching.
+    await controller.call('acp.sendPrompt', {
+      conversationId: target.conversationId,
+      promptId: '00000000-0000-4000-8000-000000000001',
+      prompt: { text: 'wake with env' },
+    });
     expect(getProviderEnv).toHaveBeenCalledTimes(1);
     expect(resolveLaunchContext).toHaveBeenCalledTimes(1);
+    expect(attach).toHaveBeenCalledTimes(2);
+    expect(sendPrompt).toHaveBeenCalledTimes(1);
+
+    // Subsequent sendPrompt reuses hydrated descriptor without re-resolving launch context.
+    await controller.call('acp.sendPrompt', {
+      conversationId: target.conversationId,
+      promptId: '00000000-0000-4000-8000-000000000002',
+      prompt: { text: 'second prompt' },
+    });
+    expect(getProviderEnv).toHaveBeenCalledTimes(1);
+    expect(resolveLaunchContext).toHaveBeenCalledTimes(1);
+    expect(sendPrompt).toHaveBeenCalledTimes(2);
+  });
+
+  it('ignores subagent loadHistory for parent transcript cache, persists empty parent pages with revision, and seeds empty on unstarted attach', async () => {
+    const transcriptCache = {
+      getSnapshot: vi.fn(() => null),
+      saveSnapshot: vi.fn(),
+      delete: vi.fn(),
+    };
+    const loadHistory = vi.fn(async (input: { subagentSessionId?: string }) =>
+      ok({
+        kind: 'available' as const,
+        turns: input.subagentSessionId
+          ? [
+              {
+                id: 'child-turn',
+                seq: 0,
+                initiator: 'user' as const,
+                items: [
+                  {
+                    kind: 'message' as const,
+                    id: 'child-msg',
+                    seq: 0,
+                    role: 'user' as const,
+                    text: 'child',
+                  },
+                ],
+              },
+            ]
+          : [],
+        nextCursor: null,
+        position: { generation: 'gen-42', historyRevision: 7, lastCommittedTurnSeq: null },
+        coverage: { fromSeq: null, beforeSeq: null },
+      })
+    );
+    const attach = vi.fn(async () =>
+      ok({ sessionId: 'sess-unstarted', unstarted: true, hasPendingInitialQueue: false })
+    );
+    const controller = createConversationsWireController({
+      terminalFileSources: { prepare: vi.fn() },
+      db: {} as never,
+      logger: { warn: vi.fn() } as never,
+      runtimes: { client: async () => ok({ acp: { loadHistory, attach } }) } as never,
+      workspaceIdentity: {} as never,
+      sessionLaunchContexts: {} as never,
+      telemetry: { capture: vi.fn() } as never,
+      projects: { requireAttached: vi.fn(() => ok({} as never)) },
+      taskSessions: { getTask: vi.fn() },
+      withCompensation: async ({ action }) => action(),
+      hostIsReachable: () => true,
+      transcriptCache,
+      resolveTarget: async () => ({
+        ...target,
+        sessionId: 'sess-unstarted',
+      }),
+    });
+
+    // Subagent loadHistory must never overwrite or delete the parent transcript cache.
+    await controller.call('acp.loadHistory', {
+      conversationId: target.conversationId,
+      subagentSessionId: 'subagent-1',
+      limit: 50,
+    });
+    expect(transcriptCache.saveSnapshot).not.toHaveBeenCalled();
+    expect(transcriptCache.delete).not.toHaveBeenCalled();
+
+    // Parent empty loadHistory persists an empty snapshot with generation + historyRevision.
+    await controller.call('acp.loadHistory', {
+      conversationId: target.conversationId,
+      limit: 100,
+    });
+    expect(transcriptCache.delete).not.toHaveBeenCalled();
+    expect(transcriptCache.saveSnapshot).toHaveBeenCalledWith({
+      conversationId: target.conversationId,
+      sessionId: 'sess-unstarted',
+      turns: [],
+      nextCursor: null,
+      generation: 'gen-42',
+      historyRevision: 7,
+    });
+
+    // Unstarted attach without pending initialQueue seeds an empty snapshot when missing.
+    transcriptCache.saveSnapshot.mockClear();
+    await controller.call('acp.attach', { conversationId: target.conversationId });
+    expect(transcriptCache.saveSnapshot).toHaveBeenCalledWith({
+      conversationId: target.conversationId,
+      sessionId: 'sess-unstarted',
+      turns: [],
+      nextCursor: null,
+    });
   });
 });
 
