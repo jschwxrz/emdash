@@ -55,7 +55,8 @@ The registry test covers the adapter declarations. It does not launch every thir
 | IBM Bob, Cursor, Droid, Goose, Grok, MiMo Code, Prime Agent, Qwen Code | HTTP or stdio | Config file support exists. A private launch override is unverified. |
 | Auggie, Cline, Devin, Hermes Agent, Junie, Kilocode, Kimi, Kiro, Mistral Vibe, Oh My Pi, Qoder CLI | HTTP or stdio | No launch adapter with both credential delivery and configuration collision checks |
 | Charm | No ACP adapter | Config file support only |
-| Antigravity, Autohand Code, Codebuff, Command Code, Continue, Freebuff, Jules, Letta, Muse Code, Pi, Rovo Dev, Zero | No ACP adapter | No verified temporary MCP configuration in the plugin |
+| [Antigravity](https://antigravity.google/docs/cli/acp/) | Native ACP with stdio MCP | No launch adapter |
+| Autohand Code, Codebuff, Command Code, Continue, Freebuff, Jules, Letta, Muse Code, Pi, Rovo Dev, Zero | No ACP adapter | No verified temporary MCP configuration in the plugin |
 
 ### Adding a provider
 

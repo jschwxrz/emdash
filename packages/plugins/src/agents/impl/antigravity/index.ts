@@ -3,6 +3,7 @@ import {
   registerPluginBehavior,
 } from '@emdash/core/services/agent-plugins/api/plugins';
 import { buildStandardCommand } from '@emdash/core/services/agent-plugins/api/plugins/helpers';
+import { createNativeAcpBehavior } from '../../helpers/acp-stdio';
 import { buildAntigravityHookConfig } from './hooks';
 import { icon } from './icon';
 
@@ -11,10 +12,11 @@ export const plugin = definePlugin(
     id: 'antigravity',
     name: 'Antigravity',
     description:
-      'Google Antigravity CLI for terminal-first agent sessions with shared Antigravity settings and conversation history.',
+      'Google Antigravity CLI for Chat and Terminal sessions with shared settings and conversation history.',
     websiteUrl: 'https://antigravity.google/docs/cli-overview',
   },
   {
+    acp: { kind: 'supported' },
     autoApprove: {
       kind: 'supported',
     },
@@ -26,38 +28,16 @@ export const plugin = definePlugin(
     models: {
       kind: 'selectable',
       modelOptions: {
-        'Gemini 3.5 Flash (Medium)': {
-          name: 'Gemini 3.5 Flash (Medium)',
-          modelFeatures: { intelligence: 3, speed: 4 },
-        },
-        'Gemini 3.5 Flash (High)': {
-          name: 'Gemini 3.5 Flash (High)',
-          modelFeatures: { intelligence: 4, speed: 3 },
-        },
-        'Gemini 3.5 Flash (Low)': {
-          name: 'Gemini 3.5 Flash (Low)',
-          modelFeatures: { intelligence: 2, speed: 5 },
-        },
-        'Gemini 3.1 Pro (Low)': {
-          name: 'Gemini 3.1 Pro (Low)',
-          modelFeatures: { intelligence: 4, speed: 3 },
-        },
-        'Gemini 3.1 Pro (High)': {
-          name: 'Gemini 3.1 Pro (High)',
-          modelFeatures: { intelligence: 5, speed: 2 },
-        },
-        'Claude Sonnet 4.6 (Thinking)': {
-          name: 'Claude Sonnet 4.6 (Thinking)',
-          modelFeatures: { intelligence: 4, speed: 3 },
-        },
-        'Claude Opus 4.6 (Thinking)': {
-          name: 'Claude Opus 4.6 (Thinking)',
-          modelFeatures: { intelligence: 5, speed: 2 },
-        },
-        'GPT-OSS 120B (Medium)': {
-          name: 'GPT-OSS 120B (Medium)',
-          modelFeatures: { intelligence: 3, speed: 3 },
-        },
+        // Cold-start hints only. ACP supplies the account's models and a separate
+        // thought_level selector. The CLI accepts these family IDs with --model.
+        'gemini-4-neon': { name: 'Gemini 4 Neon' },
+        'gemini-4-carbon': { name: 'Gemini 4 Carbon' },
+        'gemini-4-hydrogen': { name: 'Gemini 4 Hydrogen' },
+        'gemini-pro-orchestrator-neon': { name: 'Orchestrator (Neon)' },
+        'gemini-pro-orchestrator': { name: 'Orchestrator (Carbon)' },
+        'gemini-pro-orchestrator-argon': { name: 'Orchestrator (Argon)' },
+        'claude-opus-5-5': { name: 'Claude Opus 5.5' },
+        'claude-sonnet-5-5': { name: 'Claude Sonnet 5.5' },
       },
     },
     hostDependency: {
@@ -99,6 +79,7 @@ export const plugin = definePlugin(
 );
 
 export const provider = registerPluginBehavior(plugin, {
+  acp: createNativeAcpBehavior(() => ({ args: ['acp'] })),
   hooks: buildAntigravityHookConfig(),
   prompt: {
     buildCommand: (ctx) =>
