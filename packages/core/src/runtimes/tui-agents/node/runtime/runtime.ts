@@ -1,5 +1,6 @@
 import { err, ok, type Result, type Serializable } from '@emdash/shared';
 import { KeyedMutex } from '@emdash/shared/concurrency';
+import { redactSecrets } from '@emdash/shared/logger';
 import { systemClock, type Clock } from '@emdash/shared/scheduling';
 import { LiveLogSource } from '@emdash/wire/live';
 import { type LiveSource } from '@emdash/wire/rpc';
@@ -67,6 +68,7 @@ import {
 } from '#services/session-lifecycle/api';
 import type { EvictOptions } from '#services/session-lifecycle/api';
 import { createSessionLifecycle } from '#services/session-lifecycle/node';
+import { prepareTuiMcp, type TuiMcpLaunch } from './activation-mcp';
 import { TuiAgentStates } from './agent-state';
 import {
   fitsCmdLine,
@@ -156,6 +158,7 @@ export class TuiAgentsRuntime {
    */
   private readonly tmuxKeepAliveMs: number;
   private readonly reports: ConversationLifecycleReporter;
+  private readonly mcpCredentials = new Map<string, string>();
   private readonly gitCredentialChannels: SessionGitCredentialChannels;
 
   constructor(private readonly deps: TuiAgentsRuntimeDeps) {
@@ -258,6 +261,7 @@ export class TuiAgentsRuntime {
           name: 'prompt-spill',
           run: (key) => this.cleanupPromptSpill(key),
         },
+        { name: 'mcp-credential', run: (key) => this.releaseMcp(key) },
         { name: 'git-credential-channel', run: (key) => this.gitCredentialChannels.release(key) },
         {
           name: 'config',
@@ -465,6 +469,7 @@ export class TuiAgentsRuntime {
     // Release what this session owns before awaiting anything: a start queued behind the
     // stop may claim the key as soon as this yields.
     const cleanup = Promise.all([
+      this.releaseMcp(conversationId),
       this.gitCredentialChannels.release(conversationId),
       this.cleanupPromptSpill(conversationId),
     ]);
@@ -513,6 +518,13 @@ export class TuiAgentsRuntime {
     if (!active?.pty) return err({ type: 'not-found', conversationId });
     active.pty.write(data);
     this.lifecycle.recordInput(conversationId);
+    // Refresh on submission, never on every keystroke or background output.
+    const credentialId = this.mcpCredentials.get(conversationId);
+    if (credentialId && /[\r\n]/.test(data)) {
+      void this.deps.activationMcp?.touch({ credentialId }, { timeoutMs: 3000 }).catch(() => {
+        this.deps.logger.warn('Failed to refresh TUI MCP credential');
+      });
+    }
     this.agentStates.markInputSubmitted(
       conversationId,
       active.provider,
@@ -582,12 +594,22 @@ export class TuiAgentsRuntime {
     this.lifecycle.dispose();
     this.registry.killAll();
     this.hookServer.stop();
+    await Promise.all([...this.mcpCredentials.keys()].map((key) => this.releaseMcp(key)));
     await Promise.all([...this.promptSpills.keys()].map((key) => this.cleanupPromptSpill(key)));
     this.sessions.clear();
     this.logs.clear();
     this.configs.clear();
     this.viewSizes.clear();
     await this.lifecycle.drainIntents();
+  }
+
+  private async releaseMcp(conversationId: string): Promise<void> {
+    const credentialId = this.mcpCredentials.get(conversationId);
+    if (!credentialId) return;
+    this.mcpCredentials.delete(conversationId);
+    await this.deps.activationMcp?.release({ credentialId }, { timeoutMs: 3000 }).catch(() => {
+      this.deps.logger.warn('Failed to release TUI MCP credential');
+    });
   }
 
   private async spawnInto(
@@ -623,22 +645,63 @@ export class TuiAgentsRuntime {
       startedAt,
     });
 
+    const { conversationId, tmux } = config.input;
+    let mcp: TuiMcpLaunch | undefined;
+    let accepted = false;
     try {
-      return await this.launchPty(session, config, generation, {
+      const resolvedTmux = tmux
+        ? await resolveTmuxSession(this.deps.exec, {
+            identity: tmux.identity,
+            label: workspaceLabel(config.input.cwd),
+          })
+        : undefined;
+      // An existing tmux process retains its original environment on reattach.
+      if (!resolvedTmux?.exists && this.isCurrentGeneration(conversationId, generation)) {
+        await this.releaseMcp(conversationId);
+        mcp = await prepareTuiMcp(this.deps, provider, config.input);
+      }
+      if (!this.isCurrentGeneration(conversationId, generation))
+        return this.cancelledSpawn(conversationId);
+      const result = await this.launchPty(session, config, generation, {
+        mcp,
+        resolvedTmux,
         provider,
         isResuming,
         resumeState,
         startedAt,
       });
+      if (
+        mcp &&
+        result.success &&
+        session.pty &&
+        !session.pty.exited &&
+        this.isCurrentGeneration(conversationId, generation)
+      ) {
+        const { credentialId } = mcp;
+        this.mcpCredentials.set(conversationId, credentialId);
+        accepted = true;
+        void this.deps.activationMcp?.accept({ credentialId }, { timeoutMs: 3000 }).catch(() => {
+          this.deps.logger.warn('Failed to confirm TUI MCP credential');
+        });
+      }
+      return result;
     } catch (error) {
       // Building the command, trusting the workspace, preparing hooks or the spawn spec
       // threw: fail the start like a spawn failure so its spill and channel are released.
       if (!this.isCurrentGeneration(config.input.conversationId, generation)) {
         return this.cancelledSpawn(config.input.conversationId);
       }
-      const message = String(error);
+      const message = redactSecrets(String(error));
       this.markSpawnFailed(config, resumeState, startedAt, message);
       return err({ type: 'spawn-failed', conversationId: config.input.conversationId, message });
+    } finally {
+      if (mcp && !accepted) {
+        await this.deps.activationMcp
+          ?.release({ credentialId: mcp.credentialId }, { timeoutMs: 3000 })
+          .catch(() => {
+            this.deps.logger.warn('Failed to discard TUI MCP credential');
+          });
+      }
     }
   }
 
@@ -647,11 +710,15 @@ export class TuiAgentsRuntime {
     config: TuiSessionConfig,
     generation: number,
     {
+      mcp,
+      resolvedTmux,
       provider,
       isResuming,
       resumeState,
       startedAt,
     }: {
+      mcp?: TuiMcpLaunch;
+      resolvedTmux?: Awaited<ReturnType<typeof resolveTmuxSession>>;
       provider: ResolvedTuiProvider;
       isResuming: boolean;
       resumeState: TuiSessionState['resume'];
@@ -693,8 +760,10 @@ export class TuiAgentsRuntime {
     }
     // On Windows the first plan only decides whether cmd.exe reads the line, so it carries a plain
     // stand-in for the prompt: the prompt itself may be one no command line can carry.
+    const context = promptCommandContext(config.input, isResuming);
+    if (mcp?.args) context.extraArgs = [...mcp.args, ...(context.extraArgs ?? [])];
     const commandResult = await this.deps.agentHost.buildPromptCommand(config.input.providerId, {
-      ...promptCommandContext(config.input, isResuming),
+      ...context,
       initialPrompt: prompt && onWindows ? 'prompt' : delivered,
     });
     if (!this.isCurrentGeneration(config.input.conversationId, generation)) {
@@ -729,12 +798,13 @@ export class TuiAgentsRuntime {
           },
           built.env,
           config.input.providerVars ?? {},
-          hookEnv
+          hookEnv,
+          mcp?.env ?? {}
         ),
         config.input.gitCredentials,
         platform
       );
-    let spawnSpec = await this.spawnSpec(command, config.input, envFor(command));
+    let spawnSpec = await this.spawnSpec(command, config.input, envFor(command), resolvedTmux);
     // cmd.exe reads the agent's arguments when the line runs in cmd.exe, and also when the agent
     // is a batch file, whichever shell starts it.
     const throughCmd = () =>
@@ -765,7 +835,7 @@ export class TuiAgentsRuntime {
       if (decided === undefined) return this.cancelledSpawn(config.input.conversationId);
       if (decided === null) return refuse();
       const rebuilt = await this.deps.agentHost.buildPromptCommand(config.input.providerId, {
-        ...promptCommandContext(config.input, isResuming),
+        ...context,
         initialPrompt: decided,
       });
       if (!this.isCurrentGeneration(config.input.conversationId, generation)) {
@@ -773,7 +843,7 @@ export class TuiAgentsRuntime {
       }
       if (!rebuilt.success) return fail(JSON.stringify(rebuilt.error));
       command = rebuilt.data;
-      spawnSpec = await this.spawnSpec(command, config.input, envFor(command));
+      spawnSpec = await this.spawnSpec(command, config.input, envFor(command), resolvedTmux);
       delivered = decided;
     }
     // The plan that is spawned never puts a prompt that is not plain on a line cmd.exe reads.
@@ -814,6 +884,7 @@ export class TuiAgentsRuntime {
           onExit: (info) => {
             if (!this.isCurrentGeneration(config.input.conversationId, generation)) return;
             if (session.pty === pty) session.pty = null;
+            if (!config.input.tmux) void this.releaseMcp(config.input.conversationId);
             if (isResuming && this.clock.now() - startedAt <= RESUME_FALLBACK_WINDOW_MS) {
               this.setResumeState(config.input.conversationId, {
                 requested: true,
@@ -874,7 +945,7 @@ export class TuiAgentsRuntime {
       if (!this.isCurrentGeneration(config.input.conversationId, generation)) {
         return this.cancelledSpawn(config.input.conversationId);
       }
-      const message = String(error);
+      const message = redactSecrets(String(error));
       this.markSpawnFailed(config, resumeState, startedAt, message);
       return err({ type: 'spawn-failed', conversationId: config.input.conversationId, message });
     }
@@ -1378,7 +1449,8 @@ export class TuiAgentsRuntime {
   private async spawnSpec(
     command: AgentCommand,
     input: TuiAgentStartInput,
-    env: Record<string, string>
+    env: Record<string, string>,
+    resolvedTmux?: Awaited<ReturnType<typeof resolveTmuxSession>>
   ): Promise<Pick<PtySpawnSpec, 'invocation' | 'env'>> {
     const platform = this.deps.platform ?? process.platform;
     const shellProfile = await resolveTerminalShell({
@@ -1387,11 +1459,7 @@ export class TuiAgentsRuntime {
       env: await this.deps.env(),
     });
     let tmux: { name: string; identity?: string } | undefined;
-    if (input.tmux) {
-      const resolvedTmux = await resolveTmuxSession(this.deps.exec, {
-        identity: input.tmux.identity,
-        label: workspaceLabel(input.cwd),
-      });
+    if (input.tmux && resolvedTmux) {
       tmux = {
         name: resolvedTmux.name,
         identity: resolvedTmux.writeIdentity ? input.tmux.identity : undefined,

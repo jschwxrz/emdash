@@ -69,6 +69,8 @@ export function createNativeAcpBehavior(
   buildSpawn: (ctx: AcpSpawnContext) => NativeAcpSpawnResult
 ): IAcpBehavior {
   return {
+    // The native CLI receives session/new and session/load over its ACP stdin.
+    supportsPrivateMcpHeaders: true,
     buildSpawn: (ctx) => {
       const spawn = buildSpawn(ctx);
       return {

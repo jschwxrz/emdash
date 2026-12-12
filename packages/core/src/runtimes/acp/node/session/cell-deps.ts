@@ -29,6 +29,7 @@ export interface SessionCellDeps {
   acpSessionId: string;
   agent: AcpAgentApi;
   isSessionNotFound?: IAcpBehavior['isSessionNotFound'];
+  isPromptSessionTerminated?: IAcpBehavior['isPromptSessionTerminated'];
   resolveAttachment: ResolvePromptAttachment;
   logger: Logger;
   childTranscriptRoute?: (sessionId: string) => SubagentTranscriptRoute | undefined;
@@ -40,6 +41,7 @@ export interface SessionPromptResult {
 }
 
 export interface PromptAcceptance {
+  confirmation?: { mode: string; until: number; cwd: string };
   id: string;
   onAccepted(result: SessionPromptResult): void;
   resolvedAttachments: readonly ResolvedPromptAttachment[];

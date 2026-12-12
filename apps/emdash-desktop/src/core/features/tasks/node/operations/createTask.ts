@@ -5,6 +5,7 @@ import { compileWorktreePayload } from '@emdash/core/runtimes/workspace-registry
 import { err, ok, type Result } from '@emdash/shared';
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { conversationWireEvents } from '@core/features/conversations/api/node';
+import { conversationEvents } from '@core/features/conversations/api/node/conversation-events';
 import {
   buildHostConversationCreateInput,
   compensateHostConversationRecord,
@@ -342,7 +343,8 @@ export function commitCreateTask(
   prepared: PreparedCreateTask,
   tx: DrizzleTx,
   registry: WorkspaceRegistry,
-  conversationRegistry: ConversationRegistry
+  conversationRegistry: ConversationRegistry,
+  parentTaskId?: string
 ): { taskRow: TaskRow; convRow: ConversationRow | undefined } {
   const { params, initialStatus, workspaceId, newWorkspaceValues, convInsert } = prepared;
 
@@ -351,6 +353,7 @@ export function commitCreateTask(
     .values({
       id: params.id,
       projectId: params.projectId,
+      parentTaskId,
       name: params.taskConfig.name,
       status: initialStatus,
       workspaceId,
@@ -390,6 +393,7 @@ export function finalizeCreateTask(
   if (convRow) {
     initialConversation = mapConversationRowToConversation(convRow) ?? undefined;
     if (initialConversation) {
+      conversationEvents._emit('conversation:created', initialConversation);
       conversationWireEvents.emit(undefined, {
         type: 'created',
         conversation: initialConversation,
@@ -418,10 +422,17 @@ export async function createTask(
   placement: Pick<WorkspacePlacementResolver, 'resolveWorktreeRoot'>,
   runtimes: ConversationsRuntimeBroker,
   creations: WorkspaceCreations,
-  params: CreateTaskParams
+  params: CreateTaskParams,
+  orchestration?: { parentTaskId?: string; guard: () => Promise<void> }
 ): Promise<Result<CreateTaskSuccess, CreateTaskError>> {
   const prepared = await prepareCreateTask(db, projects, placement, params);
   if (!prepared.success) return prepared;
+
+  if (orchestration) {
+    if (prepared.data.host.type !== 'local')
+      return err({ type: 'provision-failed', message: 'Local worktree required' });
+    await orchestration.guard();
+  }
 
   // Host-first ordering (spec §6.2): the index is authoritative for conversation
   // existence, so the record must exist — dangling — before the desktop transaction
@@ -441,7 +452,13 @@ export async function createTask(
   const conversationRegistry = createConversationRegistry(db);
   try {
     db.transaction((tx) => {
-      ({ taskRow, convRow } = commitCreateTask(prepared.data, tx, registry, conversationRegistry));
+      ({ taskRow, convRow } = commitCreateTask(
+        prepared.data,
+        tx,
+        registry,
+        conversationRegistry,
+        orchestration?.parentTaskId
+      ));
     });
   } catch (error) {
     if (hostInput) {

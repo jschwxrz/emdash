@@ -148,6 +148,40 @@ export const plugin = definePlugin(
 export const provider = registerPluginBehavior(plugin, {
   usageLimits: { probe: probeCodexUsage },
   acp: {
+    orchestration: {
+      modes: {
+        'approval-required': {
+          value: 'read-only',
+          files: 'ask',
+          commands: 'sandbox',
+          network: false,
+          reviewer: 'human',
+        },
+        'auto-accept-edits': {
+          value: 'workspace-write',
+          files: 'workspace',
+          commands: 'sandbox',
+          network: false,
+          reviewer: 'human',
+        },
+        auto: {
+          value: 'agent',
+          files: 'workspace',
+          commands: 'sandbox',
+          network: false,
+          reviewer: 'agent',
+        },
+        'full-access': {
+          value: 'agent-full-access',
+          files: 'any',
+          commands: 'any',
+          network: true,
+          reviewer: 'none',
+        },
+      },
+      plan: { id: 'collaboration_mode', value: 'plan' },
+    },
+    supportsPrivateMcpHeaders: true,
     buildSpawn: (ctx) => ({
       command: process.execPath,
       args: [resolveAdapterAsset(codexAdapter)],
@@ -173,6 +207,14 @@ export const provider = registerPluginBehavior(plugin, {
     },
   },
   prompt: {
+    activationMcp: (url, variable) => ({
+      args: [
+        '-c',
+        'mcp_servers.emdash.url=' + JSON.stringify(url),
+        '-c',
+        'mcp_servers.emdash.bearer_token_env_var=' + JSON.stringify(variable),
+      ],
+    }),
     buildCommand: (ctx) =>
       buildStandardCommand(ctx, {
         autoApproveFlag:

@@ -24,3 +24,133 @@
 - do not assume all providers support the same MCP transport types
 - keep canonical MCP data in shared types and adapt at the edges
 - if you add provider-specific MCP behavior, update both service and UI compatibility handling
+
+## Built-in Emdash server
+
+Settings → MCP enables project tools for new local Chat and supported Terminal agent sessions. It defaults
+to off. Disabling it invalidates credentials immediately. Restart a running agent to pick up
+a new registration. A plain terminal, a reattached tmux process and a remote workspace do
+not receive a new registration.
+
+Electron main binds IPv4 loopback and checks the
+current project, task, workspace, conversation, provider and runtime. The ACP and TUI
+workers use the same private Wire contract. Each controller pins its own runtime, so one
+worker restarting only revokes its own credentials. Each accepted activation owns a fresh
+credential. A pending launch expires after two minutes and idle access expires after 24 hours.
+
+### Provider compatibility
+
+These are the delivery paths implemented in Emdash. The installed CLI version, workspace
+trust and the provider's own MCP policy still determine whether the agent can use a tool.
+The registry test covers the adapter declarations. It does not launch every third-party CLI.
+
+| Registered plugins | Chat (ACP) | Terminal agent (TUI) |
+| --- | --- | --- |
+| [Codex](https://developers.openai.com/codex/mcp/) | HTTP or stdio | Launch overrides with `bearer_token_env_var` |
+| [Claude Code](https://code.claude.com/docs/en/mcp) | HTTP or stdio with Claude Code 2.1.326 or later | Inline `--mcp-config` with an environment reference |
+| [CodeBuddy Code](https://www.codebuddy.ai/docs/cli/mcp) | HTTP or stdio | Inline `--mcp-config` with an environment reference |
+| [GitHub Copilot](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference) | HTTP or stdio | `--additional-mcp-config` with an environment reference |
+| [OpenCode](https://opencode.ai/docs/mcp-servers/) | HTTP or stdio | `OPENCODE_CONFIG_CONTENT` with an environment reference |
+| [Amp](https://ampcode.com/docs/customize/mcp) | No ACP adapter | `--mcp-config` with an environment reference |
+| IBM Bob, Cursor, Droid, Goose, Grok, MiMo Code, Prime Agent, Qwen Code | HTTP or stdio | Config file support exists. A private launch override is unverified. |
+| Auggie, Cline, Devin, Hermes Agent, Junie, Kilocode, Kimi, Kiro, Mistral Vibe, Oh My Pi, Qoder CLI | HTTP or stdio | No launch adapter with both credential delivery and configuration collision checks |
+| Charm | No ACP adapter | Config file support only |
+| Antigravity, Autohand Code, Codebuff, Command Code, Continue, Freebuff, Jules, Letta, Muse Code, Pi, Rovo Dev, Zero | No ACP adapter | No verified temporary MCP configuration in the plugin |
+
+### Adding a provider
+
+- The [ACP session protocol](https://agentclientprotocol.com/protocol/session-setup) defines
+  stdio as the baseline. Use HTTP when advertised. Otherwise pass the bundled
+  `mcp-stdio.js` entry and per-child environment through the ACP request. The bridge
+  forwards newline-delimited messages to the same loopback endpoint. It never follows redirects.
+- Native ACP providers receive the registration over the existing stdin connection. Check
+  any adapter that launches a second CLI before setting `supportsPrivateMcpHeaders`.
+  Claude uses SDK initialization for private MCP data only after the actual CLI version
+  check succeeds. An older or unknown version skips the registration.
+- For a TUI, implement `prompt.activationMcp` with launch-only flags or inline configuration.
+  It receives the URL and a variable name. Only the PTY environment receives the token.
+  Child processes can inherit it. Keep the token out of arguments, saved intents and config
+  files. Use the existing PTY launch planner, including shell quoting and tmux environment
+  handling. Test direct launch, resume, existing overrides, cancellation and exit.
+- Preserve a configured server named `emdash` and explicit MCP flags. The checks cover
+  configuration Emdash can read. A CLI may discover additional project or managed settings.
+  Report configuration-file support separately from built-in registration support.
+
+## Local conversation coordinator
+
+The desktop conversation backend owns a headless coordinator. The loopback server
+registers a small tool catalog. A pending activation can discover tools. Project data and
+actions require an accepted activation in the same live workspace.
+
+| Tool | Behavior |
+| --- | --- |
+| `emdash_capabilities` | Inspect the caller, available providers, model IDs, permissions and limits. |
+| `list_projects`, `list_tasks` | Discover the caller's project, live local tasks and their conversations. |
+| `get_task_diff` | Read tracked changes against the worktree base branch or HEAD. Use literal relative paths, `statOnly` and `maxBytes` to narrow the response. |
+| `read_conversation` | Read visible ACP messages from runtime history or the latest cached page without starting the provider. Check coverage, freshness and `nextCursor`. Supply a returned `promptId` for the durable result. |
+| `get_conversation_status` | Check the current conversation and the caller's operation without suppressing a completion. |
+| `start_conversation` | Start an ACP conversation here, on an existing local task, or in a child task using `workspace: new_worktree`. |
+| `send_message` | Send a follow-up to an idle session. Use `placement: queue` to wait behind one of your running operations. |
+| `cancel_conversation` | Cancel only the specified conversation and operation pair. |
+| `create_task` | Create an independent top-level task in a new local worktree, optionally starting a conversation without a wake. |
+| `rename_task` | Set a task's visible title. The branch and filesystem path stay unchanged. |
+
+Terminal agents have read access only. The five actions require a foreground ACP turn,
+a unique `clientRequestId` and a one-time desktop confirmation. Use the same key and
+payload after a lost reply. The receipt includes resource IDs. An uncertain reservation
+requires inspection before starting a different action. Worktree creation uses the
+normal project lifecycle, including configured setup scripts. Branches stay local.
+
+- The desktop and coordinator share ACP start and send paths. Only main supplies turn
+  identities from the worker. A human grant for an initial foreground prompt binds to that
+  specific prompt and generation. A queued human prompt blocks previous authority.
+- All targets stay in the local project. The coordinator pins task, workspace, path and
+  provider, and checks permissions at dispatch. The worker independently checks target
+  generation, idle state and permission selection. A follow-up waiting for an operation
+  requires its successful completion and the same activation. On restart an unsent
+  follow-up becomes unknown. Its text is never replayed.
+- Each parent can have six active operations. Each root allows one level of autonomous work,
+  twelve launches, six completion prompts and thirty minutes. A wake continues the original
+  budget. Changing the workspace, generation or mode invalidates dispatch.
+- The operation journal in the desktop database reserves the caller's request key and digest
+  before provisioning. Match cancellation to the control turn and generation, and results
+  to the transcript turn and prompt. A terminal watch awaiting notification is the outbox.
+  An idle caller receives a fixed batch capped at 16 KiB including JSON escaping. Treat the
+  contents as untrusted. Canonical results remain accessible by prompt ID.
+- On restart, reconcile receiver claims against the recorded acceptance or matching ACP
+  evidence. Report unknown outcomes when evidence is missing. Never replay an ambiguous
+  submission. Human takeover suppresses pending wakes and leaves completed results readable.
+
+Exercise the coordinator and desktop boundary with the `main-db` project, and the worker
+guards with the ACP session manager suite in `packages/core`.
+
+### ACP permission inheritance
+
+Every registered ACP provider can participate. The capabilities response includes
+`acpPermissions` for each ACP plugin. Terminal flags and provider names grant no permissions.
+The coordinator accepts the following shared mode names. Omitted modes inherit by default.
+
+| Runtime mode | Codex ACP | Claude Code ACP |
+| --- | --- | --- |
+| `approval-required` | `read-only` | `default` |
+| `auto-accept-edits` | `workspace-write` | `acceptEdits` |
+| `auto` | `agent` | `auto` |
+| `full-access` | `agent-full-access` | `bypassPermissions` |
+
+An inherited selection can narrow. Explicit unsupported modes and elevations are refused.
+Compare file, command, network and reviewer permissions independently. For example, a Codex
+workspace-write caller falls back to Claude's manual mode because Claude's edit mode lacks
+the same workspace boundary. Plan mode can only continue in a verified planning mode.
+Follow-ups never rewrite an existing session's settings.
+
+Providers without a verified mapping support `approval-required` through a one-time human
+decision in the target chat. The same confirmation applies when the least permissive target
+mode has rights the caller lacks. The worker withholds the prompt until approval, including
+for completion notifications. The provider then runs with its own local settings, which may
+permit broader actions. This guard authorizes a single prompt and provides no OS sandbox.
+Individual ACP permission requests still go to the human. Declining, stopping, queuing human
+input or reaching the deadline prevents the pending prompt from reaching the provider.
+
+To add native mappings, declare `behavior.acp.orchestration` in the provider plugin and test
+the actual adapter selections against the provider's session configuration. Keep native values
+out of orchestration requests. Update both the mapping and registry tests when semantics change.

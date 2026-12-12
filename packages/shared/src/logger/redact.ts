@@ -692,6 +692,7 @@ function redactNextLineValues(value: string, keys = NEXT_LINE_KEY): string {
 const PERCENT_SPACES = String.raw`\+*(?:%20\+*)*`;
 
 const SECRET_PATTERNS: Redaction[] = [
+  [/emdash_mcp_[A-Za-z0-9_-]{43}/g, '[REDACTED_MCP_CREDENTIAL]'],
   // Any scheme://user:pass@ — covers postgres, mongodb, redis, mysql, amqp, https…
   // Runs first so a credential URL keeps its host instead of matching as `token:value`.
   // The scheme is bounded so a long dotted or dashed run is not rescanned from every position; a

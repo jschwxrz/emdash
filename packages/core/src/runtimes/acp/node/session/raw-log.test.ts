@@ -15,6 +15,13 @@ function promptEvent(content: string): RawAcpEvent {
 }
 
 describe('RawAcpLog', () => {
+  it('withholds activation credentials from retained events and exports', () => {
+    const log = new RawAcpLog(meta());
+    const canary = 'emdash_mcp_' + 'c'.repeat(43);
+    log.record(promptEvent('echoed Bearer ' + canary));
+    expect(JSON.stringify(log.snapshot())).not.toContain(canary);
+    expect(log.exportJson()).toContain('[REDACTED_MCP_CREDENTIAL]');
+  });
   it('evicts oldest entries once retained bytes exceed the byte cap', () => {
     const log = new RawAcpLog(meta(), { maxBytes: 600 });
     for (let i = 0; i < 20; i += 1) {

@@ -53,6 +53,7 @@ export type ResolvedTuiProvider = {
   name: string;
   prompt: CLIAgentPluginProvider['capabilities']['prompt'];
   hooks: CLIAgentPluginProvider['capabilities']['hooks'];
+  activationMcp?: NonNullable<CLIAgentPluginProvider['behavior']['prompt']>['activationMcp'];
   buildCommand: NonNullable<CLIAgentPluginProvider['behavior']['prompt']>['buildCommand'];
   parseHookEvent?: NonNullable<CLIAgentPluginProvider['behavior']['hooks']>['parseHookEvent'];
   validateSessionId?: NonNullable<
@@ -183,6 +184,7 @@ export class AgentPluginHost {
       prompt: plugin.capabilities.prompt,
       hooks: plugin.capabilities.hooks,
       buildCommand: prompt.buildCommand,
+      activationMcp: prompt.activationMcp,
       parseHookEvent: plugin.behavior.hooks?.parseHookEvent,
       validateSessionId: plugin.behavior.sessions?.validateSessionId,
     };
@@ -248,6 +250,17 @@ export class AgentPluginHost {
       command: override?.command ?? spawnContext.data.cli,
       args: override?.args ?? method.args,
       env,
+    });
+  }
+
+  async canDeliverPrivateMcp(behavior: IAcpBehavior, env: Readonly<Record<string, string>>) {
+    if (!behavior.canDeliverPrivateMcp) return true;
+    return behavior.canDeliverPrivateMcp(env, async (cli) => {
+      const result = await this.deps.exec.exec(cli, ['--version'], {
+        timeout: 3000,
+        maxBuffer: 4096,
+      });
+      return result.stdout.trim();
     });
   }
 

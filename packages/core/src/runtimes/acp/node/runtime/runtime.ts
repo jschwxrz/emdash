@@ -31,7 +31,7 @@ import {
 import type { SessionLiveModels, SessionsListModel } from '#runtimes/acp/node/state/live-models';
 import { SessionManager } from './session-manager';
 import { TerminalLiveRegistry } from './terminal-live-registry';
-import type { AcpRuntimeDeps, AcpStartInput } from './types';
+import type { AcpRuntimeDeps, AcpStartInput, SendPromptInput } from './types';
 
 export class AcpRuntime {
   readonly terminals: AgentTerminalManager;
@@ -94,9 +94,10 @@ export class AcpRuntime {
     conversationId: string,
     prompt: PromptInput,
     placement?: PromptPlacement,
-    promptId: string = randomUUID()
+    promptId: string = randomUUID(),
+    expectedIdle?: SendPromptInput['expectedIdle']
   ): Promise<Result<{ queued: boolean }, AcpSendPromptError>> {
-    return this.manager.sendPrompt({ conversationId, prompt, placement, promptId });
+    return this.manager.sendPrompt({ conversationId, prompt, placement, promptId, expectedIdle });
   }
 
   editQueuedPrompt(
@@ -120,9 +121,10 @@ export class AcpRuntime {
 
   cancelTurn(
     conversationId: string,
-    expectedTurnId?: string | null
+    expectedTurnId?: string | null,
+    expectedGeneration?: string
   ): Promise<Result<void, AcpCancelTurnError>> {
-    return this.manager.cancel(conversationId, expectedTurnId);
+    return this.manager.cancel(conversationId, expectedTurnId, expectedGeneration);
   }
 
   resolvePermission(

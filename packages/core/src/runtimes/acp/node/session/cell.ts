@@ -6,6 +6,7 @@ import type {
 } from '@agentclientprotocol/sdk';
 import type { Result } from '@emdash/shared';
 import { ok, toSerializedError } from '@emdash/shared';
+import { redactSecrets } from '@emdash/shared/logger';
 import type {
   AcpCancelTurnError,
   AcpPermissionRequest,
@@ -34,7 +35,7 @@ import {
   makeToolId,
   SESSION_PLAN_ID,
 } from '#runtimes/acp/api';
-import { acceptsProviderValue } from '#runtimes/acp/api/models/config';
+import { acceptsProviderValue, acpModeKey } from '#runtimes/acp/api/models/config';
 import { wrapHiddenContext } from '#runtimes/acp/api/models/prompt';
 import { SubagentTranscripts } from '#runtimes/acp/api/reducer/subagent-transcripts';
 import {
@@ -72,6 +73,7 @@ export class SessionCell {
   /** Diagnostics belong to this activation, not to transcript history or retained config. */
   readonly mcpStartupFailures = new Map<string, string>();
   private readonly permissions = new PermissionBroker();
+  private handoffRequest: string | undefined;
   private _acpSessionId: string;
   private configCatalogState: SessionConfigCatalog['kind'] = 'pending';
   private quiesceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -291,7 +293,7 @@ export class SessionCell {
       this.agentOutputCount += 1;
     }
     if (event.kind === 'mcp_startup_failure') {
-      this.mcpStartupFailures.set(event.server, event.error);
+      this.mcpStartupFailures.set(event.server, redactSecrets(event.error));
       this.deps.callbacks?.onSessionStateChanged?.();
       return;
     }
@@ -378,6 +380,7 @@ export class SessionCell {
       ['invalid_state']
     );
     if (!result.success) return result;
+    if (this.handoffRequest) this.permissions.cancel(this.handoffRequest);
     return ok();
   }
 
@@ -425,6 +428,8 @@ export class SessionCell {
       'invalid_state',
     ]);
     if (!dispatchResult.success) return dispatchResult;
+    // The local handoff hasn't reached the provider yet. Cancel already drained the broker.
+    if (this.handoffRequest) return ok();
     try {
       await this.deps.agent.cancel({ sessionId: this.acpSessionId });
       return ok();
@@ -683,6 +688,7 @@ export class SessionCell {
       (effect) => effect.type === 'agentEvent' && effect.phase === 'start'
     );
     if (!started) {
+      if (this.handoffRequest) this.permissions.cancel(this.handoffRequest);
       acceptance?.onAccepted({ queued: true });
       return ok({ queued: true });
     }
@@ -693,6 +699,39 @@ export class SessionCell {
       return await sending;
     } finally {
       if (this.activeSend === sending) this.activeSend = null;
+    }
+  }
+
+  // Some adapters expose no native permission selector. The user must see
+  // the prompt and approve this handoff before the agent can execute anything.
+  // This approval never resolves provider tool requests or changes session defaults.
+  private async confirmHandoff(confirmation: NonNullable<PromptAcceptance['confirmation']>) {
+    const requestId = crypto.randomUUID();
+    const request: AcpPermissionRequest = {
+      requestId,
+      toolCall: this.buildPermissionToolCall(requestId, {
+        toolCallId: requestId,
+        kind: 'other',
+        title: `Run this prompt with ${this.deps.providerId} in ${confirmation.cwd}? Its current settings may allow more actions than the requesting conversation.`,
+      }),
+      options: [
+        { optionId: 'deny', name: 'Decline', kind: 'reject_once' },
+        { optionId: 'run', name: 'Run once', kind: 'allow_once' },
+      ],
+    };
+    this.handoffRequest = requestId;
+    const response = this.permissions.request(request);
+    const timer = setTimeout(
+      () => this.permissions.cancel(requestId),
+      Math.max(0, confirmation.until - Date.now())
+    );
+    try {
+      this.applyEvent({ type: 'PermissionRequested', request, owner: { kind: 'turn' } });
+      const { outcome } = await response;
+      return outcome.outcome === 'selected' && outcome.optionId === 'run';
+    } finally {
+      clearTimeout(timer);
+      this.handoffRequest = undefined;
     }
   }
 
@@ -747,12 +786,34 @@ export class SessionCell {
             : []),
         ],
       };
+      if (acceptance?.confirmation) {
+        const approval = acceptance.confirmation;
+        const decision = this.confirmHandoff(approval);
+        acceptance.onAccepted({ queued: false });
+        const allowed = await decision;
+        const state = this.sessionState;
+        if (
+          !allowed ||
+          this.disposed ||
+          state.lifecycle !== 'working' ||
+          state.queuedPrompts.length ||
+          state.pendingPermissions.length ||
+          state.backgroundAgentCount ||
+          state.agentTurnActive ||
+          Date.now() >= approval.until ||
+          acpModeKey(this.config.options) !== approval.mode
+        ) {
+          if (!this.disposed && state.lifecycle !== 'closed')
+            this.settleTurn({ kind: 'cancelled', reason: 'cancelled' });
+          return ok({ queued: false });
+        }
+      }
       this.rawLog.record({
         kind: 'prompt',
         sessionId: this.acpSessionId,
         content: promptRequest.prompt,
       });
-      acceptance?.onAccepted({ queued: false });
+      if (!acceptance?.confirmation) acceptance?.onAccepted({ queued: false });
       handed = !this.deps.agent.signal?.aborted;
       outputBefore = this.agentOutputCount;
       this.promptReactedTo = false;
@@ -773,15 +834,19 @@ export class SessionCell {
       });
       outcome = { kind: 'error', reason: 'prompt_failed' };
       result = acpErr.promptFailed(toSerializedError(e));
+      const terminated = requestedSessionId && this.deps.isPromptSessionTerminated?.(e);
       if (
         requestedSessionId &&
-        isSessionNotFound(e, requestedSessionId, this.deps.isSessionNotFound)
+        (terminated || isSessionNotFound(e, requestedSessionId, this.deps.isSessionNotFound))
       ) {
-        this.lostTurn = { retractFrom: this.promptReactedTo ? null : optimisticSeq };
-        if (this.promptReactedTo) this.transcript.settleTurn(outcome);
+        // A CLI can die after taking the prompt but before emitting any output.
+        // Only a missing-session refusal with no reaction is safe to hand back.
+        const refused = !terminated && !this.promptReactedTo;
+        this.lostTurn = { retractFrom: refused ? optimisticSeq : null };
+        if (!refused) this.transcript.settleTurn(outcome);
         // If process exit won the race, its cleanup has already run.
         if (this.disposed || this.machine.lifecycle === 'closed') this.captureLostSessionHistory();
-        if (!this.promptReactedTo) this.keepUnsent(prompt);
+        if (refused) this.keepUnsent(prompt);
         // Never TurnEnded here: that would commit a refused user turn and send the queue
         // head. Closing just this cell drains permissions and children; the adapter lives.
         if (!this.disposed) this.processClosed(null);

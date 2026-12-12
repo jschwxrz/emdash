@@ -86,6 +86,10 @@ export const plugin = definePlugin(
 
 export const provider = registerPluginBehavior(plugin, {
   prompt: {
+    activationMcp: (url, variable) => {
+      const headers = { Authorization: 'Bearer ${' + variable + '}' };
+      return { args: ['--mcp-config', JSON.stringify({ emdash: { url, headers } })] };
+    },
     buildCommand: (ctx) =>
       buildStandardCommand(
         { ...ctx, model: LEGACY_MODEL_ALIASES[ctx.model] ?? ctx.model },

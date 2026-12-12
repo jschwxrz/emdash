@@ -8,6 +8,7 @@ import {
   npmDependency,
 } from '@emdash/core/services/agent-plugins/api/plugins/helpers';
 import { createNativeAcpBehavior } from '../../helpers/acp-stdio';
+import { inlineMcpConfig } from '../../helpers/activation-mcp';
 import { buildCodeBuddyHookConfig } from './hooks';
 import { icon } from './icon';
 
@@ -59,6 +60,7 @@ export const provider = registerPluginBehavior(plugin, {
   })),
   hooks: buildCodeBuddyHookConfig(),
   prompt: {
+    activationMcp: inlineMcpConfig,
     buildCommand: (ctx) =>
       buildStandardCommand(ctx, {
         autoApproveFlag: '--dangerously-skip-permissions',

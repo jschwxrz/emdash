@@ -1,8 +1,10 @@
 import type { Logger } from '@emdash/shared/logger';
 import type { PluginRegistry } from '@emdash/shared/plugins';
+import type { Controller } from '@emdash/wire/rpc';
 import type { ProvidedWireComponentRequirements } from '@emdash/wire/worker';
 import type { WireComponentWorkerCreateOptions } from '@emdash/wire/worker';
 import type { z } from 'zod';
+import { disabledActivationMcp } from '#primitives/mcp/api';
 import type { CLIAgentPluginProvider } from '#services/agent-plugins/api/plugins';
 import { createTuiAgentsComponent, type tuiAgentsComponentConfigSchema } from './component';
 
@@ -17,7 +19,11 @@ export type TuiAgentsWorkerSpecInput = {
   executable: string;
   env: NodeJS.ProcessEnv;
   logger?: Logger;
-  dependencies: ProvidedWireComponentRequirements<TuiAgentsComponent['requirements']>;
+  dependencies: Omit<
+    ProvidedWireComponentRequirements<TuiAgentsComponent['requirements']>,
+    'activationMcp'
+  >;
+  activationMcp?: Controller;
   intentsFilePath: string;
 };
 
@@ -39,7 +45,10 @@ export function tuiAgentsWorkerSpec(
       name: 'tui-agents',
       executable: input.executable,
       env: input.env,
-      dependencies: input.dependencies,
+      dependencies: {
+        ...input.dependencies,
+        activationMcp: input.activationMcp ?? disabledActivationMcp(),
+      },
       config: {
         intentsFilePath: input.intentsFilePath,
         lifecycle: {

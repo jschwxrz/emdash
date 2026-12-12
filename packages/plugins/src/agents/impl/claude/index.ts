@@ -9,11 +9,12 @@ import {
   passthroughMcpAdapter,
 } from '@emdash/core/services/agent-plugins/api/plugins/helpers';
 import { connectStdioAcp } from '../../helpers/acp-stdio';
+import { inlineMcpConfig } from '../../helpers/activation-mcp';
 import { resolveAdapterAsset } from '../../helpers/adapter-assets';
 import { enrichClaudeUpdate, forgetAgentTitles } from './acp-transform';
 import { claudeAdapter } from './adapter';
 import { claudeAuthStatus } from './auth';
-import { deliverOverCliFlags } from './cli-delivery';
+import { deliverOverCliFlags, supportsInitializeDelivery } from './cli-delivery';
 import { buildClaudeHookConfig } from './hooks';
 import { icon } from './icon';
 import { buildClaudeTrustBehavior } from './trust';
@@ -146,6 +147,38 @@ export const plugin = definePlugin(
 export const provider = registerPluginBehavior(plugin, {
   usageLimits: { probe: probeClaudeUsage },
   acp: {
+    orchestration: {
+      modes: {
+        'approval-required': {
+          value: 'default',
+          files: 'ask',
+          commands: 'ask',
+          network: false,
+          reviewer: 'human',
+        },
+        'auto-accept-edits': {
+          value: 'acceptEdits',
+          files: 'any',
+          commands: 'ask',
+          network: false,
+          reviewer: 'human',
+        },
+        auto: { value: 'auto', files: 'any', commands: 'any', network: true, reviewer: 'agent' },
+        'full-access': {
+          value: 'bypassPermissions',
+          files: 'any',
+          commands: 'any',
+          network: true,
+          reviewer: 'none',
+        },
+      },
+      plan: { id: 'mode', value: 'plan' },
+    },
+    supportsPrivateMcpHeaders: true,
+    canDeliverPrivateMcp: async (env, version) => {
+      const cli = env.CLAUDE_CODE_EXECUTABLE;
+      return !!cli && supportsInitializeDelivery(await version(cli));
+    },
     buildSpawn: (ctx) => ({
       // Run the adapter as plain Node inside the Electron binary.
       command: process.execPath,
@@ -160,6 +193,14 @@ export const provider = registerPluginBehavior(plugin, {
     connect: (io, toClient) => {
       return deliverOverCliFlags(connectStdioAcp(io, toClient));
     },
+    // claude-agent-acp deletes only this session when its CLI exits. Other
+    // internal errors leave the session usable and must not interrupt its queue.
+    isPromptSessionTerminated: (error) =>
+      error instanceof Error &&
+      'code' in error &&
+      error.code === -32603 &&
+      error.message ===
+        'Internal error: The Claude Agent process exited unexpectedly. Please start a new session.',
     enrich: enrichClaudeUpdate,
     forgetSession: forgetAgentTitles,
     // claude-agent-acp starts a session without a configured `defaultMode` in `auto`, where
@@ -171,6 +212,7 @@ export const provider = registerPluginBehavior(plugin, {
     checkStatus: claudeAuthStatus,
   },
   prompt: {
+    activationMcp: inlineMcpConfig,
     buildCommand: (ctx) =>
       buildStandardCommand(ctx, {
         autoApproveFlag: '--dangerously-skip-permissions',

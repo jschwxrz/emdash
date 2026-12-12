@@ -83,7 +83,35 @@ export type AcpExtraClientCapabilities = Omit<
   'fs' | 'terminal' | 'session' | 'subagents'
 >;
 
+// A native selection describes the maximum rights the adapter can use without
+// another human decision. An absent mapping requires confirmation before handoff.
+type NativeMode = {
+  value: string;
+  files: 'ask' | 'workspace' | 'any';
+  commands: 'ask' | 'sandbox' | 'any';
+  network: boolean;
+  reviewer: 'human' | 'agent' | 'none';
+};
+
 export interface IAcpBehavior {
+  orchestration?: {
+    modes: {
+      'approval-required': NativeMode;
+      'auto-accept-edits'?: NativeMode;
+      auto?: NativeMode;
+      'full-access'?: NativeMode;
+    };
+    plan?: { id: 'mode' | 'collaboration_mode'; value: 'plan' };
+  };
+
+  /** Opt in only when the adapter receives session MCP headers outside process arguments. */
+  supportsPrivateMcpHeaders?: boolean;
+  /** A compatibility adapter may need to check the connected CLI before using stdin. */
+  canDeliverPrivateMcp?: (
+    env: Readonly<Record<string, string>>,
+    version: (cli: string) => Promise<string>
+  ) => Promise<boolean>;
+
   /**
    * Pure description of how to spawn the agent adapter process.
    * The APP spawns it and retains the ChildProcess handle for graceful cleanup.
@@ -138,6 +166,9 @@ export interface IAcpBehavior {
 
   /** Recognize provider-specific proof that session/load's requested session is missing. */
   isSessionNotFound?(error: unknown, sessionId: string): boolean;
+
+  /** The running prompt failed because its session ended, not because the prompt was refused. */
+  isPromptSessionTerminated?(error: unknown): boolean;
 
   /** Adapt provider terminal semantics; omitted means literal executable + argv. */
   terminalCommand?(request: Pick<CreateTerminalRequest, 'command' | 'args'>): CommandSpec;

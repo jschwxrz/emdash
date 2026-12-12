@@ -22,7 +22,7 @@ import {
 import { createCatalogWireController } from '@core/features/catalog/node/wire-controller';
 import type { CompensationRunner } from '@core/features/conversations/node/createConversation';
 import type { TranscriptCacheService } from '@core/features/conversations/node/transcript-cache-service';
-import { createConversationsWireController } from '@core/features/conversations/node/wire-controller';
+import { createConversationBackend } from '@core/features/conversations/node/wire-controller';
 import {
   createDevPerfWireController,
   type DevPerfOperations,
@@ -43,6 +43,7 @@ import type { PromptLibraryService } from '@core/features/library/node/prompt-li
 import { createPromptLibraryWireController } from '@core/features/library/node/wire-controller';
 import { createMachinesWireController } from '@core/features/machines/node/wire-controller';
 import { createMcpWireController } from '@core/features/mcp/node/wire-controller';
+import { bindToolBackend } from '@core/features/orchestration/node/mcp/backend';
 import type { PreviewServerAccessOperations } from '@core/features/preview-servers/node/preview-server-access-service';
 import { createPreviewServersWireController } from '@core/features/preview-servers/node/wire-controller';
 import type { ProjectAttachmentManager } from '@core/features/projects/api/node/project-attachment-manager';
@@ -413,6 +414,7 @@ export const desktopNodeControllers = {
   },
   conversations: {
     create: ({
+      scope,
       compensation,
       db,
       terminalFileSources,
@@ -422,12 +424,14 @@ export const desktopNodeControllers = {
       providerSettings,
       runtimes,
       sessionLaunchContexts,
+      taskService,
       taskSessions,
       telemetry,
       transcriptCache,
       workspaceIdentity,
-    }) =>
-      createConversationsWireController({
+    }) => {
+      const { controller, coordinator } = createConversationBackend({
+        scope,
         terminalFileSources,
         db,
         logger,
@@ -441,7 +445,16 @@ export const desktopNodeControllers = {
         workspaceIdentity,
         withCompensation: compensation,
         hostIsReachable,
-      }),
+      });
+      if (coordinator)
+        bindToolBackend(scope, db, {
+          coordinator,
+          runtimes,
+          tasks: taskService,
+          cached: (id, sessionId) => transcriptCache?.getSnapshot(id, sessionId) ?? null,
+        });
+      return controller;
+    },
   },
   previewServers: {
     create: ({ previewServerAccess }) => createPreviewServersWireController(previewServerAccess),
