@@ -11,11 +11,21 @@ export const defaultLimits = {
   lifetimeMs: 30 * 60_000,
 };
 
+const selectionId = z
+  .string()
+  .trim()
+  .min(1)
+  .max(256)
+  .regex(/^[^\p{Cc}\p{Cf}]+$/u);
+export class SelectionError extends Error {}
+export type LaunchSelection = Pick<ExpectedIdle, 'model' | 'effort'>;
+
 export const requestSchema = z.strictObject({
   clientRequestId: z.string().trim().min(1).max(128),
   taskId: z.string().min(1).optional(),
   title: z.string().trim().min(1).max(160).optional(),
-  model: z.string().trim().min(1).max(256).optional(),
+  model: selectionId.optional(),
+  effort: selectionId.optional(),
   targetId: z.string().min(1).optional(),
   provider: z.string().min(1),
   mode: runtimeModeSchema.default('inherit'),
@@ -30,6 +40,7 @@ export function requestDigest({
   taskId,
   title,
   model,
+  effort,
   targetId,
   provider,
   mode,
@@ -41,6 +52,7 @@ export function requestDigest({
   return createHash('sha256')
     .update(JSON.stringify([targetId ?? null, provider, mode, interactionMode, text, notify]))
     .update(taskId || title || model ? JSON.stringify([taskId, title, model]) : '')
+    .update(effort ? JSON.stringify([effort]) : '')
     .update(placement === 'queue' ? 'queue' : '')
     .digest('hex');
 }
@@ -70,6 +82,11 @@ export interface LocalSessions {
     options: Record<string, string>;
   }): Promise<void>;
   start(conversationId: string, guard: () => Promise<void>): Promise<void>;
+  configure(
+    conversationId: string,
+    selection: LaunchSelection,
+    guard: () => Promise<void>
+  ): Promise<void>;
   snapshot(conversationId: string): Promise<Snapshot | null>;
   completion(
     conversationId: string,

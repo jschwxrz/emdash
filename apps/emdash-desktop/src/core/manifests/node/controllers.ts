@@ -21,6 +21,7 @@ import {
 } from '@core/features/browser/node/wire-controller';
 import { createCatalogWireController } from '@core/features/catalog/node/wire-controller';
 import type { CompensationRunner } from '@core/features/conversations/node/createConversation';
+import { getProviderSettingsService } from '@core/features/conversations/node/provider-settings-service';
 import type { TranscriptCacheService } from '@core/features/conversations/node/transcript-cache-service';
 import { createConversationBackend } from '@core/features/conversations/node/wire-controller';
 import {
@@ -451,6 +452,7 @@ export const desktopNodeControllers = {
           coordinator,
           runtimes,
           tasks: taskService,
+          catalogs: (host) => getProviderSettingsService(db).catalogsForHost(host),
           cached: (id, sessionId) => transcriptCache?.getSnapshot(id, sessionId) ?? null,
         });
       return controller;

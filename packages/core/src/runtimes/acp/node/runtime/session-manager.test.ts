@@ -645,12 +645,54 @@ describe('AcpRuntime session manager', () => {
       }
     }
   );
+  it('does not send an approved prompt after the provider changes effort', async () => {
+    const { h, rt, client, sessionId, conversationId } = await launchHarness();
+    try {
+      const configure = (effort: string) =>
+        client.sessionUpdate({
+          sessionId,
+          update: {
+            sessionUpdate: 'config_option_update',
+            configOptions: [
+              { ...modelConfigOption('supported-model'), type: 'select' },
+              { ...effortConfigOption(effort), type: 'select' },
+            ],
+          },
+        });
+      await configure('low');
+      const generation = rt.getSessionState(conversationId).transcript!.generation;
+      const result = await rt.sendPrompt(
+        conversationId,
+        { text: 'agent request' },
+        'auto',
+        'delegated',
+        {
+          generation,
+          mode: '',
+          providerId: 'claude',
+          model: 'supported-model',
+          effort: 'low',
+          confirmUntil: Date.now() + 60_000,
+        }
+      );
+      expect(result).toEqual(ok({ queued: false }));
+      const approval = rt.getSessionState(conversationId).pendingPermissions[0];
+      await configure('high');
+      expect(rt.resolvePermission(conversationId, approval.requestId, 'run')).toEqual(ok());
+      await vi.waitFor(() => expect(rt.getSessionState(conversationId).lifecycle).toBe('ready'));
+      expect(h.agent.prompt).not.toHaveBeenCalled();
+    } finally {
+      await rt.dispose();
+    }
+  });
   it('guards automated work against session replacement and permission changes', async () => {
     const { h, rt, conversationId } = await launchHarness();
     const generation = rt.getSessionState(conversationId).transcript!.generation;
     for (const expectedIdle of [
       { generation: 'old', mode: 'read-only' },
       { generation, mode: 'missing' },
+      { generation, mode: '', model: 'missing' },
+      { generation, mode: '', effort: 'missing' },
     ]) {
       await expect(
         rt.sendPrompt(conversationId, { text: 'review' }, 'auto', undefined, {

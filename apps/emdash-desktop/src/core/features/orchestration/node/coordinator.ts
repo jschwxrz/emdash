@@ -15,6 +15,8 @@ import {
   defaultLimits,
   requestDigest,
   requestSchema,
+  SelectionError,
+  type LaunchSelection,
   type LocalSessions,
   type Turn,
   type OperationRequest,
@@ -357,6 +359,8 @@ export class OrchestrationCoordinator {
 
   async request(turn: Turn, input: OperationRequest, check?: () => void) {
     const req = requestSchema.parse(input);
+    if (req.targetId && (req.model || req.effort))
+      throw new SelectionError('Launch options require a new conversation.');
     const digest = requestDigest(req);
     const state = await this.foreground(turn);
     check?.();
@@ -472,14 +476,17 @@ export class OrchestrationCoordinator {
           !req.targetId,
           req.mode === 'inherit',
           req.title,
-          req.model,
+          { model: req.model, effort: req.effort },
           check
         );
       } catch (error) {
         // The worker may have accepted the prompt while the acknowledgement
         // was in flight. Preserve the claim until the observer can reconcile it.
         const current = this.watch(w.id);
-        if (current.status === 'provisioning') this.finish(current, 'unknown');
+        if (current.status === 'provisioning') {
+          if (error instanceof SelectionError) this.finish(current, 'failed', error.message);
+          else this.finish(current, 'unknown');
+        }
         throw error;
       } finally {
         this.launching.delete(w.id);
@@ -496,7 +503,7 @@ export class OrchestrationCoordinator {
     create: boolean,
     inherit: boolean,
     title?: string,
-    model?: string,
+    requested?: LaunchSelection,
     check?: () => void
   ) {
     const authorize = async () => {
@@ -529,7 +536,7 @@ export class OrchestrationCoordinator {
         taskId: w.targetTaskId ?? root.taskId,
         title,
         provider: w.provider,
-        options: { ...creationOptions(w), ...(model ? { model } : {}) },
+        options: creationOptions(w),
       });
     }
     this.target(w, root);
@@ -568,6 +575,8 @@ export class OrchestrationCoordinator {
       )
         throw new Error('Target changed before dispatch');
     };
+    if (create && (requested?.model || requested?.effort))
+      await this.sessions.configure(w.targetId, requested, guard);
     await guard();
     if (this.watch(w.id).finishedAt !== null) throw new Error('Dispatch superseded');
     this.db
@@ -582,6 +591,7 @@ export class OrchestrationCoordinator {
       {
         generation,
         mode: selection.mode,
+        ...requested,
         providerId: w.provider,
         ...(confirm ? { confirmUntil: root.deadline } : {}),
       },

@@ -11,7 +11,13 @@ import { OrchestrationCoordinator } from './coordinator';
 import { bindToolBackend } from './mcp/backend';
 import { EmdashMcpServer } from './mcp/http-server';
 import { orchestrationSupport } from './permissions';
-import { defaultLimits, type Completion, type LocalSessions, type Snapshot } from './policy';
+import {
+  SelectionError,
+  defaultLimits,
+  type Completion,
+  type LocalSessions,
+  type Snapshot,
+} from './policy';
 
 const caller = { conversationId: 'parent', promptId: 'human', generation: 'gen', turnId: 'turn' };
 const input = {
@@ -86,6 +92,7 @@ describe('local conversation orchestration', () => {
         seed(id, provider);
         states.set(id, { ...idle(), mode: options.mode ?? '' });
       },
+      configure: vi.fn(async (_id, _selection, guard) => guard()),
       start: async (_, guard) => guard(),
       snapshot: async (id) => states.get(id) ?? null,
       completion: async (_id, _gen, promptId) => completed.get(promptId) ?? null,
@@ -154,6 +161,19 @@ describe('local conversation orchestration', () => {
     await expect(coordinator.reserveTask(caller, 'third', 'third')).rejects.toThrow('budget');
   });
 
+  it('fails unsupported selections without submitting a prompt or replaying the launch', async () => {
+    sessions.configure = vi.fn(async () => {
+      throw new SelectionError('Unsupported effort');
+    });
+    const request = { ...input, model: 'new', effort: 'low' };
+    await expect(coordinator.request(caller, request)).rejects.toThrow('Unsupported effort');
+    expect(watches()[0].status).toBe('failed');
+    await expect(coordinator.request(caller, request)).resolves.toMatchObject({ status: 'failed' });
+    await expect(coordinator.request(caller, { ...request, effort: 'high' })).rejects.toThrow();
+    expect(sessions.configure).toHaveBeenCalledTimes(1);
+    expect(sent).toHaveLength(0);
+  });
+
   it('stops a launch when activation access is revoked during provisioning', async () => {
     let valid = true;
     sessions.start = async () => {
@@ -217,6 +237,34 @@ describe('local conversation orchestration', () => {
           ({
             success: true,
             data: {
+              acp: {
+                session: {
+                  state: () => ({
+                    snapshot: async () => ({
+                      data: {
+                        options: [
+                          {
+                            id: 'model',
+                            type: 'select',
+                            category: 'model',
+                            name: 'Model',
+                            currentValue: 'gpt-6.1-sol',
+                            options: [{ value: 'gpt-6.1-sol', name: '6.1 Sol' }],
+                          },
+                          {
+                            id: 'reasoning_effort',
+                            type: 'select',
+                            category: 'thought_level',
+                            name: 'Effort',
+                            currentValue: 'low',
+                            options: [{ value: 'low', name: 'Low' }],
+                          },
+                        ],
+                      },
+                    }),
+                  }),
+                },
+              },
               git: {
                 checkout: {
                   getChangedFiles: async () => ({
@@ -228,6 +276,7 @@ describe('local conversation orchestration', () => {
             },
           }) as never,
       },
+      catalogs: async () => new Map(),
       cached: () => null,
     });
     sessions.create = async ({ id, provider, taskId }) => {
@@ -273,7 +322,13 @@ describe('local conversation orchestration', () => {
         if (body.result.isError) throw new Error(text);
         return JSON.parse(text);
       }
-      const start = { clientRequestId: 'review', prompt: 'review', title: 'Review' };
+      const start = {
+        clientRequestId: 'review',
+        prompt: 'review',
+        title: 'Review',
+        model: 'gpt-6.1-sol',
+        effort: 'low',
+      };
       await expect(call('start_conversation', start)).rejects.toThrow();
       expect(confirm).not.toHaveBeenCalled();
       await wire.client.accept({ credentialId: reg.credentialId });
@@ -288,8 +343,27 @@ describe('local conversation orchestration', () => {
         baseRef: 'HEAD',
         changedFiles: [{ path: 'src/main.ts', additions: 3 }],
       });
+      expect((await call('emdash_capabilities')).providers).toContainEqual(
+        expect.objectContaining({
+          id: 'codex',
+          modelIds: [start.model],
+          modelSource: 'live',
+          models: [{ id: start.model, name: '6.1 Sol', efforts: ['low'] }],
+        })
+      );
+      const send = vi.spyOn(sessions, 'send');
       const op = await call('start_conversation', start);
+      expect(confirm.mock.calls[0][0]).toContain('gpt-6.1-sol) at low effort');
+      expect(send.mock.calls[0][3]).toMatchObject({ model: start.model, effort: start.effort });
       expect(op.status).toBe('running');
+      expect(sessions.configure).toHaveBeenCalledExactlyOnceWith(
+        op.conversationId,
+        { model: start.model, effort: 'low' },
+        expect.any(Function)
+      );
+      await expect(call('start_conversation', { ...start, effort: 'high' })).rejects.toThrow(
+        /Conflicting/
+      );
       expect(await call('start_conversation', start)).toEqual(op);
       await expect(call('start_conversation', { ...start, prompt: 'different' })).rejects.toThrow(
         /Conflicting/

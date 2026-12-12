@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { and, eq } from 'drizzle-orm';
 import { z } from 'zod';
-import { getPlugin } from '@core/features/agents/api/node/plugin-registry';
 import type { AppDb } from '@core/services/app-db/node/db';
 import {
   orchestrationActions as actions,
@@ -31,7 +30,10 @@ const common = { clientRequestId: requestSchema.shape.clientRequestId };
 const branch = { baseRef: ref.optional(), branch: ref.optional() };
 const launch = {
   provider: id.optional(),
-  model: requestSchema.shape.model,
+  model: requestSchema.shape.model.describe('Exact ACP model ID from emdash_capabilities.'),
+  effort: requestSchema.shape.effort.describe(
+    'Exact thought level ID for this model, such as low or high.'
+  ),
   runtimeMode: runtimeModeSchema.default('inherit'),
   interactionMode: interactionModeSchema.default('inherit'),
 };
@@ -166,16 +168,6 @@ export async function executeAction(context: ActionContext, action: Action) {
   }
   if (action.name === 'start_conversation' || (action.name === 'create_task' && action.args.prompt))
     orchestrationSupport(provider);
-  if ('model' in action.args && action.args.model) {
-    const models = getPlugin(provider).capabilities.models;
-    if (
-      models.kind !== 'selectable' ||
-      !Object.hasOwn(models.modelOptions ?? {}, action.args.model)
-    )
-      throw new ActionError(
-        'Choose a modelId listed by emdash_capabilities, or omit model for the provider default.'
-      );
-  }
   const task = localTask(db, projectId, taskId);
   if (isolated) taskId = randomUUID();
   const baseRef =
@@ -208,7 +200,7 @@ export async function executeAction(context: ActionContext, action: Action) {
       ? 'Queue behind the running operation.'
       : null,
     prompt
-      ? `Run ${provider}${'model' in args && args.model ? ' (' + args.model + ')' : ''} with ${'runtimeMode' in args ? args.runtimeMode : 'existing'} permissions.`
+      ? `Run ${provider}${'model' in args && args.model ? ' (' + args.model + ')' : ''}${'effort' in args && args.effort ? ' at ' + args.effort + ' effort' : ''} with ${'runtimeMode' in args ? args.runtimeMode : 'existing'} permissions.`
       : null,
     prompt && !isolated ? 'The agent may edit files in the shared workspace.' : null,
     prompt ? '\nAgent prompt\n' + prompt : null,
@@ -319,7 +311,7 @@ export async function executeAction(context: ActionContext, action: Action) {
         break;
       case 'create_task':
       case 'start_conversation': {
-        const { prompt, title, model, runtimeMode, interactionMode } = action.args;
+        const { prompt, title, model, effort, runtimeMode, interactionMode } = action.args;
         if (prompt)
           operationId = (
             await coordinator.request(
@@ -330,6 +322,7 @@ export async function executeAction(context: ActionContext, action: Action) {
                 provider,
                 title,
                 model,
+                effort,
                 mode: runtimeMode,
                 interactionMode,
                 text: prompt,

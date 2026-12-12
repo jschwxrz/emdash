@@ -29,6 +29,8 @@ export const expectedIdleSchema = z.object({
   generation: z.string(),
   providerId: z.string(),
   mode: z.string(),
+  model: z.string().optional(),
+  effort: z.string().optional(),
   /** Unverified adapter permissions require a human decision for this prompt. */
   confirmUntil: z.number().int().positive().optional(),
 });

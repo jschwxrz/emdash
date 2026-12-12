@@ -125,6 +125,21 @@ normal project lifecycle, including configured setup scripts. Branches stay loca
 Exercise the coordinator and desktop boundary with the `main-db` project, and the worker
 guards with the ACP session manager suite in `packages/core`.
 
+### ACP model selection
+
+`emdash_capabilities` includes `modelIds`, labeled `models`, and `modelSource`. The caller's
+live ACP options take precedence over the same host's most recent provider catalog.
+Effort choices come from observations of that specific model. Missing choices can mean that
+the model has yet to be selected. Bundled model IDs are startup hints. Discovery does not
+launch additional providers or borrow catalogs from other hosts.
+
+Pass `model` and `effort` separately to `start_conversation` or to `create_task` with a
+prompt. The new session applies the model first, resolves the provider's current
+`thought_level` selector, then verifies each requested value before dispatch and again
+after a pending permission decision. Selections belong to the child conversation and leave
+personal defaults unchanged. An unsupported choice can leave a created conversation or
+worktree, but the provider receives no prompt.
+
 ### ACP permission inheritance
 
 Every registered ACP provider can participate. The capabilities response includes

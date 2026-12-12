@@ -1,4 +1,9 @@
 import { formatHostRef, type HostRef } from '@emdash/core/primitives/host/api';
+import {
+  acpLaunchOption,
+  providerChoices,
+  type ProviderConfigOption,
+} from '@emdash/core/runtimes/acp/api/client';
 import type { HostDependencySnapshot } from '@emdash/core/services/host-dependencies/node';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { and, eq, isNull } from 'drizzle-orm';
@@ -11,6 +16,7 @@ import type { HostAvailabilityState } from '@core/services/hosts/api/availabilit
 import type { McpSessionScope } from '../../../api/node/mcp-server';
 import { orchestrationSupport } from '../../permissions';
 import { defaultLimits } from '../../policy';
+import { launchCatalogs } from '../backend';
 
 export type CapabilitiesToolDeps = Readonly<{
   db: AppDb;
@@ -36,7 +42,7 @@ export function registerCapabilitiesTool(
     {
       title: 'Emdash Capabilities',
       description:
-        'Return the current caller context (project, task, conversation, host, branch, worktree), caller host, and available Chat and Terminal agent providers.',
+        'Return the current caller context (project, task, conversation, host, branch, worktree), caller host, and available Chat and Terminal providers. Models include per-model effort IDs where observed. Bundled lists are hints only.',
       inputSchema: capabilitiesInputSchema,
       annotations: {
         readOnlyHint: true,
@@ -52,7 +58,7 @@ export function registerCapabilitiesTool(
         content: [
           {
             type: 'text',
-            text: JSON.stringify(payload, null, 2),
+            text: JSON.stringify(payload),
           },
         ],
       };
@@ -65,8 +71,9 @@ export async function buildCapabilitiesPayload(
   deps: CapabilitiesToolDeps,
   options: { includeUnavailableProviders?: boolean } = {}
 ) {
-  const [callerDetails, dependencySnapshot] = await Promise.all([
+  const [callerDetails, catalogs, dependencySnapshot] = await Promise.all([
     loadCallerDetails(deps.db, caller),
+    launchCatalogs(deps.db, caller),
     deps.getDependencySnapshot?.(caller.hostRef).catch(() => undefined),
   ]);
 
@@ -83,13 +90,17 @@ export async function buildCapabilitiesPayload(
     .map((plugin) => {
       const depView = dependencySnapshot?.dependencies[plugin.metadata.id];
       const status = depView?.status ?? 'unknown';
+      const id = plugin.metadata.id;
+      const fallback = plugin.capabilities.models;
+      const catalog = modelCatalog(
+        id === caller.providerId ? catalogs.live : undefined,
+        catalogs.observed?.get(id) ?? [],
+        fallback.kind === 'selectable' ? (fallback.modelOptions ?? {}) : {}
+      );
       return {
-        id: plugin.metadata.id,
+        id,
         name: plugin.metadata.name,
-        modelIds:
-          plugin.capabilities.models.kind === 'selectable'
-            ? Object.keys(plugin.capabilities.models.modelOptions ?? {})
-            : [],
+        ...catalog,
         acpSupported: plugin.capabilities.acp.kind === 'supported',
         ...(plugin.capabilities.acp.kind === 'supported'
           ? { acpPermissions: orchestrationSupport(plugin.metadata.id) }
@@ -99,8 +110,12 @@ export async function buildCapabilitiesPayload(
         status,
         installed: status === 'unknown' ? null : status === 'available',
         capabilities: {
-          models: plugin.capabilities.models.kind === 'selectable',
-          effort: plugin.capabilities.effort.kind === 'selectable',
+          models: catalog.modelIds.length > 0,
+          effort: catalog.models.some((model) => model.efforts?.length)
+            ? true
+            : catalog.models.length && catalog.models.every((model) => model.efforts !== undefined)
+              ? false
+              : null,
           autoApprove: plugin.capabilities.autoApprove.kind === 'supported',
           mcp: plugin.capabilities.mcp.kind === 'supported',
         },
@@ -171,5 +186,40 @@ async function loadCallerDetails(db: AppDb, caller: McpSessionScope) {
     workspaceId: row?.workspaceId ?? caller.workspaceId ?? null,
     workspacePath: row?.workspacePath ?? caller.workspacePath ?? null,
     branch: observedBranch ?? configuredBranch ?? row?.taskBranch ?? null,
+  };
+}
+
+// A provider may expose different effort choices after a model switch. Match
+// each observation to its selected model, keeping the newest observation.
+export function modelCatalog(
+  live: ProviderConfigOption[] | undefined,
+  observed: ProviderConfigOption[][],
+  bundled: Record<string, { name: string }>
+) {
+  const variants = live ? [live, ...observed] : observed;
+  const selector = acpLaunchOption(variants[0], 'model');
+  const efforts = new Map<string, string[]>();
+  for (const variant of variants) {
+    const model = acpLaunchOption(variant, 'model');
+    if (!model || efforts.has(model.currentValue)) continue;
+    const effort = acpLaunchOption(variant, 'thought_level');
+    efforts.set(
+      model.currentValue,
+      effort ? providerChoices(effort).map((item) => item.value) : []
+    );
+  }
+  const models: { id: string; name: string; efforts?: string[] }[] = selector
+    ? providerChoices(selector).map(({ value: id, name }) => ({
+        id,
+        name,
+        efforts: efforts.get(id),
+      }))
+    : variants.length
+      ? []
+      : Object.entries(bundled).map(([id, model]) => ({ id, name: model.name }));
+  return {
+    modelSource: selector ? (live ? 'live' : 'observed') : models.length ? 'bundled' : 'unknown',
+    modelIds: models.map(({ id }) => id),
+    models,
   };
 }
