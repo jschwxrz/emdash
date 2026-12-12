@@ -48,6 +48,7 @@ export interface AcpRuntimeDeps {
 }
 
 export interface SendPromptInput {
+  expectedIdle?: { generation: string; mode: string };
   conversationId: string;
   promptId: string;
   prompt: PromptInput;

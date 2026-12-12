@@ -75,3 +75,30 @@ The registry test covers the adapter declarations. It does not launch every thir
 - Preserve a configured server named `emdash` and explicit MCP flags. The checks cover
   configuration Emdash can read. A CLI may discover additional project or managed settings.
   Report configuration-file support separately from built-in registration support.
+
+## Local conversation coordinator
+
+The desktop conversation backend owns a headless coordinator. The public server still
+exposes discovery only. Keep the coordinator's turn context private to Electron main.
+An activation token alone cannot prove which foreground turn invoked a tool.
+
+- The desktop and coordinator share ACP start and send paths. Only a submitted human prompt
+  observed in the foreground may establish a root. A queued human prompt blocks previous
+  authority immediately. Initial queues and unverified replay have no launch authority.
+- Local operations stay inside one task and workspace. Follow-ups require an idle activation.
+  The initial permission mapping covers Codex ACP `read-only` and `workspace-write` with
+  human review. Add an explicit capability mapping and dispatch checks for each new mode.
+- Each parent can have six active operations. Each root allows one level of autonomous work,
+  twelve launches, six completion prompts and thirty minutes. A wake continues the original
+  budget. Changing the workspace, generation or mode invalidates dispatch.
+- The operation journal in the desktop database reserves the caller's request key and digest
+  before provisioning. Match cancellation to the control turn and generation, and results
+  to the transcript turn and prompt. A terminal watch awaiting notification is the outbox.
+  An idle caller receives a fixed batch capped at 16 KiB including JSON escaping. Treat the
+  contents as untrusted. Canonical results remain accessible by prompt ID.
+- On restart, reconcile receiver claims against the recorded acceptance or matching ACP
+  evidence. Report unknown outcomes when evidence is missing. Never replay an ambiguous
+  submission. Human takeover suppresses pending wakes and leaves completed results readable.
+
+Exercise the coordinator and desktop boundary with the `main-db` project, and the worker
+guards with the ACP session manager suite in `packages/core`.

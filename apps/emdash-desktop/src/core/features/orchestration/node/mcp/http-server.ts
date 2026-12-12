@@ -7,14 +7,7 @@ import { abortableWait } from '@emdash/shared/scheduling';
 import { createController } from '@emdash/wire/rpc';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
-import { and, eq, isNull } from 'drizzle-orm';
-import { conversationRegistryTable } from '@core/features/conversations/api/node/registry';
-import {
-  liveWorkspaces,
-  workspaceRegistryTable,
-} from '@core/features/workspaces/api/node/registry';
 import type { AppDb } from '@core/services/app-db/node/db';
-import { projects, tasks } from '@core/services/app-db/node/schema';
 import type { HostAvailabilityState } from '@core/services/hosts/api/availability';
 import {
   EMDASH_MCP_HTTP_PATH,
@@ -23,6 +16,7 @@ import {
   type McpSessionScope,
 } from '../../api/node/mcp-server';
 import type { EmdashMcpSettings } from '../../api/settings';
+import { localScope } from '../local-scope';
 import { McpSessionRegistry, type McpCredentialEntry } from './session-registry';
 import { registerCapabilitiesTool } from './tools/capabilities';
 
@@ -136,7 +130,7 @@ export class EmdashMcpServer {
   ) {
     const generation = this.generations[runtime];
     if (this.disposed || !(await this.deps.getSettings()).enabled) return null;
-    const scope = await this.localScope(input.conversationId, runtime);
+    const scope = localScope(this.deps.db, input.conversationId, runtime);
     if (!scope || scope.providerId !== input.providerId || scope.workspacePath !== input.cwd)
       return null;
     const url = await this.ensureStarted();
@@ -216,7 +210,7 @@ export class EmdashMcpServer {
   private async serve(request: Request, entry: McpCredentialEntry): Promise<Response> {
     request.signal.throwIfAborted();
     const { scope, credentialId } = entry;
-    const live = await this.localScope(scope.conversationId, scope.runtime);
+    const live = localScope(this.deps.db, scope.conversationId, scope.runtime);
     if (
       !live ||
       live.taskId !== scope.taskId ||
@@ -288,60 +282,6 @@ export class EmdashMcpServer {
       server.close(() => resolve());
       server.closeAllConnections();
     });
-  }
-
-  private async localScope(
-    conversationId: string,
-    runtime: McpSessionScope['runtime']
-  ): Promise<McpSessionScope | null> {
-    const [row] = await this.deps.db
-      .select({
-        conversationId: conversationRegistryTable.id,
-        projectId: tasks.projectId,
-        taskId: tasks.id,
-        providerId: conversationRegistryTable.provider,
-        workspaceId: workspaceRegistryTable.id,
-        workspacePath: workspaceRegistryTable.path,
-      })
-      .from(conversationRegistryTable)
-      .innerJoin(
-        tasks,
-        and(
-          eq(tasks.id, conversationRegistryTable.taskId),
-          eq(tasks.projectId, conversationRegistryTable.projectId),
-          isNull(tasks.deletedAt),
-          isNull(tasks.archivedAt)
-        )
-      )
-      .innerJoin(
-        workspaceRegistryTable,
-        and(
-          eq(workspaceRegistryTable.id, tasks.workspaceId),
-          eq(workspaceRegistryTable.location, 'local'),
-          isNull(workspaceRegistryTable.deletionTombstone),
-          liveWorkspaces()
-        )
-      )
-      .innerJoin(projects, and(eq(projects.id, tasks.projectId), isNull(projects.deletedAt)))
-      .where(
-        and(
-          eq(conversationRegistryTable.id, conversationId),
-          eq(conversationRegistryTable.type, runtime),
-          eq(conversationRegistryTable.location, 'local'),
-          isNull(conversationRegistryTable.deletionTombstone),
-          isNull(conversationRegistryTable.untrackedAt)
-        )
-      )
-      .limit(1);
-
-    if (!row?.providerId || !row.workspacePath) return null;
-    return {
-      ...row,
-      runtime,
-      hostRef: LOCAL_HOST_REF,
-      providerId: row.providerId,
-      workspacePath: row.workspacePath,
-    };
   }
 
   private async handleNodeHttpRequest(

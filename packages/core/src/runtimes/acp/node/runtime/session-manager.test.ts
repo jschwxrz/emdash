@@ -524,6 +524,87 @@ describe('AcpRuntime session manager', () => {
       h.agent.prompt.mock.invocationCallOrder[0]!
     );
   });
+  it('accepts one bounded review on an idle activation and retains its exact prompt in history', async () => {
+    const h = makeAcpHarness();
+    const conversationId = 'local-review';
+    const mode = 'read-only';
+    h.agent.newSession.mockResolvedValueOnce({
+      sessionId: 'session-1',
+      configOptions: [
+        {
+          id: 'mode',
+          name: 'Mode',
+          type: 'select',
+          currentValue: mode,
+          options: [{ value: mode, name: 'Read only' }],
+        },
+      ],
+    });
+    const rt = new AcpRuntime(h.deps);
+    try {
+      await rt.startSession(makeStartInput({ conversationId }), 'resume');
+      const generation = rt.getSessionState(conversationId).transcript!.generation;
+      const promptId = 'review-prompt';
+      const turn = deferred<{ stopReason: 'end_turn' }>();
+      h.agent.prompt.mockImplementationOnce(() => turn.promise);
+      await expect(
+        rt.sendPrompt(conversationId, { text: 'review' }, 'auto', promptId, { generation, mode })
+      ).resolves.toEqual(ok({ queued: false }));
+      const active = rt.getSessionState(conversationId);
+      expect(active.transcript?.activeTurn?.items).toContainEqual(
+        expect.objectContaining({ role: 'user', promptId })
+      );
+      const blocked = await rt.sendPrompt(
+        conversationId,
+        { text: 'duplicate' },
+        'auto',
+        'duplicate',
+        { generation, mode }
+      );
+      expect(blocked.success).toBe(false);
+      expect(h.agent.prompt).toHaveBeenCalledTimes(1);
+      turn.resolve({ stopReason: 'end_turn' });
+      await vi.waitFor(() => expect(rt.getSessionState(conversationId).lifecycle).toBe('ready'));
+      await expect(rt.loadHistory(conversationId)).resolves.toMatchObject({
+        success: true,
+        data: {
+          kind: 'available',
+          position: { generation },
+          turns: [
+            {
+              id: active.transcript?.activeTurn?.id,
+              items: [{ promptId }],
+              outcome: { kind: 'done' },
+            },
+          ],
+        },
+      });
+    } finally {
+      await rt.dispose();
+    }
+  });
+  it('guards automated work against session replacement and permission changes', async () => {
+    const { h, rt, conversationId } = await launchHarness();
+    const generation = rt.getSessionState(conversationId).transcript!.generation;
+    for (const expectedIdle of [
+      { generation: 'old', mode: 'read-only' },
+      { generation, mode: 'missing' },
+    ]) {
+      await expect(
+        rt.sendPrompt(conversationId, { text: 'review' }, 'auto', undefined, expectedIdle)
+      ).resolves.toMatchObject({ success: false });
+    }
+    expect(h.agent.prompt).not.toHaveBeenCalled();
+    const active = await startTurn(h, rt, conversationId, 'manual');
+    const { activeTurnId } = rt.getSessionState(conversationId);
+    await expect(rt.cancelTurn(conversationId, activeTurnId, 'old')).resolves.toMatchObject({
+      success: false,
+    });
+    expect(h.agent.cancel).not.toHaveBeenCalled();
+    active.turn.resolve({ stopReason: 'end_turn' });
+    await active.sent;
+    await rt.dispose();
+  });
   it('ignores a cancellation addressed to a previous turn', async () => {
     const { h, rt, conversationId } = await launchHarness();
     const first = await startTurn(h, rt, conversationId, 'first');

@@ -32,6 +32,8 @@ export const sendPromptCommandSchema = z.object({
   prompt: promptInputSchema,
   /** 'queue' always queues; 'auto' (default) delivers if idle and queues while a turn is active. */
   placement: promptPlacementSchema.optional(),
+  /** Refuse an unattended submission if this session changed while routing. */
+  expectedIdle: z.object({ generation: z.string(), mode: z.string() }).optional(),
 });
 export const editQueuedPromptCommandSchema = z.object({
   conversationId: z.string(),
@@ -51,6 +53,7 @@ export const cancelTurnCommandSchema = z.object({
   // When supplied, interrupt only cancellable work with the observed turn id. Null
   // covers unprompted output and background work, never a newly started prompt.
   expectedTurnId: z.string().nullable().optional(),
+  expectedGeneration: z.string().optional(),
 });
 export const setOptionCommandSchema = z.object({
   conversationId: z.string(),

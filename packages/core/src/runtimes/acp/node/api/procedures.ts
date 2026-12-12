@@ -43,12 +43,14 @@ export function createAcpProcedures(runtime: AcpRuntime) {
       promptId: string;
       prompt: PromptInput;
       placement?: PromptPlacement;
+      expectedIdle?: { generation: string; mode: string };
     }): Promise<Result<{ queued: boolean }, AcpSendPromptError>> {
       return runtime.sendPrompt(
         input.conversationId,
         input.prompt,
         input.placement,
-        input.promptId
+        input.promptId,
+        input.expectedIdle
       );
     },
     editQueuedPrompt(input: {
@@ -73,8 +75,13 @@ export function createAcpProcedures(runtime: AcpRuntime) {
     cancelTurn(input: {
       conversationId: string;
       expectedTurnId?: string | null;
+      expectedGeneration?: string;
     }): Promise<Result<void, AcpCancelTurnError>> {
-      return runtime.cancelTurn(input.conversationId, input.expectedTurnId);
+      return runtime.cancelTurn(
+        input.conversationId,
+        input.expectedTurnId,
+        input.expectedGeneration
+      );
     },
     async setOption(input: {
       conversationId: string;

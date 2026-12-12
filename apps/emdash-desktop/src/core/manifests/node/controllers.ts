@@ -413,6 +413,7 @@ export const desktopNodeControllers = {
   },
   conversations: {
     create: ({
+      scope,
       compensation,
       db,
       terminalFileSources,
@@ -428,6 +429,7 @@ export const desktopNodeControllers = {
       workspaceIdentity,
     }) =>
       createConversationsWireController({
+        scope,
         terminalFileSources,
         db,
         logger,

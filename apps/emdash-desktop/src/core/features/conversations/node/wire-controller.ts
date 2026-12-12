@@ -7,6 +7,7 @@ import {
 } from '@emdash/core/primitives/host/api';
 import { acpErr, providerOptionValuesSchema } from '@emdash/core/runtimes/acp/api/client';
 import { err, ok, type Result } from '@emdash/shared';
+import type { Scope } from '@emdash/shared/concurrency';
 import { createKeyedLanes } from '@emdash/shared/concurrency';
 import type { Logger } from '@emdash/shared/logger';
 import type { LiveSource } from '@emdash/wire/rpc';
@@ -15,6 +16,7 @@ import { and, eq } from 'drizzle-orm';
 import { conversationRegistryTable as conversations } from '@core/features/conversations/api/node/registry';
 import { createConversationOperations } from '@core/features/conversations/node/controller';
 import type { CompensationRunner } from '@core/features/conversations/node/createConversation';
+import { startCoordinator } from '@core/features/orchestration/api/node/coordinator';
 import type { ProjectAttachmentError } from '@core/features/projects/api';
 import {
   requireAttachedProjectOrThrow,
@@ -70,6 +72,7 @@ type ConversationRuntimeHooks = Readonly<{
 }>;
 
 export type CreateConversationsWireControllerOptions = Readonly<{
+  scope?: Scope;
   db: AppDb;
   terminalFileSources: TerminalFileSources;
   runtimes: ConversationsRuntimeBroker;
@@ -90,6 +93,10 @@ export type CreateConversationsWireControllerOptions = Readonly<{
 export function createConversationsWireController(
   options: CreateConversationsWireControllerOptions
 ): Controller {
+  return createConversationBackend(options).controller;
+}
+
+export function createConversationBackend(options: CreateConversationsWireControllerOptions) {
   const resolveRoute =
     options.resolveTarget ??
     ((conversationId: string) =>
@@ -173,7 +180,104 @@ export function createConversationsWireController(
   );
 
   const settings = getProviderSettingsService(options.db);
-  return createController(conversationsContract, {
+  async function startSession(
+    { conversationId, mode }: { conversationId: string; mode: 'fresh' | 'resume' },
+    meta: CallMeta,
+    guard?: () => Promise<void>
+  ) {
+    if (mode === 'fresh') {
+      options.transcriptCache?.delete(conversationId);
+    }
+    const runtimeTarget = await startTarget(conversationId);
+    const input = runtimeTarget.acpInput;
+    if (!input) throw missingAcpInputError(runtimeTarget);
+    return withConversationRuntime(options, Promise.resolve(runtimeTarget), async (client) => {
+      if (guard) {
+        if (runtimeTarget.host.type !== 'local') throw new Error('Local conversation required');
+        await guard();
+      }
+      const result = await client.acp.startSession(
+        { ...input, mode },
+        { ...callOptions(meta), timeoutMs: 0 }
+      );
+      if (result.success) {
+        attachedWithoutEnv.delete(conversationId);
+      }
+      return result;
+    });
+  }
+  async function sendPrompt(
+    input: Parameters<ConversationsHostRuntimesClient['acp']['sendPrompt']>[0],
+    meta: CallMeta,
+    guard?: () => Promise<void>
+  ) {
+    if (attachedWithoutEnv.has(input.conversationId)) {
+      const conversationId = input.conversationId;
+      let hydration = pendingEnvHydration.get(conversationId);
+      if (!hydration) {
+        const next: Promise<
+          Result<void, AcpAttachError | RuntimeResolveError | ProjectAttachmentError>
+        > = (async () => {
+          const runtimeTarget = await startTarget(conversationId);
+          const fullInput = runtimeTarget.acpInput;
+          if (!fullInput) throw missingAcpInputError(runtimeTarget);
+          const refreshed = await withConversationRuntime(
+            options,
+            Promise.resolve(runtimeTarget),
+            (client) => client.acp.attach(fullInput, callOptions(meta))
+          );
+          if (!refreshed.success) return refreshed;
+          attachedWithoutEnv.delete(conversationId);
+          return ok<void>();
+        })().finally(() => {
+          if (pendingEnvHydration.get(conversationId) === next) {
+            pendingEnvHydration.delete(conversationId);
+          }
+        });
+        pendingEnvHydration.set(conversationId, next);
+        hydration = next;
+      }
+      const hydrated = await hydration;
+      if (!hydrated.success) return hydrated;
+    }
+    return run(input.conversationId, async (client, route) => {
+      if (guard) {
+        if (route.host.type !== 'local') throw new Error('Local conversation required');
+        await guard();
+      }
+      return client.acp.sendPrompt(input, { ...callOptions(meta), timeoutMs: 0 });
+    });
+  }
+
+  const coordinator = options.scope
+    ? startCoordinator(options, options.scope, {
+        async create({ id, projectId, taskId, provider, mode }) {
+          requireAttachedProjectOrThrow(options.projects, projectId);
+          await conversationOperations.createConversation({
+            id,
+            projectId,
+            taskId,
+            type: 'acp',
+            title: 'Review',
+            provider,
+            options: { mode },
+          });
+        },
+        async start(conversationId, guard) {
+          const result = await startSession({ conversationId, mode: 'resume' }, {}, guard);
+          if (!result.success) throw new Error('Conversation could not start');
+        },
+        async send(conversationId, promptId, text, expectedIdle, guard) {
+          const result = await sendPrompt(
+            { conversationId, promptId, prompt: { text }, expectedIdle },
+            {},
+            guard
+          );
+          if (!result.success) throw new Error('Conversation prompt was rejected');
+        },
+      })
+    : undefined;
+  const controller = createController(conversationsContract, {
     providerSettings: {
       model: settings.model,
       patch: ({ patch, ...key }) => settings.patch(key, patch),
@@ -373,24 +477,7 @@ export function createConversationsWireController(
         }
         return result;
       },
-      startSession: async ({ conversationId, mode }, meta) => {
-        if (mode === 'fresh') {
-          options.transcriptCache?.delete(conversationId);
-        }
-        const runtimeTarget = await startTarget(conversationId);
-        const input = runtimeTarget.acpInput;
-        if (!input) throw missingAcpInputError(runtimeTarget);
-        return withConversationRuntime(options, Promise.resolve(runtimeTarget), async (client) => {
-          const result = await client.acp.startSession(
-            { ...input, mode },
-            { ...callOptions(meta), timeoutMs: 0 }
-          );
-          if (result.success) {
-            attachedWithoutEnv.delete(conversationId);
-          }
-          return result;
-        });
-      },
+      startSession: (input, meta) => startSession(input, meta),
       loadHistory: async (input, meta) => {
         const runtimeTarget = await target(input.conversationId);
         const result = await withConversationRuntime(
@@ -427,39 +514,9 @@ export function createConversationsWireController(
           client.acp.terminate(input, callOptions(meta))
         );
       },
-      sendPrompt: async (input, meta) => {
-        if (attachedWithoutEnv.has(input.conversationId)) {
-          const conversationId = input.conversationId;
-          let hydration = pendingEnvHydration.get(conversationId);
-          if (!hydration) {
-            const next: Promise<
-              Result<void, AcpAttachError | RuntimeResolveError | ProjectAttachmentError>
-            > = (async () => {
-              const runtimeTarget = await startTarget(conversationId);
-              const fullInput = runtimeTarget.acpInput;
-              if (!fullInput) throw missingAcpInputError(runtimeTarget);
-              const refreshed = await withConversationRuntime(
-                options,
-                Promise.resolve(runtimeTarget),
-                (client) => client.acp.attach(fullInput, callOptions(meta))
-              );
-              if (!refreshed.success) return refreshed;
-              attachedWithoutEnv.delete(conversationId);
-              return ok<void>();
-            })().finally(() => {
-              if (pendingEnvHydration.get(conversationId) === next) {
-                pendingEnvHydration.delete(conversationId);
-              }
-            });
-            pendingEnvHydration.set(conversationId, next);
-            hydration = next;
-          }
-          const hydrated = await hydration;
-          if (!hydrated.success) return hydrated;
-        }
-        return run(input.conversationId, (client) =>
-          client.acp.sendPrompt(input, { ...callOptions(meta), timeoutMs: 0 })
-        );
+      sendPrompt: (input, meta) => {
+        coordinator?.humanInput(input.conversationId, input.promptId);
+        return sendPrompt(input, meta);
       },
       editQueuedPrompt: (input, meta) =>
         run(input.conversationId, (client) =>
@@ -525,6 +582,7 @@ export function createConversationsWireController(
       sessions: tuiSessions,
     },
   });
+  return { controller, coordinator };
 }
 
 function createDefaultRuntimeHooks(

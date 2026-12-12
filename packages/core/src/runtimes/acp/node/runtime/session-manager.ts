@@ -395,6 +395,12 @@ export class SessionManager {
     await entry.waitForEviction();
     if (!entry.isCurrent()) return acpErr.conversationNotFound(input.conversationId);
 
+    if (
+      input.expectedIdle &&
+      entry.readyRecord()?.cell.sessionState.transcript?.generation !==
+        input.expectedIdle.generation
+    )
+      return acpErr.invalidState('The expected session is not active');
     const acquired = await entry.acquire();
     if (!acquired.success) return this.mapWakeError(acquired.error);
     const lease = acquired.data;
@@ -423,6 +429,22 @@ export class SessionManager {
       const preserved = await entry.preserveSession(lease.value);
       if (!preserved.success) return this.mapWakeError(preserved.error);
       if (lease.value.cell.sessionGone) return acpErr.invalidState('The agent session has ended.');
+      if (input.expectedIdle) {
+        const { cell } = lease.value;
+        const state = cell.sessionState;
+        if (
+          state.transcript?.generation !== input.expectedIdle.generation ||
+          state.lifecycle !== 'ready' ||
+          state.isGenerating ||
+          state.queuedPrompts.length ||
+          state.pendingPermissions.length ||
+          state.returnedPrompts?.length ||
+          cell.config.options?.find((option) => option.id === 'mode')?.currentValue !==
+            input.expectedIdle.mode
+        ) {
+          return acpErr.invalidState('The expected idle session or permission mode changed');
+        }
+      }
       this.lifecycle.recordInput(input.conversationId);
       const credentialId = lease.value.mcpCredentialId;
       if (credentialId && this.deps.activationMcp) {
@@ -485,12 +507,18 @@ export class SessionManager {
 
   async cancel(
     conversationId: string,
-    expectedTurnId?: string | null
+    expectedTurnId?: string | null,
+    expectedGeneration?: string
   ): Promise<Result<void, AcpCancelTurnError>> {
     const record = this.readyRecord(conversationId);
     if (!record) {
       return expectedTurnId === undefined ? ok() : acpErr.invalidState('Chat session is not ready');
     }
+    if (
+      expectedGeneration !== undefined &&
+      record.cell.sessionState.transcript?.generation !== expectedGeneration
+    )
+      return acpErr.invalidState('The expected session changed');
     if (expectedTurnId !== undefined) {
       const current = record.cell.sessionState;
       if (!current.canCancel || current.activeTurnId !== expectedTurnId) return ok();

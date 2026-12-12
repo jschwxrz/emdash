@@ -157,6 +157,7 @@ export const tasks = sqliteTable(
     projectId: text('project_id')
       .notNull()
       .references(() => projects.id, { onDelete: 'cascade' }),
+    parentTaskId: text('parent_task_id'),
     name: text('name').notNull(),
     status: text('status').notNull(),
     sourceBranch: text('source_branch').$type<StoredBranch>(), // @deprecated — moved to workspaces.config (git.fromBranch)
@@ -180,12 +181,112 @@ export const tasks = sqliteTable(
     deletedAt: text('deleted_at'),
   },
   (table) => ({
+    parentTaskIdIdx: index('idx_tasks_parent_task_id').on(table.parentTaskId),
     projectIdIdx: index('idx_tasks_project_id').on(table.projectId),
     activeAutomationRunIdIdx: uniqueIndex('idx_tasks_active_automation_run_id')
       .on(table.automationRunId)
       .where(sql`${table.automationRunId} IS NOT NULL AND ${table.deletedAt} IS NULL`),
   })
 );
+
+// Root budgets survive worker and desktop restarts. IDs here are historical references:
+// deleting a conversation must not erase a receipt or allow reusing its request key.
+export const orchestrationRoots = sqliteTable('orchestration_roots', {
+  id: text('id').primaryKey(),
+  conversationId: text('conversation_id').notNull(),
+  generation: text('generation').notNull(),
+  projectId: text('project_id').notNull(),
+  taskId: text('task_id').notNull(),
+  workspaceId: text('workspace_id').notNull(),
+  workspacePath: text('workspace_path').notNull(),
+  provider: text('provider').notNull(),
+  mode: text('mode').notNull(),
+  launches: integer('launches').notNull().default(0),
+  wakes: integer('wakes').notNull().default(0),
+  deadline: integer('deadline').notNull(),
+  closed: integer('closed', { mode: 'boolean' }).notNull().default(false),
+});
+
+export const orchestrationDeliveries = sqliteTable(
+  'orchestration_deliveries',
+  {
+    id: text('id').primaryKey(), // also the wake prompt id
+    rootId: text('root_id')
+      .notNull()
+      .references(() => orchestrationRoots.id),
+    conversationId: text('conversation_id').notNull(),
+    generation: text('generation').notNull(),
+    callerPromptId: text('caller_prompt_id').notNull(),
+    body: text('body').notNull(),
+    status: text('status', { enum: ['pending', 'accepted', 'suppressed', 'unknown'] }).notNull(),
+    createdAt: integer('created_at').notNull(),
+  },
+  (t) => [index('idx_orchestration_deliveries_status').on(t.status, t.createdAt)]
+);
+
+export const orchestrationWatches = sqliteTable(
+  'orchestration_watches',
+  {
+    id: text('id').primaryKey(),
+    rootId: text('root_id')
+      .notNull()
+      .references(() => orchestrationRoots.id),
+    parentId: text('parent_id'),
+    clientRequestId: text('client_request_id').notNull(),
+    digest: text('digest').notNull(),
+    callerId: text('caller_id').notNull(),
+    callerPromptId: text('caller_prompt_id').notNull(),
+    callerGeneration: text('caller_generation').notNull(),
+    callerTurnId: text('caller_turn_id').notNull(),
+    callerProvider: text('caller_provider').notNull(),
+    callerMode: text('caller_mode').notNull(),
+    depth: integer('depth').notNull(),
+    targetId: text('target_id').notNull(),
+    promptId: text('prompt_id').notNull().unique(),
+    targetGeneration: text('target_generation'),
+    // ACP control turns drive cancellation. Transcript turns may have different
+    // indices after provider replay or background activity.
+    targetTurnId: text('target_turn_id'),
+    transcriptTurnId: text('transcript_turn_id'),
+    provider: text('provider').notNull(),
+    mode: text('mode').notNull(),
+    status: text('status', {
+      enum: [
+        'provisioning',
+        'dispatching',
+        'queued',
+        'running',
+        'completed',
+        'cancelled',
+        'failed',
+        'superseded',
+        'unknown',
+      ],
+    }).notNull(),
+    result: text('result'),
+    notify: integer('notify', { mode: 'boolean' }).notNull(),
+    deliveryId: text('delivery_id').references(() => orchestrationDeliveries.id),
+    createdAt: integer('created_at').notNull(),
+    finishedAt: integer('finished_at'),
+  },
+  (t) => [
+    uniqueIndex('idx_orchestration_request').on(t.callerId, t.clientRequestId),
+    uniqueIndex('idx_orchestration_active_target')
+      .on(t.targetId)
+      .where(sql`${t.finishedAt} is null`),
+    index('idx_orchestration_caller').on(t.callerId, t.finishedAt),
+    index('idx_orchestration_pending').on(t.notify, t.deliveryId, t.finishedAt),
+  ]
+);
+
+// Receiver-side deduplication. A claim without acceptance is deliberately ambiguous.
+export const orchestrationInbox = sqliteTable('orchestration_inbox', {
+  promptId: text('prompt_id').primaryKey(),
+  conversationId: text('conversation_id').notNull(),
+  generation: text('generation').notNull(),
+  claimedAt: integer('claimed_at').notNull(),
+  acceptedAt: integer('accepted_at'),
+});
 
 export const workspaces = sqliteTable(
   'workspaces',

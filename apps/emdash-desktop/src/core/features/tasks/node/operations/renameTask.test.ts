@@ -12,6 +12,7 @@ const db = { select: mocks.select, update: mocks.update } as never;
 function makeTaskRow(values: Partial<TaskRow>): TaskRow {
   return {
     id: values.id ?? 'task-1',
+    parentTaskId: values.parentTaskId ?? null,
     projectId: values.projectId ?? 'project-1',
     name: values.name ?? 'old-title',
     status: values.status ?? 'in_progress',
