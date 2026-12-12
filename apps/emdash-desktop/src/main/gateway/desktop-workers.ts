@@ -174,6 +174,7 @@ export type DesktopWorkersHandle = {
 
 export type StartDesktopWorkersDeps = {
   readonly activationMcp?: Controller;
+  readonly tuiActivationMcp?: Controller;
   readonly scope: Scope;
   getFilesSettings(): Promise<{ watcherExclude: string[] }>;
 };
@@ -451,6 +452,7 @@ function startDesktopWorkersWithHost(
     conversationsReady.then(async (conversations) => {
       const worker = host.create(
         ...tuiAgentsWorkerSpec({
+          activationMcp: deps.tuiActivationMcp,
           pluginRegistry,
           logger: log,
           executable: desktopWorkerPath('tui-agents'),

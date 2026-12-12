@@ -10,6 +10,7 @@ function makeScope(overrides: Partial<McpSessionScope> = {}): McpSessionScope {
     taskId: 'task-1',
     conversationId: 'conv-1',
     providerId: 'claude',
+    runtime: 'acp',
     workspaceId: 'ws-1',
     workspacePath: '/tmp/worktree',
     ...overrides,

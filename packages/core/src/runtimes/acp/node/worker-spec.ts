@@ -1,10 +1,10 @@
 import type { Logger } from '@emdash/shared/logger';
 import type { PluginRegistry } from '@emdash/shared/plugins';
-import { createController, type Controller } from '@emdash/wire/rpc';
+import type { Controller } from '@emdash/wire/rpc';
 import type { ProvidedWireComponentRequirements } from '@emdash/wire/worker';
 import type { WireComponentWorkerCreateOptions } from '@emdash/wire/worker';
 import type { z } from 'zod';
-import { activationMcpContract } from '#runtimes/acp/api';
+import { disabledActivationMcp } from '#primitives/mcp/api';
 import type { CLIAgentPluginProvider } from '#services/agent-plugins/api/plugins';
 import { type acpComponentConfigSchema, createAcpComponent } from './component';
 
@@ -63,15 +63,7 @@ export function acpWorkerSpec(
       env: input.env,
       dependencies: {
         ...input.dependencies,
-        // Remote workers have no desktop registration until a relay is negotiated.
-        activationMcp:
-          input.activationMcp ??
-          createController(activationMcpContract, {
-            acquire: () => null,
-            accept: () => {},
-            touch: () => {},
-            release: () => {},
-          }),
+        activationMcp: input.activationMcp ?? disabledActivationMcp(),
       },
       config: {
         intentsFilePath: input.intentsFilePath,

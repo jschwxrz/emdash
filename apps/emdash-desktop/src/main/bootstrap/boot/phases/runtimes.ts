@@ -1,3 +1,4 @@
+import { join } from 'node:path';
 import { sql } from 'drizzle-orm';
 import { app } from 'electron';
 import {
@@ -30,6 +31,7 @@ export async function bootRuntimes(
       db: database.db,
       logger: log,
       appVersion: app.getVersion(),
+      stdioBridge: join(app.getAppPath(), 'out', 'main', 'mcp-stdio.js'),
       getSettings: () => database.appSettings.get('emdashMcp'),
       getDependencySnapshot: async () => {
         const snapshot = await workers?.clients.hostDependencies.snapshot
@@ -48,12 +50,18 @@ export async function bootRuntimes(
     });
     workers = await startDesktopWorkers({
       activationMcp: mcp.controller,
+      tuiActivationMcp: mcp.tuiController,
       scope,
       getFilesSettings: () => database.appSettings.get('files'),
     });
     scope.add(
       workers.workers.acp.onStateChanged((state) => {
-        if (state.kind !== 'ready') mcp.revokeAll();
+        if (state.kind !== 'ready') mcp.revokeRuntime('acp');
+      })
+    );
+    scope.add(
+      workers.workers.tuiAgents.onStateChanged((state) => {
+        if (state.kind !== 'ready') mcp.revokeRuntime('pty');
       })
     );
     const runtimeWorkers = workers;

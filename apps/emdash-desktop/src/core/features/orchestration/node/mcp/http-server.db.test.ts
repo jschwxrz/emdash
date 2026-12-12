@@ -1,5 +1,8 @@
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { resolve } from 'node:path';
 import { formatHostRef, hostRef, LOCAL_HOST_REF } from '@emdash/core/primitives/host/api';
-import { activationMcpContract } from '@emdash/core/runtimes/acp/api';
+import { activationMcpContract } from '@emdash/core/primitives/mcp/api';
 import type { HostDependencySnapshot } from '@emdash/core/services/host-dependencies/node';
 import { deferred } from '@emdash/shared/testing';
 import { createTestWire } from '@emdash/wire/testing';
@@ -46,6 +49,7 @@ describe('EmdashMcpServer', () => {
         error: vi.fn(),
       } as never,
       appVersion: '1.2.19-test',
+      stdioBridge: resolve('src/entry/mcp-stdio.ts'),
       getSettings: async () => settings,
       getHostAvailability: (host) =>
         host.type === 'local'
@@ -60,7 +64,7 @@ describe('EmdashMcpServer', () => {
     fixture.close();
   });
 
-  function seedLiveConversation(suffix = '1') {
+  function seedLiveConversation(suffix = '1', type: 'acp' | 'pty' = 'acp') {
     const projectId = `proj-${suffix}`;
     const workspaceId = `ws-${suffix}`;
     const taskId = `task-${suffix}`;
@@ -89,7 +93,7 @@ describe('EmdashMcpServer', () => {
       taskId,
       title: `Conversation ${suffix}`,
       provider: 'codex',
-      type: 'acp',
+      type,
       location: 'local',
       sshConnectionId: null,
     });
@@ -114,6 +118,93 @@ describe('EmdashMcpServer', () => {
       await wire.dispose();
     }
   }
+
+  it('pins credentials to the requesting worker and only resets that runtime', async () => {
+    const acp = await register();
+    const pty = seedLiveConversation('2', 'pty');
+    const wire = createTestWire(activationMcpContract, server.tuiController);
+    try {
+      expect(await wire.client.acquire(acp.input)).toBeNull();
+      const input = {
+        conversationId: pty.conversationId,
+        providerId: 'codex',
+        cwd: '/tmp/worktrees/task-2',
+      };
+      expect(await server.acquire(input)).toBeNull();
+      const reg = await wire.client.acquire(input);
+      if (!reg) throw new Error('Missing TUI registration');
+      await wire.client.accept({ credentialId: reg.credentialId });
+      server.revokeRuntime('acp');
+      expect((await fetch(capabilitiesRequest(acp.reg))).status).toBe(401);
+      const response = await fetch(capabilitiesRequest(reg));
+      expect(response.status).toBe(200);
+      const payload = (await response.json()) as { result: { content: { text: string }[] } };
+      const info = JSON.parse(payload.result.content[0]!.text);
+      expect(info.caller).toMatchObject({ conversationId: pty.conversationId, runtime: 'pty' });
+      expect(info.providers).toContainEqual(
+        expect.objectContaining({ id: 'amp', acpSupported: false, tuiMcp: true })
+      );
+      server.revokeRuntime('pty');
+      expect((await fetch(capabilitiesRequest(reg))).status).toBe(401);
+    } finally {
+      await wire.dispose();
+    }
+  });
+
+  it('proxies newline-delimited discovery through the real stdio child without exposing the bearer', async () => {
+    const { reg } = await register();
+    if (!reg.stdioBridge) throw new Error('Missing bridge');
+    const child = spawn(process.execPath, [reg.stdioBridge], {
+      env: {
+        ELECTRON_RUN_AS_NODE: '1',
+        EMDASH_MCP_AUTH: reg.authorization,
+        EMDASH_MCP_URL: reg.url,
+      },
+      timeout: 5000,
+    });
+    let stdout = '',
+      stderr = '';
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk;
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk;
+    });
+    const closed = once(child, 'close');
+    child.stdin.end(
+      [
+        {
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: {
+            protocolVersion: '2025-03-26',
+            capabilities: {},
+            clientInfo: { name: 'test', version: '1' },
+          },
+        },
+        { jsonrpc: '2.0', method: 'notifications/initialized' },
+        { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
+        {
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'tools/call',
+          params: { name: 'emdash_capabilities', arguments: {} },
+        },
+      ]
+        .map((message) => JSON.stringify(message))
+        .join('\n') + '\n'
+    );
+    expect((await closed)[0], stderr).toBe(0);
+    expect([stdout, stderr, ...child.spawnargs].join('')).not.toContain('emdash_mcp_');
+    const replies = stdout
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+    expect(replies.map((r) => r.id)).toEqual([1, 2, 3]);
+    expect(replies[1].result.tools[0].name).toBe('emdash_capabilities');
+    expect(JSON.parse(replies[2].result.content[0].text).caller.conversationId).toBe('conv-1');
+  });
 
   it('defaults to opt-in and rejects mismatched launches before opening a listener', async () => {
     const { conversationId } = seedLiveConversation();

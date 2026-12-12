@@ -1,8 +1,7 @@
 import type { Logger } from '@emdash/shared/logger';
 import type { Clock } from '@emdash/shared/scheduling';
-import type { ContractClient } from '@emdash/wire/rpc';
+import type { ActivationMcpClient } from '#primitives/mcp/api';
 import type {
-  activationMcpContract,
   AcpStartInputWire,
   PromptAttachment,
   PromptInput,
@@ -32,7 +31,7 @@ export type AcpRuntimeProcessHost = Omit<AcpProcessHost, 'resolveSpawnContext'>;
 
 export interface AcpRuntimeDeps {
   agentHost: AgentPluginHost;
-  activationMcp?: ContractClient<typeof activationMcpContract>;
+  activationMcp?: ActivationMcpClient;
   host: AcpRuntimeProcessHost;
   resolveAttachment: ResolvePromptAttachment;
   intents: SessionIntentStore;

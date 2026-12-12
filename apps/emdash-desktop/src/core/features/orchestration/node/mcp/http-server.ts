@@ -1,6 +1,6 @@
 import http from 'node:http';
 import { LOCAL_HOST_REF, type HostRef } from '@emdash/core/primitives/host/api';
-import { activationMcpContract } from '@emdash/core/runtimes/acp/api';
+import { activationMcpContract } from '@emdash/core/primitives/mcp/api';
 import type { HostDependencySnapshot } from '@emdash/core/services/host-dependencies/node';
 import type { Logger } from '@emdash/shared/logger';
 import { abortableWait } from '@emdash/shared/scheduling';
@@ -34,6 +34,7 @@ export type EmdashMcpServerDeps = Readonly<{
   db: AppDb;
   logger: Logger;
   appVersion: string;
+  stdioBridge?: string;
   getSettings: () => Promise<EmdashMcpSettings>;
   getHostAvailability?: (host: HostRef) => HostAvailabilityState;
   getDependencySnapshot?: (host: HostRef) => Promise<HostDependencySnapshot | undefined>;
@@ -53,20 +54,25 @@ export class EmdashMcpServer {
   private port = 0;
   private starting: Promise<string> | null = null;
   private disposed = false;
-  private generation = 0;
+  private readonly generations = { acp: 0, pty: 0 };
   private readonly sweep: ReturnType<typeof setInterval>;
   private inFlight = 0;
 
-  readonly controller = createController(activationMcpContract, {
-    acquire: (input) => this.acquire(input),
-    accept: ({ credentialId }) => this.registry.accept(credentialId),
-    touch: ({ credentialId }) => {
-      this.registry.touch(credentialId);
-    },
-    release: ({ credentialId }) => {
-      this.registry.revokeCredential(credentialId);
-    },
-  });
+  readonly controller = this.workerController('acp');
+  readonly tuiController = this.workerController('pty');
+
+  private workerController(runtime: McpSessionScope['runtime']) {
+    return createController(activationMcpContract, {
+      acquire: (input) => this.acquire(input, runtime),
+      accept: ({ credentialId }) => this.registry.accept(credentialId),
+      touch: ({ credentialId }) => {
+        this.registry.touch(credentialId);
+      },
+      release: ({ credentialId }) => {
+        this.registry.revokeCredential(credentialId);
+      },
+    });
+  }
 
   constructor(private readonly deps: EmdashMcpServerDeps) {
     this.registry = deps.registry ?? new McpSessionRegistry();
@@ -124,20 +130,34 @@ export class EmdashMcpServer {
     return this.starting;
   }
 
-  async acquire(input: { conversationId: string; providerId: string; cwd: string }) {
-    const generation = this.generation;
+  async acquire(
+    input: { conversationId: string; providerId: string; cwd: string },
+    runtime: McpSessionScope['runtime'] = 'acp'
+  ) {
+    const generation = this.generations[runtime];
     if (this.disposed || !(await this.deps.getSettings()).enabled) return null;
-    const scope = await this.localScope(input.conversationId);
+    const scope = await this.localScope(input.conversationId, runtime);
     if (!scope || scope.providerId !== input.providerId || scope.workspacePath !== input.cwd)
       return null;
     const url = await this.ensureStarted();
-    if (this.disposed || generation !== this.generation) return null;
+    if (this.disposed || generation !== this.generations[runtime]) return null;
     const { credentialId, token } = this.registry.issue(scope);
-    return { credentialId, url, authorization: 'Bearer ' + token };
+    return {
+      credentialId,
+      url,
+      authorization: 'Bearer ' + token,
+      stdioBridge: this.deps.stdioBridge,
+    };
+  }
+
+  revokeRuntime(runtime: McpSessionScope['runtime']): void {
+    this.generations[runtime]++;
+    this.registry.revokeRuntime(runtime);
   }
 
   revokeAll(): void {
-    this.generation++;
+    this.generations.acp++;
+    this.generations.pty++;
     this.registry.revokeAll();
   }
 
@@ -196,7 +216,7 @@ export class EmdashMcpServer {
   private async serve(request: Request, entry: McpCredentialEntry): Promise<Response> {
     request.signal.throwIfAborted();
     const { scope, credentialId } = entry;
-    const live = await this.localScope(scope.conversationId);
+    const live = await this.localScope(scope.conversationId, scope.runtime);
     if (
       !live ||
       live.taskId !== scope.taskId ||
@@ -270,7 +290,10 @@ export class EmdashMcpServer {
     });
   }
 
-  private async localScope(conversationId: string): Promise<McpSessionScope | null> {
+  private async localScope(
+    conversationId: string,
+    runtime: McpSessionScope['runtime']
+  ): Promise<McpSessionScope | null> {
     const [row] = await this.deps.db
       .select({
         conversationId: conversationRegistryTable.id,
@@ -303,7 +326,7 @@ export class EmdashMcpServer {
       .where(
         and(
           eq(conversationRegistryTable.id, conversationId),
-          eq(conversationRegistryTable.type, 'acp'),
+          eq(conversationRegistryTable.type, runtime),
           eq(conversationRegistryTable.location, 'local'),
           isNull(conversationRegistryTable.deletionTombstone),
           isNull(conversationRegistryTable.untrackedAt)
@@ -314,6 +337,7 @@ export class EmdashMcpServer {
     if (!row?.providerId || !row.workspacePath) return null;
     return {
       ...row,
+      runtime,
       hostRef: LOCAL_HOST_REF,
       providerId: row.providerId,
       workspacePath: row.workspacePath,

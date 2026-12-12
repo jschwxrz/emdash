@@ -15,7 +15,13 @@ export const BuiltInEmdashMcpSection: React.FC<BuiltInEmdashMcpSectionProps> = (
   const { value: settings, update, isLoading, isSaving } = useAppSettingsKey('emdashMcp');
 
   const query = search.trim().toLowerCase();
-  if (query && !'emdash built-in orchestration local mcp server'.includes(query)) return null;
+  if (
+    query &&
+    !'emdash built-in orchestration local mcp server chat terminal acp codex claude codebuddy amp copilot opencode'.includes(
+      query
+    )
+  )
+    return null;
 
   const effective = settings ?? DEFAULT_EMDASH_MCP_SETTINGS;
   const disabled = isLoading || isSaving;
@@ -41,7 +47,7 @@ export const BuiltInEmdashMcpSection: React.FC<BuiltInEmdashMcpSectionProps> = (
               </span>
             </span>
           }
-          description="Let new local Codex ACP sessions see their own task details and available providers over HTTP. Turning this off revokes access immediately."
+          description="Let new local Chat sessions and supported Terminal agents see their task and available providers. Terminal support includes Amp, Claude Code, CodeBuddy, Codex, Copilot and OpenCode. Turning this off revokes access immediately."
           control={
             <Switch
               aria-label="Enable built-in Emdash MCP server"

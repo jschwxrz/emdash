@@ -9,11 +9,12 @@ import {
   passthroughMcpAdapter,
 } from '@emdash/core/services/agent-plugins/api/plugins/helpers';
 import { connectStdioAcp } from '../../helpers/acp-stdio';
+import { inlineMcpConfig } from '../../helpers/activation-mcp';
 import { resolveAdapterAsset } from '../../helpers/adapter-assets';
 import { enrichClaudeUpdate, forgetAgentTitles } from './acp-transform';
 import { claudeAdapter } from './adapter';
 import { claudeAuthStatus } from './auth';
-import { deliverOverCliFlags } from './cli-delivery';
+import { deliverOverCliFlags, supportsInitializeDelivery } from './cli-delivery';
 import { buildClaudeHookConfig } from './hooks';
 import { icon } from './icon';
 import { buildClaudeTrustBehavior } from './trust';
@@ -146,6 +147,11 @@ export const plugin = definePlugin(
 export const provider = registerPluginBehavior(plugin, {
   usageLimits: { probe: probeClaudeUsage },
   acp: {
+    supportsPrivateMcpHeaders: true,
+    canDeliverPrivateMcp: async (env, version) => {
+      const cli = env.CLAUDE_CODE_EXECUTABLE;
+      return !!cli && supportsInitializeDelivery(await version(cli));
+    },
     buildSpawn: (ctx) => ({
       // Run the adapter as plain Node inside the Electron binary.
       command: process.execPath,
@@ -179,6 +185,7 @@ export const provider = registerPluginBehavior(plugin, {
     checkStatus: claudeAuthStatus,
   },
   prompt: {
+    activationMcp: inlineMcpConfig,
     buildCommand: (ctx) =>
       buildStandardCommand(ctx, {
         autoApproveFlag: '--dangerously-skip-permissions',

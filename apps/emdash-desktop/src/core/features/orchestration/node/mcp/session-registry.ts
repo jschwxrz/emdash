@@ -163,6 +163,12 @@ export class McpSessionRegistry {
     return toRevoke.length;
   }
 
+  revokeRuntime(runtime: McpSessionScope['runtime']): void {
+    for (const entry of this.byCredentialId.values()) {
+      if (entry.scope.runtime === runtime) this.revokeCredential(entry.credentialId);
+    }
+  }
+
   revokeAll(): void {
     this.byTokenHash.clear();
     this.byCredentialId.clear();

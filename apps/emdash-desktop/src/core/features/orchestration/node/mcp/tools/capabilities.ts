@@ -34,7 +34,7 @@ export function registerCapabilitiesTool(
     {
       title: 'Emdash Capabilities',
       description:
-        'Return the current caller context (project, task, conversation, host, branch, worktree), caller host, and available ACP agent providers.',
+        'Return the current caller context (project, task, conversation, host, branch, worktree), caller host, and available Chat and Terminal agent providers.',
       inputSchema: capabilitiesInputSchema,
       annotations: {
         readOnlyHint: true,
@@ -85,6 +85,8 @@ export async function buildCapabilitiesPayload(
         id: plugin.metadata.id,
         name: plugin.metadata.name,
         acpSupported: plugin.capabilities.acp.kind === 'supported',
+        tuiSupported: plugin.capabilities.prompt.kind !== 'none',
+        tuiMcp: !!plugin.behavior.prompt?.activationMcp,
         status,
         installed: status === 'unknown' ? null : status === 'available',
         capabilities: {
@@ -96,7 +98,7 @@ export async function buildCapabilitiesPayload(
       };
     })
     .filter((provider) => {
-      if (!provider.acpSupported) return false;
+      if (!provider.acpSupported && !provider.tuiSupported) return false;
       if (includeUnavailable || provider.status === 'unknown') return true;
       return provider.installed;
     });
@@ -109,6 +111,7 @@ export async function buildCapabilitiesPayload(
       taskName: callerDetails.taskName,
       conversationId: caller.conversationId,
       providerId: caller.providerId,
+      runtime: caller.runtime,
       hostRef: formatHostRef(caller.hostRef),
       hostType: caller.hostRef.type,
       workspaceId: callerDetails.workspaceId,

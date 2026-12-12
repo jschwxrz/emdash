@@ -174,6 +174,14 @@ export const provider = registerPluginBehavior(plugin, {
     },
   },
   prompt: {
+    activationMcp: (url, variable) => ({
+      args: [
+        '-c',
+        'mcp_servers.emdash.url=' + JSON.stringify(url),
+        '-c',
+        'mcp_servers.emdash.bearer_token_env_var=' + JSON.stringify(variable),
+      ],
+    }),
     buildCommand: (ctx) =>
       buildStandardCommand(ctx, {
         autoApproveFlag:

@@ -67,6 +67,7 @@ export default defineConfig(({ command }) => ({
       rollupOptions: {
         input: {
           index: resolve('src/entry/main.ts'),
+          'mcp-stdio': resolve('src/entry/mcp-stdio.ts'),
           ...desktopWorkerBuildInputs(),
         },
         output: {

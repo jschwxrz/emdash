@@ -92,12 +92,13 @@ export class SessionMaterializer {
 
     const connection = acquired.value;
     const configured = await this.resolveSessionMcpServers(input);
-    const mcpServers = registrationsToAcpMcpServers(configured, connection.mcpCapabilities);
-    const collision = configured.some((server) => server.name === 'emdash');
+    const mcpServers = registrationsToAcpMcpServers(configured ?? [], connection.mcpCapabilities);
+    const collision = configured?.some((server) => server.name === 'emdash');
     if (collision) this.deps.logger.debug('Preserving configured emdash MCP registration');
-    const mcpCredentialId = collision
-      ? undefined
-      : await this.addActivationServer(input, connection, binding.behavior, mcpServers, scope);
+    const mcpCredentialId =
+      configured === null || collision
+        ? undefined
+        : await this.addActivationServer(input, connection, binding.behavior, mcpServers, scope);
     if (!this.callbacks.isCurrent(entry, epoch) || signal.aborted) {
       return acpErr.conversationNotFound(entry.conversationId);
     }
@@ -427,7 +428,7 @@ export class SessionMaterializer {
     scope: Scope
   ): Promise<string | undefined> {
     const source = this.deps.activationMcp;
-    if (!source || !connection.mcpCapabilities.http || !behavior.supportsPrivateMcpHeaders) return;
+    if (!source || !behavior.supportsPrivateMcpHeaders) return;
     try {
       const registration = await source.acquire(
         { conversationId, providerId, cwd },
@@ -435,17 +436,45 @@ export class SessionMaterializer {
       );
       if (!registration) return;
       const { credentialId } = registration;
-      scope.add(() =>
-        source.release({ credentialId }).catch(() => {
+      const release = () =>
+        source.release({ credentialId }, { timeoutMs: 3000 }).catch(() => {
           this.deps.logger.warn('Failed to release ACP activation credential', { conversationId });
-        })
-      );
-      servers.push({
-        name: 'emdash',
-        type: 'http',
-        url: registration.url,
-        headers: [{ name: 'Authorization', value: registration.authorization }],
-      });
+        });
+      const http = connection.mcpCapabilities.http;
+      const bridge = registration.stdioBridge;
+      if (
+        (!http && !bridge) ||
+        (behavior.canDeliverPrivateMcp &&
+          !(await this.deps.agentHost
+            .canDeliverPrivateMcp(behavior, connection.env)
+            .catch(() => false)))
+      ) {
+        this.deps.logger.warn('Skipping built-in MCP because private delivery is unavailable', {
+          providerId,
+        });
+        await release();
+        return;
+      }
+      scope.add(release);
+      if (http) {
+        servers.push({
+          name: 'emdash',
+          type: 'http',
+          url: registration.url,
+          headers: [{ name: 'Authorization', value: registration.authorization }],
+        });
+      } else if (bridge) {
+        servers.push({
+          name: 'emdash',
+          command: process.execPath,
+          args: [bridge],
+          env: [
+            { name: 'ELECTRON_RUN_AS_NODE', value: '1' },
+            { name: 'EMDASH_MCP_URL', value: registration.url },
+            { name: 'EMDASH_MCP_AUTH', value: registration.authorization },
+          ],
+        });
+      }
       return credentialId;
     } catch {
       this.deps.logger.warn('Built-in MCP unavailable for this activation', { conversationId });
@@ -457,11 +486,13 @@ export class SessionMaterializer {
     try {
       const result = await this.deps.agentHost.readMcpServers(providerId, env);
       if (!result.success) {
+        // Native ACP can accept a session registration even without a config-file adapter.
+        if (result.error.type === 'capability-unsupported') return [];
         this.deps.logger.warn('SessionMaterializer: failed to read MCP servers for session', {
           providerId,
           error: 'message' in result.error ? result.error.message : result.error.type,
         });
-        return [];
+        return null;
       }
       return result.data;
     } catch (error) {
@@ -469,7 +500,7 @@ export class SessionMaterializer {
         providerId,
         error: error instanceof Error ? error.message : String(error),
       });
-      return [];
+      return null;
     }
   }
 

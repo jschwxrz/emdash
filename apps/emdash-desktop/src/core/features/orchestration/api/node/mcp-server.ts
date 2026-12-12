@@ -9,6 +9,7 @@ export type McpSessionScope = Readonly<{
   taskId: string;
   conversationId: string;
   providerId: string;
+  runtime: 'acp' | 'pty';
   workspaceId?: string;
   workspacePath?: string;
 }>;

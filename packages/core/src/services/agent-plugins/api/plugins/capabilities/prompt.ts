@@ -24,6 +24,14 @@ export type AgentCommand = {
 };
 
 type Prompt = {
+  /** Build a launch-only override. Providers receive the variable name, never its secret. */
+  activationMcp?: (
+    url: string,
+    tokenVariable: string
+  ) => {
+    args?: string[];
+    env?: Record<string, string>;
+  };
   buildCommand(ctx: CommandContext): AgentCommand;
 };
 

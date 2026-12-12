@@ -90,6 +90,7 @@ export const provider = registerPluginBehavior(plugin, {
     checkStatus: opencodeAuthStatus,
   },
   acp: {
+    supportsPrivateMcpHeaders: true,
     buildSpawn: (ctx) => ({
       command: ctx.cli,
       args: ['acp'],
@@ -99,6 +100,20 @@ export const provider = registerPluginBehavior(plugin, {
     },
   },
   prompt: {
+    activationMcp: (url, variable) => ({
+      env: {
+        OPENCODE_CONFIG_CONTENT: JSON.stringify({
+          mcp: {
+            emdash: {
+              type: 'remote',
+              url,
+              oauth: false,
+              headers: { Authorization: 'Bearer {env:' + variable + '}' },
+            },
+          },
+        }),
+      },
+    }),
     buildCommand: (ctx) =>
       buildStandardCommand(ctx, {
         extraEnv: ctx.autoApprove ? { OPENCODE_PERMISSION: '{"*":"allow"}' } : {},

@@ -5,7 +5,12 @@ import { FakeAcpAgent, makeAcpHarness, makeStartInput } from '#runtimes/acp/node
 import { createMemorySessionIntentStore } from '#services/session-intents/api';
 import { AcpRuntime } from './runtime';
 
-function fixture({ http = true, safe = true } = {}) {
+function fixture({
+  http = true,
+  safe = true,
+  stdioBridge,
+  compatibility = false,
+}: { http?: boolean; safe?: boolean; stdioBridge?: string; compatibility?: boolean } = {}) {
   const agent = new FakeAcpAgent();
   agent.initialize.mockResolvedValue({
     protocolVersion: 1,
@@ -14,6 +19,7 @@ function fixture({ http = true, safe = true } = {}) {
   const activationMcp = {
     acquire: vi.fn(async () => ({
       credentialId: randomUUID(),
+      stdioBridge,
       url: 'http://127.0.0.1:10001/mcp',
       authorization: 'Bearer emdash_mcp_' + 'a'.repeat(43),
     })),
@@ -27,6 +33,7 @@ function fixture({ http = true, safe = true } = {}) {
     activationMcp,
     acpBehavior: {
       supportsPrivateMcpHeaders: safe,
+      canDeliverPrivateMcp: compatibility ? async () => false : undefined,
       buildSpawn: () => ({ command: '/fake/node', args: ['adapter'], env: {} }),
       connect: agent.behavior.connect,
     },
@@ -70,7 +77,10 @@ describe('activation-scoped MCP delivery', () => {
         expect(activationMcp.acquire).toHaveBeenCalledOnce();
         expect(activationMcp.release).not.toHaveBeenCalled();
         await runtime.terminateSession(input.conversationId);
-        expect(activationMcp.release).toHaveBeenCalledWith(activationMcp.accept.mock.calls[0]?.[0]);
+        expect(activationMcp.release).toHaveBeenCalledWith(
+          activationMcp.accept.mock.calls[0]?.[0],
+          { timeoutMs: 3000 }
+        );
       } finally {
         await runtime.dispose();
       }
@@ -86,6 +96,7 @@ describe('activation-scoped MCP delivery', () => {
       expect(activationMcp.release).toHaveBeenCalledOnce();
       activationMcp.acquire.mockResolvedValueOnce({
         credentialId: randomUUID(),
+        stdioBridge: undefined,
         url: 'http://127.0.0.1:1234/mcp',
         authorization: 'Bearer replacement',
       });
@@ -109,24 +120,78 @@ describe('activation-scoped MCP delivery', () => {
     }
   });
 
-  it.each(['unsafe', 'stdio', 'collision'])('skips injection for %s', async (reason) => {
-    const { runtime, agent, activationMcp, host } = fixture({
-      safe: reason !== 'unsafe',
-      http: reason !== 'stdio',
-    });
-    try {
-      if (reason === 'collision')
-        vi.spyOn(host, 'readMcpServers').mockResolvedValue(
-          ok([{ name: 'emdash', command: 'user-server' }])
-        );
-      expect((await runtime.startSession(makeStartInput(), 'resume')).success).toBe(true);
-      expect(activationMcp.acquire).not.toHaveBeenCalled();
-      if (reason === 'collision')
-        expect(agent.newSession.mock.calls[0]?.[0].mcpServers[0].command).toBe('user-server');
-    } finally {
-      await runtime.dispose();
+  it.each(['new', 'resume'])(
+    'uses a private stdio bridge for a %s session without HTTP',
+    async (mode) => {
+      const { runtime, agent, intents, activationMcp } = fixture({
+        http: false,
+        stdioBridge: '/app/mcp-stdio.js',
+      });
+      try {
+        const input = makeStartInput(mode === 'resume' ? { sessionId: 'existing' } : {});
+        expect((await runtime.startSession(input, 'resume')).success).toBe(true);
+        const request =
+          mode === 'new'
+            ? agent.newSession.mock.calls[0]?.[0]
+            : agent.loadSession.mock.calls[0]?.[0];
+        const server = request.mcpServers[0];
+        expect(server).toMatchObject({
+          name: 'emdash',
+          command: process.execPath,
+          args: ['/app/mcp-stdio.js'],
+        });
+        expect(server.env).toContainEqual({
+          name: 'EMDASH_MCP_AUTH',
+          value: 'Bearer emdash_mcp_' + 'a'.repeat(43),
+        });
+        expect(JSON.stringify(intents.snapshot())).not.toContain('emdash_mcp_');
+        expect(activationMcp.accept).toHaveBeenCalledOnce();
+      } finally {
+        await runtime.dispose();
+      }
     }
-  });
+  );
+
+  it.each(['compatibility', 'missing bridge'])(
+    'discards a registration when blocked by %s',
+    async (reason) => {
+      const { runtime, agent, activationMcp } = fixture({
+        http: reason !== 'missing bridge',
+        compatibility: reason === 'compatibility',
+      });
+      try {
+        expect((await runtime.startSession(makeStartInput(), 'resume')).success).toBe(true);
+        expect(agent.newSession.mock.calls[0]?.[0].mcpServers).toEqual([]);
+        expect(activationMcp.release).toHaveBeenCalledOnce();
+        expect(activationMcp.accept).not.toHaveBeenCalled();
+      } finally {
+        await runtime.dispose();
+      }
+    }
+  );
+
+  it.each(['unsafe', 'collision', 'config read failure'])(
+    'skips injection for %s',
+    async (reason) => {
+      const { runtime, agent, activationMcp, host } = fixture({
+        safe: reason !== 'unsafe',
+      });
+      try {
+        if (reason === 'config read failure')
+          vi.spyOn(host, 'readMcpServers').mockRejectedValue(new Error('unreadable'));
+        if (reason === 'collision')
+          vi.spyOn(host, 'readMcpServers').mockResolvedValue(
+            ok([{ name: 'emdash', command: 'user-server' }])
+          );
+        expect((await runtime.startSession(makeStartInput(), 'resume')).success).toBe(true);
+        expect(activationMcp.acquire).not.toHaveBeenCalled();
+        if (reason === 'collision')
+          expect(agent.newSession.mock.calls[0]?.[0].mcpServers[0].command).toBe('user-server');
+      } finally {
+        await runtime.dispose();
+      }
+    }
+  );
 
   it('releases the registration on provider exit without a desktop terminate call', async () => {
     const { runtime, activationMcp, harness } = fixture();
