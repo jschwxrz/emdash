@@ -25,6 +25,14 @@ export const sendPromptResponseSchema = z.object({ queued: z.boolean() });
 export const terminateCommandSchema = z.object({ conversationId: z.string() });
 export const promptPlacementSchema = z.enum(['auto', 'queue']);
 export type PromptPlacement = z.infer<typeof promptPlacementSchema>;
+export const expectedIdleSchema = z.object({
+  generation: z.string(),
+  providerId: z.string(),
+  mode: z.string(),
+  /** Unverified adapter permissions require a human decision for this prompt. */
+  confirmUntil: z.number().int().positive().optional(),
+});
+export type ExpectedIdle = z.infer<typeof expectedIdleSchema>;
 export const sendPromptCommandSchema = z.object({
   conversationId: z.string(),
   /** Correlates session acceptance with the queue and transcript. */
@@ -32,6 +40,8 @@ export const sendPromptCommandSchema = z.object({
   prompt: promptInputSchema,
   /** 'queue' always queues; 'auto' (default) delivers if idle and queues while a turn is active. */
   placement: promptPlacementSchema.optional(),
+  /** Refuse an unattended submission if this session changed while routing. */
+  expectedIdle: expectedIdleSchema.optional(),
 });
 export const editQueuedPromptCommandSchema = z.object({
   conversationId: z.string(),
@@ -51,6 +61,7 @@ export const cancelTurnCommandSchema = z.object({
   // When supplied, interrupt only cancellable work with the observed turn id. Null
   // covers unprompted output and background work, never a newly started prompt.
   expectedTurnId: z.string().nullable().optional(),
+  expectedGeneration: z.string().optional(),
 });
 export const setOptionCommandSchema = z.object({
   conversationId: z.string(),

@@ -148,6 +148,39 @@ export const plugin = definePlugin(
 export const provider = registerPluginBehavior(plugin, {
   usageLimits: { probe: probeCodexUsage },
   acp: {
+    orchestration: {
+      modes: {
+        'approval-required': {
+          value: 'read-only',
+          files: 'ask',
+          commands: 'sandbox',
+          network: false,
+          reviewer: 'human',
+        },
+        'auto-accept-edits': {
+          value: 'workspace-write',
+          files: 'workspace',
+          commands: 'sandbox',
+          network: false,
+          reviewer: 'human',
+        },
+        auto: {
+          value: 'agent',
+          files: 'workspace',
+          commands: 'sandbox',
+          network: false,
+          reviewer: 'agent',
+        },
+        'full-access': {
+          value: 'agent-full-access',
+          files: 'any',
+          commands: 'any',
+          network: true,
+          reviewer: 'none',
+        },
+      },
+      plan: { id: 'collaboration_mode', value: 'plan' },
+    },
     supportsPrivateMcpHeaders: true,
     buildSpawn: (ctx) => ({
       command: process.execPath,

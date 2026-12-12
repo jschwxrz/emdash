@@ -75,3 +75,62 @@ The registry test covers the adapter declarations. It does not launch every thir
 - Preserve a configured server named `emdash` and explicit MCP flags. The checks cover
   configuration Emdash can read. A CLI may discover additional project or managed settings.
   Report configuration-file support separately from built-in registration support.
+
+## Local conversation coordinator
+
+The desktop conversation backend owns a headless coordinator. The public server still
+exposes discovery only. Keep the coordinator's turn context private to Electron main.
+An activation token alone cannot prove which foreground turn invoked a tool.
+
+- The desktop and coordinator share ACP start and send paths. Only a submitted human prompt
+  observed in the foreground may establish a root. A queued human prompt blocks previous
+  authority immediately. Initial queues and unverified replay have no launch authority.
+- Local operations stay inside one task and workspace. Follow-ups require an idle activation.
+  The coordinator resolves the caller's live permissions and the root ceiling before
+  provisioning and again at dispatch. The worker checks the target provider, generation,
+  idle state and permission selection before accepting a prompt.
+- Each parent can have six active operations. Each root allows one level of autonomous work,
+  twelve launches, six completion prompts and thirty minutes. A wake continues the original
+  budget. Changing the workspace, generation or mode invalidates dispatch.
+- The operation journal in the desktop database reserves the caller's request key and digest
+  before provisioning. Match cancellation to the control turn and generation, and results
+  to the transcript turn and prompt. A terminal watch awaiting notification is the outbox.
+  An idle caller receives a fixed batch capped at 16 KiB including JSON escaping. Treat the
+  contents as untrusted. Canonical results remain accessible by prompt ID.
+- On restart, reconcile receiver claims against the recorded acceptance or matching ACP
+  evidence. Report unknown outcomes when evidence is missing. Never replay an ambiguous
+  submission. Human takeover suppresses pending wakes and leaves completed results readable.
+
+Exercise the coordinator and desktop boundary with the `main-db` project, and the worker
+guards with the ACP session manager suite in `packages/core`.
+
+### ACP permission inheritance
+
+Every registered ACP provider can participate. The capabilities response includes
+`acpPermissions` for each ACP plugin. Terminal flags and provider names grant no permissions.
+The coordinator accepts the following shared mode names. Omitted modes inherit by default.
+
+| Runtime mode | Codex ACP | Claude Code ACP |
+| --- | --- | --- |
+| `approval-required` | `read-only` | `default` |
+| `auto-accept-edits` | `workspace-write` | `acceptEdits` |
+| `auto` | `agent` | `auto` |
+| `full-access` | `agent-full-access` | `bypassPermissions` |
+
+An inherited selection can narrow. Explicit unsupported modes and elevations are refused.
+Compare file, command, network and reviewer permissions independently. For example, a Codex
+workspace-write caller falls back to Claude's manual mode because Claude's edit mode lacks
+the same workspace boundary. Plan mode can only continue in a verified planning mode.
+Follow-ups never rewrite an existing session's settings.
+
+Providers without a verified mapping support `approval-required` through a one-time human
+decision in the target chat. The same confirmation applies when the least permissive target
+mode has rights the caller lacks. The worker withholds the prompt until approval, including
+for completion notifications. The provider then runs with its own local settings, which may
+permit broader actions. This guard authorizes a single prompt and provides no OS sandbox.
+Individual ACP permission requests still go to the human. Declining, stopping, queuing human
+input or reaching the deadline prevents the pending prompt from reaching the provider.
+
+To add native mappings, declare `behavior.acp.orchestration` in the provider plugin and test
+the actual adapter selections against the provider's session configuration. Keep native values
+out of orchestration requests. Update both the mapping and registry tests when semantics change.

@@ -79,6 +79,7 @@ async function settleCreation(workspaceId: unknown) {
 function makeTaskRow(values: Partial<TaskRow>): TaskRow {
   return {
     id: values.id ?? 'task-1',
+    parentTaskId: values.parentTaskId ?? null,
     projectId: values.projectId ?? 'project-1',
     name: values.name ?? 'Test Task',
     status: values.status ?? 'in_progress',

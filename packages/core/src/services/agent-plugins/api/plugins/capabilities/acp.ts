@@ -83,7 +83,27 @@ export type AcpExtraClientCapabilities = Omit<
   'fs' | 'terminal' | 'session' | 'subagents'
 >;
 
+// A native selection describes the maximum rights the adapter can use without
+// another human decision. An absent mapping requires confirmation before handoff.
+type NativeMode = {
+  value: string;
+  files: 'ask' | 'workspace' | 'any';
+  commands: 'ask' | 'sandbox' | 'any';
+  network: boolean;
+  reviewer: 'human' | 'agent' | 'none';
+};
+
 export interface IAcpBehavior {
+  orchestration?: {
+    modes: {
+      'approval-required': NativeMode;
+      'auto-accept-edits'?: NativeMode;
+      auto?: NativeMode;
+      'full-access'?: NativeMode;
+    };
+    plan?: { id: 'mode' | 'collaboration_mode'; value: 'plan' };
+  };
+
   /** Opt in only when the adapter receives session MCP headers outside process arguments. */
   supportsPrivateMcpHeaders?: boolean;
   /** A compatibility adapter may need to check the connected CLI before using stdin. */

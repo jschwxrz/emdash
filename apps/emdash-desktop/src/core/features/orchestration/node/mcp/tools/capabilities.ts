@@ -9,6 +9,7 @@ import type { AppDb } from '@core/services/app-db/node/db';
 import { projects, tasks } from '@core/services/app-db/node/schema';
 import type { HostAvailabilityState } from '@core/services/hosts/api/availability';
 import type { McpSessionScope } from '../../../api/node/mcp-server';
+import { orchestrationSupport } from '../../permissions';
 
 export type CapabilitiesToolDeps = Readonly<{
   db: AppDb;
@@ -85,6 +86,9 @@ export async function buildCapabilitiesPayload(
         id: plugin.metadata.id,
         name: plugin.metadata.name,
         acpSupported: plugin.capabilities.acp.kind === 'supported',
+        ...(plugin.capabilities.acp.kind === 'supported'
+          ? { acpPermissions: orchestrationSupport(plugin.metadata.id) }
+          : {}),
         tuiSupported: plugin.capabilities.prompt.kind !== 'none',
         tuiMcp: !!plugin.behavior.prompt?.activationMcp,
         status,

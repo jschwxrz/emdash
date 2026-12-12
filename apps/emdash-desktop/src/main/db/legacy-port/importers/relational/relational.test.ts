@@ -55,6 +55,7 @@ function createAppDb(): {
       status TEXT NOT NULL,
       source_branch TEXT,
       task_branch TEXT,
+      parent_task_id TEXT,
       linked_issue TEXT,
       archived_at TEXT,
       created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,

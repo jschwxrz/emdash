@@ -18,7 +18,7 @@ import type {
   PromptPlacement,
 } from '#runtimes/acp/api';
 import { acpErr } from '#runtimes/acp/api';
-import type { AcpSetOptionResult } from '#runtimes/acp/api/schemas';
+import type { AcpSetOptionResult, ExpectedIdle } from '#runtimes/acp/api/schemas';
 import type { AcpRuntime } from '#runtimes/acp/node/runtime/runtime';
 import { isAcpWakeFailure, type AcpWakeFailure } from '#runtimes/acp/node/runtime/session-manager';
 
@@ -43,12 +43,14 @@ export function createAcpProcedures(runtime: AcpRuntime) {
       promptId: string;
       prompt: PromptInput;
       placement?: PromptPlacement;
+      expectedIdle?: ExpectedIdle;
     }): Promise<Result<{ queued: boolean }, AcpSendPromptError>> {
       return runtime.sendPrompt(
         input.conversationId,
         input.prompt,
         input.placement,
-        input.promptId
+        input.promptId,
+        input.expectedIdle
       );
     },
     editQueuedPrompt(input: {
@@ -73,8 +75,13 @@ export function createAcpProcedures(runtime: AcpRuntime) {
     cancelTurn(input: {
       conversationId: string;
       expectedTurnId?: string | null;
+      expectedGeneration?: string;
     }): Promise<Result<void, AcpCancelTurnError>> {
-      return runtime.cancelTurn(input.conversationId, input.expectedTurnId);
+      return runtime.cancelTurn(
+        input.conversationId,
+        input.expectedTurnId,
+        input.expectedGeneration
+      );
     },
     async setOption(input: {
       conversationId: string;

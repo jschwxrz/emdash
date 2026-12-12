@@ -244,8 +244,27 @@ describe('EmdashMcpServer', () => {
     dependencySnapshot = { ...dependencySnapshot!, dependencies: {} };
     const response = await fetch(capabilitiesRequest(reg));
     const result = (await response.json()) as { result: { content: { text: string }[] } };
-    expect(JSON.parse(result.result.content[0]!.text).providers).toContainEqual(
-      expect.objectContaining({ id: 'codex', status: 'unknown' })
+    const providers = JSON.parse(result.result.content[0]!.text).providers;
+    expect(providers).toContainEqual(
+      expect.objectContaining({
+        id: 'codex',
+        status: 'unknown',
+        acpPermissions: {
+          runtimeModes: ['approval-required', 'auto-accept-edits', 'auto', 'full-access'],
+          plan: true,
+          confirmEachPrompt: false,
+        },
+      })
+    );
+    expect(providers).toContainEqual(
+      expect.objectContaining({
+        id: 'opencode',
+        acpPermissions: {
+          runtimeModes: ['approval-required'],
+          plan: false,
+          confirmEachPrompt: true,
+        },
+      })
     );
   });
 
