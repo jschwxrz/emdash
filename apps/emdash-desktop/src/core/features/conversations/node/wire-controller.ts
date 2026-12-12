@@ -251,14 +251,14 @@ export function createConversationBackend(options: CreateConversationsWireContro
 
   const coordinator = options.scope
     ? startCoordinator(options, options.scope, {
-        async create({ id, projectId, taskId, provider, options: selections }) {
+        async create({ id, projectId, taskId, provider, title, options: selections }) {
           requireAttachedProjectOrThrow(options.projects, projectId);
           await conversationOperations.createConversation({
             id,
             projectId,
             taskId,
             type: 'acp',
-            title: 'Review',
+            title: title ?? 'Review',
             provider,
             options: selections,
           });

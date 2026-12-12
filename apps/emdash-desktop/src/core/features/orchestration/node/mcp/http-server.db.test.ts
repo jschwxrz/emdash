@@ -422,7 +422,19 @@ describe('EmdashMcpServer', () => {
     const listJson = (await listRes.json()) as {
       result: { tools: Array<{ name: string }> };
     };
-    expect(listJson.result.tools.map((tool) => tool.name)).toEqual(['emdash_capabilities']);
+    expect(listJson.result.tools.map((tool) => tool.name)).toEqual([
+      'emdash_capabilities',
+      'list_projects',
+      'list_tasks',
+      'get_task_diff',
+      'read_conversation',
+      'get_conversation_status',
+      'start_conversation',
+      'send_message',
+      'cancel_conversation',
+      'create_task',
+      'rename_task',
+    ]);
 
     const callRes = await fetch(reg.url, {
       method: 'POST',

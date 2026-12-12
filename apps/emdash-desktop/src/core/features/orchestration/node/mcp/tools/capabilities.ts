@@ -10,6 +10,7 @@ import { projects, tasks } from '@core/services/app-db/node/schema';
 import type { HostAvailabilityState } from '@core/services/hosts/api/availability';
 import type { McpSessionScope } from '../../../api/node/mcp-server';
 import { orchestrationSupport } from '../../permissions';
+import { defaultLimits } from '../../policy';
 
 export type CapabilitiesToolDeps = Readonly<{
   db: AppDb;
@@ -85,6 +86,10 @@ export async function buildCapabilitiesPayload(
       return {
         id: plugin.metadata.id,
         name: plugin.metadata.name,
+        modelIds:
+          plugin.capabilities.models.kind === 'selectable'
+            ? Object.keys(plugin.capabilities.models.modelOptions ?? {})
+            : [],
         acpSupported: plugin.capabilities.acp.kind === 'supported',
         ...(plugin.capabilities.acp.kind === 'supported'
           ? { acpPermissions: orchestrationSupport(plugin.metadata.id) }
@@ -121,6 +126,13 @@ export async function buildCapabilitiesPayload(
       workspaceId: callerDetails.workspaceId,
       workspacePath: callerDetails.workspacePath,
       branch: callerDetails.branch,
+    },
+    orchestration: {
+      ...defaultLimits,
+      actions: caller.runtime === 'acp',
+      requiresConfirmation: true,
+      scope: 'local-project',
+      delivery: 'async',
     },
     hosts,
     providers,

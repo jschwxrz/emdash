@@ -20,11 +20,15 @@ import {
   type OperationRequest,
   type Snapshot,
 } from './policy';
+import { localTask } from './task-scope';
 
 type Watch = typeof watches.$inferSelect;
 type Root = typeof roots.$inferSelect;
 type Delivery = typeof deliveries.$inferSelect;
-type Outcome = Exclude<Watch['status'], 'provisioning' | 'dispatching' | 'queued' | 'running'>;
+type Outcome = Exclude<
+  Watch['status'],
+  'waiting' | 'provisioning' | 'dispatching' | 'queued' | 'running'
+>;
 const pending = and(eq(watches.notify, true), isNull(watches.deliveryId));
 
 function sameTurn(state: Snapshot | null, turn: Turn) {
@@ -39,6 +43,16 @@ function sameTurn(state: Snapshot | null, turn: Turn) {
 // turn identities, supply a root, choose a budget, or submit permission replies.
 export class OrchestrationCoordinator {
   private readonly humans = new Map<string, string>();
+  // One follow-up may wait behind the caller's own operation. Persist its
+  // identity but never blindly replay a prompt after a desktop restart.
+  private readonly waiting = new Map<
+    string,
+    { after: string; text: string; turn: Turn; check?: () => void }
+  >();
+  private readonly provisioning = new Map<
+    string,
+    { callerId: string; rootId: string; clientRequestId: string }
+  >();
   private readonly launching = new Set<string>();
   private timer?: ReturnType<typeof setTimeout>;
   private disposed = false;
@@ -56,6 +70,8 @@ export class OrchestrationCoordinator {
     this.disposed = true;
     clearTimeout(this.timer);
     this.humans.clear();
+    this.waiting.clear();
+    this.provisioning.clear();
   }
 
   private scope(id: string, root?: Root, provider?: string) {
@@ -71,6 +87,106 @@ export class OrchestrationCoordinator {
     )
       throw new Error('Local conversation scope changed');
     return s;
+  }
+
+  private target(w: Watch, root: Root) {
+    this.scope(
+      w.targetId,
+      w.targetTaskId
+        ? {
+            ...root,
+            taskId: w.targetTaskId,
+            workspaceId: w.targetWorkspaceId ?? '',
+            workspacePath: w.targetWorkspacePath ?? '',
+          }
+        : root,
+      w.provider
+    );
+  }
+
+  // The host binds a single explicit user decision to the worker's foreground
+  // prompt. Never accept a turn ID from the MCP client. Initial queued prompts
+  // do not pass through the renderer's sendPrompt handler.
+  async approve(conversationId: string, confirm: () => Promise<boolean>) {
+    const state = await this.sessions.snapshot(conversationId);
+    if (!state?.active || state.blocked || state.queued.length || this.disposed)
+      throw new Error('No trusted foreground turn');
+    const turn = {
+      conversationId,
+      generation: state.generation,
+      promptId: state.active.promptId,
+      turnId: state.active.turnId,
+    };
+    const human = this.humans.get(conversationId);
+    if (!(await confirm())) throw new Error('Action declined');
+    const live = await this.foreground(turn);
+    if (this.disposed || live.mode !== state.mode || this.humans.get(conversationId) !== human)
+      throw new Error('Action superseded');
+    if (
+      !human &&
+      !this.db.select().from(watches).where(eq(watches.promptId, turn.promptId)).get() &&
+      !this.db.select().from(deliveries).where(eq(deliveries.id, turn.promptId)).get()
+    )
+      this.humans.set(conversationId, turn.promptId);
+    this.authority(turn, live);
+    return turn;
+  }
+
+  async verify(turn: Turn) {
+    const state = await this.foreground(turn);
+    const { root, mode, parentId } = this.authority(turn, state);
+    if (
+      parentId ||
+      state.mode === 'plan' ||
+      state.mode.startsWith('plan:') ||
+      root.mode === 'plan' ||
+      root.mode.startsWith('plan:')
+    )
+      throw new Error('Task changes require a non-plan root turn');
+    checkMode(mode, root);
+  }
+
+  // Worktree preparation is itself a side effect. Consume the root's
+  // launch budget before calling the task service. Its first prompt shares
+  // that reservation instead of consuming a second slot.
+  async reserveTask(
+    turn: Turn,
+    taskId: string,
+    clientRequestId: string,
+    selection?: Pick<OperationRequest, 'provider' | 'interactionMode' | 'mode'>
+  ) {
+    const state = await this.foreground(turn);
+    const { root, mode, parentId } = this.authority(turn, state);
+    if (parentId || this.limits.depth < 1 || root.launches >= this.limits.launches)
+      throw new Error('Orchestration budget exhausted');
+    if (selection)
+      resolveMode(
+        {
+          provider: selection.provider,
+          mode: selection.mode ?? 'inherit',
+          interactionMode: selection.interactionMode ?? 'inherit',
+        },
+        root,
+        mode
+      );
+    const callerId = turn.conversationId;
+    const active = this.db
+      .select({ id: watches.id })
+      .from(watches)
+      .where(and(eq(watches.callerId, callerId), isNull(watches.finishedAt)))
+      .all();
+    if (active.length + this.pendingTasks(callerId) >= this.limits.concurrent)
+      throw new Error('Concurrent operation limit');
+    this.db
+      .update(roots)
+      .set({ launches: root.launches + 1 })
+      .where(eq(roots.id, root.id))
+      .run();
+    this.provisioning.set(taskId, { callerId, rootId: root.id, clientRequestId });
+    return () => this.provisioning.delete(taskId);
+  }
+  private pendingTasks(callerId: string) {
+    return [...this.provisioning.values()].filter((r) => r.callerId === callerId).length;
   }
 
   private watch(id: string) {
@@ -148,6 +264,21 @@ export class OrchestrationCoordinator {
         .catch(this.report);
   }
 
+  async inspect(id: string) {
+    const state = await this.sessions.snapshot(id);
+    return {
+      workState: !state
+        ? 'inactive'
+        : state.blocked
+          ? 'blocked'
+          : state.active
+            ? 'working'
+            : 'idle',
+      queued: state?.queued.length ?? 0,
+      pendingApproval: state?.pendingApproval ?? false,
+    };
+  }
+
   private async foreground(turn: Turn) {
     const state = await this.sessions.snapshot(turn.conversationId);
     if (!state || state.blocked || state.queued.length || !sameTurn(state, turn))
@@ -209,7 +340,8 @@ export class OrchestrationCoordinator {
     }
     const root = this.root(rootId);
     this.checkRoot(root);
-    this.scope(conversationId, root);
+    if (parentId) this.target(this.watch(parentId), root);
+    else this.scope(conversationId, root);
     if (!parentId && (root.conversationId !== conversationId || root.generation !== generation))
       throw new Error('Stale root generation');
     const ancestors = new Set([conversationId, root.conversationId]);
@@ -223,10 +355,11 @@ export class OrchestrationCoordinator {
     return { root, mode, parentId, ancestors };
   }
 
-  async request(turn: Turn, input: OperationRequest) {
+  async request(turn: Turn, input: OperationRequest, check?: () => void) {
     const req = requestSchema.parse(input);
     const digest = requestDigest(req);
     const state = await this.foreground(turn);
+    check?.();
     const callerId = turn.conversationId;
     const reserved = this.db.transaction(
       (tx) => {
@@ -244,22 +377,54 @@ export class OrchestrationCoordinator {
         }
         const requestedMode = resolveMode(req, root, mode);
         const depth = parentId ? this.watch(parentId).depth + 1 : 1;
-        if (depth > this.limits.depth || root.launches >= this.limits.launches)
+        const claim = req.taskId ? this.provisioning.get(req.taskId) : undefined;
+        const prepaid =
+          claim?.rootId === root.id &&
+          claim.callerId === callerId &&
+          claim.clientRequestId === req.clientRequestId;
+        if (depth > this.limits.depth || (!prepaid && root.launches >= this.limits.launches))
           throw new Error('Orchestration budget exhausted');
+        const task = req.taskId ? localTask(this.db, root.projectId, req.taskId) : root;
         if (req.targetId) {
           if (ancestors.has(req.targetId)) throw new Error('Conversation cycle');
-          this.scope(req.targetId, root, req.provider);
+          this.scope(
+            req.targetId,
+            {
+              ...root,
+              taskId: task.taskId,
+              workspaceId: task.workspaceId,
+              workspacePath: task.workspacePath,
+            },
+            req.provider
+          );
         }
         const active = tx
           .select()
           .from(watches)
           .where(and(eq(watches.callerId, callerId), isNull(watches.finishedAt)))
           .all();
-        if (active.length >= this.limits.concurrent) throw new Error('Concurrent operation limit');
-        tx.update(roots)
-          .set({ launches: root.launches + 1 })
-          .where(eq(roots.id, root.id))
-          .run();
+        if (
+          active.length + this.pendingTasks(callerId) - (prepaid ? 1 : 0) >=
+          this.limits.concurrent
+        )
+          throw new Error('Concurrent operation limit');
+        if (!prepaid)
+          tx.update(roots)
+            .set({ launches: root.launches + 1 })
+            .where(eq(roots.id, root.id))
+            .run();
+        const predecessor = req.targetId
+          ? active.find((row) => row.targetId === req.targetId && row.status !== 'waiting')
+          : undefined;
+        if (
+          predecessor &&
+          (req.placement !== 'queue' ||
+            predecessor.rootId !== root.id ||
+            !predecessor.targetGeneration ||
+            predecessor.status !== 'running' ||
+            active.some((row) => row.targetId === req.targetId && row.status === 'waiting'))
+        )
+          throw new Error('Target is busy');
         const watch = tx
           .insert(watches)
           .values({
@@ -275,25 +440,41 @@ export class OrchestrationCoordinator {
             callerProvider: mode.provider,
             callerMode: mode.mode,
             depth,
+            targetTaskId: task.taskId,
+            targetWorkspaceId: task.workspaceId,
+            targetWorkspacePath: task.workspacePath,
             targetId: req.targetId ?? randomUUID(),
             promptId: randomUUID(),
             provider: req.provider,
             mode: requestedMode,
             notify: req.notify,
-            status: 'provisioning',
+            targetGeneration: predecessor?.targetGeneration,
+            status: predecessor ? 'waiting' : 'provisioning',
             createdAt: this.now(),
           })
           .returning()
           .get();
-        return { watch, existing: false };
+        return { watch, existing: false, predecessor };
       },
       { behavior: 'immediate' }
     );
     const { watch: w } = reserved;
-    if (!reserved.existing) {
+    if (reserved.predecessor) {
+      this.waiting.set(w.id, { after: reserved.predecessor.id, text: req.text, turn, check });
+      this.schedule();
+    } else if (!reserved.existing) {
       this.launching.add(w.id);
       try {
-        await this.launch(w, turn, req.text, !req.targetId, req.mode === 'inherit');
+        await this.launch(
+          w,
+          turn,
+          req.text,
+          !req.targetId,
+          req.mode === 'inherit',
+          req.title,
+          req.model,
+          check
+        );
       } catch (error) {
         // The worker may have accepted the prompt while the acknowledgement
         // was in flight. Preserve the claim until the observer can reconcile it.
@@ -308,9 +489,27 @@ export class OrchestrationCoordinator {
     return this.status(callerId, w.id);
   }
 
-  private async launch(w: Watch, turn: Turn, text: string, create: boolean, inherit: boolean) {
+  private async launch(
+    w: Watch,
+    turn: Turn,
+    text: string,
+    create: boolean,
+    inherit: boolean,
+    title?: string,
+    model?: string,
+    check?: () => void
+  ) {
     const authorize = async () => {
-      const state = await this.foreground(turn);
+      const state = await this.sessions.snapshot(turn.conversationId);
+      check?.();
+      if (
+        !state ||
+        state.blocked ||
+        state.queued.length ||
+        state.generation !== turn.generation ||
+        (!sameTurn(state, turn) && (w.status !== 'waiting' || state.active))
+      )
+        throw new Error('Caller changed during dispatch');
       const { root, mode } = this.authority(turn, state);
       if (
         root.id !== w.rootId ||
@@ -327,18 +526,20 @@ export class OrchestrationCoordinator {
       await this.sessions.create({
         id: w.targetId,
         projectId: root.projectId,
-        taskId: root.taskId,
+        taskId: w.targetTaskId ?? root.taskId,
+        title,
         provider: w.provider,
-        options: creationOptions(w),
+        options: { ...creationOptions(w), ...(model ? { model } : {}) },
       });
     }
-    this.scope(w.targetId, root, w.provider);
+    this.target(w, root);
     if (create) await this.sessions.start(w.targetId, authorize);
     const target = await this.sessions.snapshot(w.targetId);
     // Follow-ups require an existing idle activation. Never start a dormant
     // session with a hidden initial queue or rewrite the user's mode.
     if (
       !target ||
+      (w.targetGeneration && target.generation !== w.targetGeneration) ||
       target.blocked ||
       target.active ||
       target.queued.length ||
@@ -355,7 +556,7 @@ export class OrchestrationCoordinator {
       // last. The ACP worker independently guards target state on receipt.
       const live = await this.sessions.snapshot(w.targetId);
       await authorize();
-      this.scope(w.targetId, root, w.provider);
+      this.target(w, root);
       if (
         !live ||
         live.generation !== generation ||
@@ -368,6 +569,7 @@ export class OrchestrationCoordinator {
         throw new Error('Target changed before dispatch');
     };
     await guard();
+    if (this.watch(w.id).finishedAt !== null) throw new Error('Dispatch superseded');
     this.db
       .update(watches)
       .set({ targetGeneration: generation, mode: selection.mode, status: 'dispatching' })
@@ -442,7 +644,7 @@ export class OrchestrationCoordinator {
     if (w.finishedAt !== null) return;
     const root = this.root(w.rootId);
     if (!w.targetGeneration || root.deadline <= this.now()) return this.finish(w, 'unknown');
-    this.scope(w.targetId, root, w.provider);
+    this.target(w, root);
     const state = await this.sessions.snapshot(w.targetId);
     if (!state || state.generation !== w.targetGeneration) return this.finish(w, 'unknown');
     if (state.active?.promptId === w.promptId) {
@@ -521,7 +723,7 @@ export class OrchestrationCoordinator {
     };
   }
 
-  async cancel(turn: Turn, id: string) {
+  async cancel(turn: Turn, id: string, check?: () => void) {
     const w = this.watch(id);
     if (w.callerId !== turn.conversationId || w.finishedAt !== null || !w.targetGeneration)
       return false;
@@ -529,6 +731,7 @@ export class OrchestrationCoordinator {
       this.foreground(turn),
       this.sessions.snapshot(w.targetId),
     ]);
+    check?.();
     const { root } = this.authority(turn, state);
     if (
       root.id !== w.rootId ||
@@ -536,7 +739,12 @@ export class OrchestrationCoordinator {
       target?.generation !== w.targetGeneration
     )
       return false;
-    this.scope(w.targetId, root, w.provider);
+    this.target(w, root);
+    if (w.status === 'waiting' && this.watch(id).status === 'waiting') {
+      this.waiting.delete(w.id);
+      this.finish(w, 'cancelled');
+      return true;
+    }
     if (target.queued.includes(w.promptId)) {
       await this.sessions.dequeue(w.targetId, w.promptId);
       this.finish(w, 'cancelled');
@@ -680,12 +888,44 @@ export class OrchestrationCoordinator {
     return this.db.select().from(deliveries).where(eq(deliveries.status, 'pending')).all();
   }
 
+  private async dispatchWaiting(w: Watch) {
+    const queued = this.waiting.get(w.id);
+    if (w.finishedAt !== null || !queued || this.root(w.rootId).deadline <= this.now()) {
+      this.waiting.delete(w.id);
+      if (w.finishedAt === null) this.finish(w, 'unknown');
+      return;
+    }
+    const previous = this.watch(queued.after);
+    if (previous.finishedAt === null) return;
+    this.waiting.delete(w.id);
+    if (previous.status !== 'completed') return this.finish(w, 'superseded');
+    try {
+      await this.launch(
+        w,
+        queued.turn,
+        queued.text,
+        false,
+        true,
+        undefined,
+        undefined,
+        queued.check
+      );
+    } catch (error) {
+      if (this.watch(w.id).status === 'waiting') this.finish(w, 'failed');
+      throw error;
+    }
+  }
+
   private async sweep() {
+    for (const id of this.waiting.keys()) {
+      if (this.watch(id).finishedAt !== null) this.waiting.delete(id);
+    }
     for (const w of this.outstanding()) {
       if (this.disposed) return;
       if (w.finishedAt !== null || this.launching.has(w.id)) continue;
       try {
-        await this.observe(w);
+        if (w.status === 'waiting') await this.dispatchWaiting(w);
+        else await this.observe(w);
       } catch (error) {
         this.report(error);
         if (this.now() >= this.root(w.rootId).deadline) this.finish(w, 'unknown');

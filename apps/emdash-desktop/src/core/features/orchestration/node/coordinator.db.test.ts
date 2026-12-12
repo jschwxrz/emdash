@@ -1,9 +1,15 @@
+import { activationMcpContract } from '@emdash/core/primitives/mcp/api';
+import { createScope } from '@emdash/shared/concurrency';
+import { createTestWire } from '@emdash/wire/testing';
 import { openFixture } from '@tooling/utils/db';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { listPlugins } from '@core/features/agents/api/node/plugin-registry';
 import { createConversationRegistry } from '@core/features/conversations/api/node/registry';
+import type { CreateTaskParams } from '@core/primitives/tasks/api';
 import { orchestrationDeliveries, orchestrationWatches } from '@core/services/app-db/node/schema';
 import { OrchestrationCoordinator } from './coordinator';
+import { bindToolBackend } from './mcp/backend';
+import { EmdashMcpServer } from './mcp/http-server';
 import { orchestrationSupport } from './permissions';
 import { defaultLimits, type Completion, type LocalSessions, type Snapshot } from './policy';
 
@@ -102,6 +108,242 @@ describe('local conversation orchestration', () => {
     fixture.close();
   });
 
+  it.each(['finish', 'cancel', 'takeover', 'restart'] as const)(
+    'handles a queued follow-up on %s',
+    async (outcome) => {
+      const first = await coordinator.request(caller, input);
+      const follow = await coordinator.request(caller, {
+        ...input,
+        clientRequestId: 'next',
+        text: 'next',
+        targetId: first.conversationId,
+        placement: 'queue',
+      });
+      expect(follow.status).toBe('waiting');
+      expect(sent).toHaveLength(1);
+      if (outcome === 'cancel')
+        expect(await coordinator.cancel(caller, follow.operationId)).toBe(true);
+      if (outcome === 'takeover') coordinator.humanInput(first.conversationId, 'human-takeover');
+      if (outcome === 'restart') restart();
+      complete(first);
+      await coordinator.reconcile();
+      expect(sent).toHaveLength(outcome === 'finish' ? 2 : 1);
+      expect(coordinator.status('parent', follow.operationId).status).toBe(
+        {
+          finish: 'running',
+          cancel: 'cancelled',
+          takeover: 'superseded',
+          restart: 'unknown',
+        }[outcome]
+      );
+    }
+  );
+
+  it('reserves worktree capacity and enforces the ceiling before creating a task', async () => {
+    restart({ ...defaultLimits, launches: 1, concurrent: 1 });
+    human();
+    await expect(
+      coordinator.reserveTask(caller, 'bad', 'bad', { provider: 'codex', mode: 'full-access' })
+    ).rejects.toThrow();
+    const release = await coordinator.reserveTask(caller, 'task', input.clientRequestId, input);
+    await expect(coordinator.reserveTask(caller, 'second', 'other')).rejects.toThrow('budget');
+    await expect(coordinator.request(caller, { ...input, taskId: 'task' })).resolves.toMatchObject({
+      status: 'running',
+    });
+    release();
+    await expect(coordinator.reserveTask(caller, 'third', 'third')).rejects.toThrow('budget');
+  });
+
+  it('stops a launch when activation access is revoked during provisioning', async () => {
+    let valid = true;
+    sessions.start = async () => {
+      valid = false;
+    };
+    await expect(
+      coordinator.request(caller, input, () => {
+        if (!valid) throw new Error('revoked');
+      })
+    ).rejects.toThrow('revoked');
+    expect(sent).toHaveLength(0);
+  });
+
+  it('refuses a stale desktop approval when a different prompt takes over', async () => {
+    await expect(
+      coordinator.approve('parent', async () => {
+        coordinator.humanInput('parent', 'new');
+        return true;
+      })
+    ).rejects.toThrow('superseded');
+  });
+
+  it('runs scoped tools through MCP, deduplicates requests, and delivers a sibling result once', async () => {
+    const { db, sqlite } = fixture;
+    const scope = createScope();
+    const confirm = vi.fn(async (_detail: string) => true);
+    const server = new EmdashMcpServer({
+      db,
+      appVersion: 'test',
+      getSettings: async () => ({ enabled: true }),
+      logger: { info: vi.fn(), error: vi.fn(), warn: vi.fn() } as never,
+      confirm,
+    });
+    const renameTask = vi.fn(async () => ({ success: true }));
+    const createTask = vi.fn(
+      async (
+        params: CreateTaskParams,
+        opts?: { parentTaskId?: string; guard: () => Promise<void> }
+      ) => {
+        await opts?.guard();
+        const ws = 'ws-' + params.id;
+        sqlite
+          .prepare(
+            "INSERT INTO workspaces(id,type,kind,location,path) VALUES (?, 'local','worktree','local',?)"
+          )
+          .run(ws, '/tmp/' + ws);
+        sqlite
+          .prepare(
+            "INSERT INTO tasks(id,project_id,name,status,workspace_id,parent_task_id) VALUES (?, 'project',?,'running',?,?)"
+          )
+          .run(params.id, params.taskConfig.name, ws, opts?.parentTaskId ?? null);
+        return { success: true };
+      }
+    );
+    const provisionWorkspace = vi.fn(async () => ({ success: true, data: {} }));
+    bindToolBackend(scope, db, {
+      coordinator,
+      tasks: { renameTask, createTask, provisionWorkspace } as never,
+      runtimes: {
+        client: async () =>
+          ({
+            success: true,
+            data: {
+              git: {
+                checkout: {
+                  getChangedFiles: async () => ({
+                    success: true,
+                    data: { files: [{ path: 'src/main.ts', additions: 3 }, { path: 'other' }] },
+                  }),
+                },
+              },
+            },
+          }) as never,
+      },
+      cached: () => null,
+    });
+    sessions.create = async ({ id, provider, taskId }) => {
+      createConversationRegistry(db).register({
+        id,
+        projectId: 'project',
+        taskId,
+        title: 'Review',
+        provider,
+        type: 'acp',
+        location: 'local',
+        sshConnectionId: null,
+      });
+      states.set(id, idle());
+    };
+    const wire = createTestWire(activationMcpContract, server.controller);
+    try {
+      const reg = await wire.client.acquire({
+        conversationId: 'parent',
+        providerId: 'codex',
+        cwd: '/tmp/review',
+      });
+      if (!reg) throw new Error('missing registration');
+      async function call(name: string, args: Record<string, unknown> = {}) {
+        const res = await fetch(reg!.url, {
+          method: 'POST',
+          headers: {
+            Authorization: reg!.authorization,
+            'Content-Type': 'application/json',
+            Accept: 'application/json, text/event-stream',
+          },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'tools/call',
+            params: { name, arguments: args },
+          }),
+        });
+        const body = (await res.json()) as {
+          result: { content: { text: string }[]; isError?: boolean };
+        };
+        const text = body.result.content[0].text;
+        if (body.result.isError) throw new Error(text);
+        return JSON.parse(text);
+      }
+      const start = { clientRequestId: 'review', prompt: 'review', title: 'Review' };
+      await expect(call('start_conversation', start)).rejects.toThrow();
+      expect(confirm).not.toHaveBeenCalled();
+      await wire.client.accept({ credentialId: reg.credentialId });
+      sqlite.exec("INSERT INTO projects(id,name) VALUES ('private','other');");
+      expect((await call('list_projects')).projects).toHaveLength(1);
+      expect((await call('list_tasks')).tasks[0].conversations[0].conversationId).toBe('parent');
+      await expect(call('list_tasks', { projectId: 'private' })).rejects.toThrow();
+      await expect(
+        call('start_conversation', { ...start, taskId: 'task', workspace: 'new_worktree' })
+      ).rejects.toThrow();
+      expect(await call('get_task_diff', { statOnly: true, paths: ['src'] })).toMatchObject({
+        baseRef: 'HEAD',
+        changedFiles: [{ path: 'src/main.ts', additions: 3 }],
+      });
+      const op = await call('start_conversation', start);
+      expect(op.status).toBe('running');
+      expect(await call('start_conversation', start)).toEqual(op);
+      await expect(call('start_conversation', { ...start, prompt: 'different' })).rejects.toThrow(
+        /Conflicting/
+      );
+      expect(confirm).toHaveBeenCalledTimes(1);
+      const target = { conversationId: op.conversationId };
+      expect((await call('get_conversation_status', target)).operation.promptId).toBe(op.promptId);
+      complete(op);
+      await coordinator.reconcile();
+      expect((await call('read_conversation', { ...target, promptId: op.promptId })).result).toBe(
+        'finished'
+      );
+      const follow = await call('send_message', {
+        ...target,
+        clientRequestId: 'follow',
+        message: 'continue',
+        notifyOnComplete: false,
+      });
+      expect(follow.status).toBe('running');
+      const cancellation = { ...target, clientRequestId: 'stop', operationId: follow.operationId };
+      expect((await call('cancel_conversation', cancellation)).cancelled).toBe(true);
+      await call('cancel_conversation', cancellation);
+      expect(cancel).toHaveBeenCalledTimes(1);
+      confirm.mockResolvedValueOnce(false);
+      const rename = { clientRequestId: 'name', title: 'New name' };
+      await expect(call('rename_task', rename)).rejects.toThrow();
+      expect(renameTask).not.toHaveBeenCalled();
+      await call('rename_task', rename);
+      await call('rename_task', rename);
+      expect(renameTask).toHaveBeenCalledExactlyOnceWith('project', 'task', 'New name');
+      const task = { clientRequestId: 'new', title: 'Top level' };
+      const created = await call('create_task', task);
+      expect(await call('create_task', task)).toEqual(created);
+      expect(createTask).toHaveBeenCalledTimes(1);
+      expect(createTask.mock.calls[0][1]?.parentTaskId).toBeUndefined();
+      const isolated = await call('start_conversation', {
+        ...start,
+        workspace: 'new_worktree',
+        clientRequestId: 'isolated',
+      });
+      expect(isolated.status).toBe('running');
+      expect(isolated.taskId).not.toBe('task');
+      expect(createTask.mock.calls[1][1]?.parentTaskId).toBe('task');
+      expect(provisionWorkspace).toHaveBeenCalledTimes(2);
+      states.set('parent', idle());
+      await coordinator.reconcile();
+      await coordinator.reconcile();
+      expect(sent.filter((s) => s.conversationId === 'parent')).toHaveLength(1);
+    } finally {
+      await wire.dispose();
+      await server.dispose();
+      await scope.dispose();
+    }
+  });
   it.each(
     listPlugins()
       .filter((p) => p.capabilities.acp.kind === 'supported')

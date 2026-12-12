@@ -117,7 +117,10 @@ export class TaskService implements Hookable<TaskLifecycleHooks> {
     return this._hooks.on(name, handler);
   }
 
-  async createTask(params: CreateTaskParams): Promise<Result<CreateTaskSuccess, CreateTaskError>> {
+  async createTask(
+    params: CreateTaskParams,
+    orchestration?: { parentTaskId?: string; guard: () => Promise<void> }
+  ): Promise<Result<CreateTaskSuccess, CreateTaskError>> {
     return this.taskCreations.runExclusive(params.id, async () => {
       // A retry may follow a lost response. Check before touching the Host or
       // starting workspace work again, and serialize concurrent attempts with the same ID.
@@ -142,7 +145,8 @@ export class TaskService implements Hookable<TaskLifecycleHooks> {
         this.dependencies.workspacePlacement,
         this.dependencies.runtimes,
         this.dependencies.creations,
-        params
+        params,
+        orchestration
       );
       if (result.success) {
         this.notifyTaskCreated(result.data.task, params);
