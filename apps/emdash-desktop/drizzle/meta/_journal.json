@@ -337,6 +337,13 @@
       "when": 1797083973088,
       "tag": "0047_long_the_professor",
       "breakpoints": true
+    },
+    {
+      "idx": 48,
+      "version": "6",
+      "when": 1797089155337,
+      "tag": "0048_noisy_spot",
+      "breakpoints": true
     }
   ]
 }

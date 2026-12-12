@@ -243,6 +243,9 @@ export const orchestrationWatches = sqliteTable(
     depth: integer('depth').notNull(),
     targetId: text('target_id').notNull(),
     promptId: text('prompt_id').notNull().unique(),
+    targetTaskId: text('target_task_id'),
+    targetWorkspaceId: text('target_workspace_id'),
+    targetWorkspacePath: text('target_workspace_path'),
     targetGeneration: text('target_generation'),
     // ACP control turns drive cancellation. Transcript turns may have different
     // indices after provider replay or background activity.
@@ -252,6 +255,7 @@ export const orchestrationWatches = sqliteTable(
     mode: text('mode').notNull(),
     status: text('status', {
       enum: [
+        'waiting',
         'provisioning',
         'dispatching',
         'queued',
@@ -273,7 +277,10 @@ export const orchestrationWatches = sqliteTable(
     uniqueIndex('idx_orchestration_request').on(t.callerId, t.clientRequestId),
     uniqueIndex('idx_orchestration_active_target')
       .on(t.targetId)
-      .where(sql`${t.finishedAt} is null`),
+      .where(sql`${t.finishedAt} is null and ${t.status} <> 'waiting'`),
+    uniqueIndex('idx_orchestration_waiting_target')
+      .on(t.targetId)
+      .where(sql`${t.finishedAt} is null and ${t.status} = 'waiting'`),
     index('idx_orchestration_caller').on(t.callerId, t.finishedAt),
     index('idx_orchestration_pending').on(t.notify, t.deliveryId, t.finishedAt),
   ]
@@ -661,3 +668,20 @@ export type ProviderAccountRow = typeof providerAccounts.$inferSelect;
 export type ProviderAccountInsert = typeof providerAccounts.$inferInsert;
 export type WorkspaceRow = typeof workspaces.$inferSelect;
 export type WorkspaceInsert = typeof workspaces.$inferInsert;
+
+// Reserve before invoking task services. Keep only the request digest and
+// resource identities, never a copy of the user's prompt or approval text.
+export const orchestrationActions = sqliteTable(
+  'orchestration_actions',
+  {
+    callerId: text('caller_id').notNull(),
+    clientRequestId: text('client_request_id').notNull(),
+    digest: text('digest').notNull(),
+    taskId: text('task_id').notNull(),
+    state: text('state', { enum: ['reserved', 'completed', 'failed'] }).notNull(),
+    operationId: text('operation_id'),
+    cancelled: integer('cancelled', { mode: 'boolean' }),
+    createdAt: integer('created_at').notNull(),
+  },
+  (table) => ({ key: primaryKey({ columns: [table.callerId, table.clientRequestId] }) })
+);

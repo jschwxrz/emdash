@@ -27,12 +27,12 @@
 
 ## Built-in Emdash server
 
-Settings → MCP enables discovery for new local Chat and Terminal agent sessions. It defaults
+Settings → MCP enables project tools for new local Chat and supported Terminal agent sessions. It defaults
 to off. Disabling it invalidates credentials immediately. Restart a running agent to pick up
 a new registration. A plain terminal, a reattached tmux process and a remote workspace do
 not receive a new registration.
 
-Electron main binds IPv4 loopback and exposes only `emdash_capabilities`. It checks the
+Electron main binds IPv4 loopback and checks the
 current project, task, workspace, conversation, provider and runtime. The ACP and TUI
 workers use the same private Wire contract. Each controller pins its own runtime, so one
 worker restarting only revokes its own credentials. Each accepted activation owns a fresh
@@ -78,17 +78,37 @@ The registry test covers the adapter declarations. It does not launch every thir
 
 ## Local conversation coordinator
 
-The desktop conversation backend owns a headless coordinator. The public server still
-exposes discovery only. Keep the coordinator's turn context private to Electron main.
-An activation token alone cannot prove which foreground turn invoked a tool.
+The desktop conversation backend owns a headless coordinator. The loopback server
+registers a small tool catalog. A pending activation can discover tools. Project data and
+actions require an accepted activation in the same live workspace.
 
-- The desktop and coordinator share ACP start and send paths. Only a submitted human prompt
-  observed in the foreground may establish a root. A queued human prompt blocks previous
-  authority immediately. Initial queues and unverified replay have no launch authority.
-- Local operations stay inside one task and workspace. Follow-ups require an idle activation.
-  The coordinator resolves the caller's live permissions and the root ceiling before
-  provisioning and again at dispatch. The worker checks the target provider, generation,
-  idle state and permission selection before accepting a prompt.
+| Tool | Behavior |
+| --- | --- |
+| `emdash_capabilities` | Inspect the caller, available providers, model IDs, permissions and limits. |
+| `list_projects`, `list_tasks` | Discover the caller's project, live local tasks and their conversations. |
+| `get_task_diff` | Read tracked changes against the worktree base branch or HEAD. Use literal relative paths, `statOnly` and `maxBytes` to narrow the response. |
+| `read_conversation` | Read visible ACP messages from runtime history or the latest cached page without starting the provider. Check coverage, freshness and `nextCursor`. Supply a returned `promptId` for the durable result. |
+| `get_conversation_status` | Check the current conversation and the caller's operation without suppressing a completion. |
+| `start_conversation` | Start an ACP conversation here, on an existing local task, or in a child task using `workspace: new_worktree`. |
+| `send_message` | Send a follow-up to an idle session. Use `placement: queue` to wait behind one of your running operations. |
+| `cancel_conversation` | Cancel only the specified conversation and operation pair. |
+| `create_task` | Create an independent top-level task in a new local worktree, optionally starting a conversation without a wake. |
+| `rename_task` | Set a task's visible title. The branch and filesystem path stay unchanged. |
+
+Terminal agents have read access only. The five actions require a foreground ACP turn,
+a unique `clientRequestId` and a one-time desktop confirmation. Use the same key and
+payload after a lost reply. The receipt includes resource IDs. An uncertain reservation
+requires inspection before starting a different action. Worktree creation uses the
+normal project lifecycle, including configured setup scripts. Branches stay local.
+
+- The desktop and coordinator share ACP start and send paths. Only main supplies turn
+  identities from the worker. A human grant for an initial foreground prompt binds to that
+  specific prompt and generation. A queued human prompt blocks previous authority.
+- All targets stay in the local project. The coordinator pins task, workspace, path and
+  provider, and checks permissions at dispatch. The worker independently checks target
+  generation, idle state and permission selection. A follow-up waiting for an operation
+  requires its successful completion and the same activation. On restart an unsent
+  follow-up becomes unknown. Its text is never replayed.
 - Each parent can have six active operations. Each root allows one level of autonomous work,
   twelve launches, six completion prompts and thirty minutes. A wake continues the original
   budget. Changing the workspace, generation or mode invalidates dispatch.

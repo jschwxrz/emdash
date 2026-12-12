@@ -34,6 +34,7 @@ export function localAcpSessions(
         mode: acpModeKey(config.options),
         active: bound,
         queued: state.queuedPrompts.map((p) => p.id),
+        pendingApproval: state.pendingPermissions.length > 0,
         blocked: !!(
           state.suspended ||
           state.agentTurnActive ||

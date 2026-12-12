@@ -13,25 +13,35 @@ export const defaultLimits = {
 
 export const requestSchema = z.strictObject({
   clientRequestId: z.string().trim().min(1).max(128),
+  taskId: z.string().min(1).optional(),
+  title: z.string().trim().min(1).max(160).optional(),
+  model: z.string().trim().min(1).max(256).optional(),
   targetId: z.string().min(1).optional(),
   provider: z.string().min(1),
   mode: runtimeModeSchema.default('inherit'),
   interactionMode: interactionModeSchema.default('inherit'),
   text: z.string().trim().min(1).max(128_000),
+  placement: z.enum(['auto', 'queue']).default('auto'),
   notify: z.boolean().default(true),
 });
 export type OperationRequest = z.input<typeof requestSchema>;
 
 export function requestDigest({
+  taskId,
+  title,
+  model,
   targetId,
   provider,
   mode,
   interactionMode,
   text,
   notify,
+  placement,
 }: z.output<typeof requestSchema>) {
   return createHash('sha256')
     .update(JSON.stringify([targetId ?? null, provider, mode, interactionMode, text, notify]))
+    .update(taskId || title || model ? JSON.stringify([taskId, title, model]) : '')
+    .update(placement === 'queue' ? 'queue' : '')
     .digest('hex');
 }
 
@@ -42,6 +52,7 @@ export type Snapshot = {
   active: { promptId: string; turnId: string; transcriptTurnId: string } | null;
   queued: string[];
   // A blocked turn can still be observed or cancelled but cannot issue work.
+  pendingApproval?: boolean;
   blocked: boolean;
 };
 export type Completion = {
@@ -55,6 +66,7 @@ export interface LocalSessions {
     projectId: string;
     taskId: string;
     provider: string;
+    title?: string;
     options: Record<string, string>;
   }): Promise<void>;
   start(conversationId: string, guard: () => Promise<void>): Promise<void>;

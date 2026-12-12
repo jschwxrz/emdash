@@ -1,6 +1,6 @@
 import { join } from 'node:path';
 import { sql } from 'drizzle-orm';
-import { app } from 'electron';
+import { app, dialog } from 'electron';
 import {
   conversationRegistryTable as conversations,
   liveConversations,
@@ -27,7 +27,27 @@ export async function bootRuntimes(
   const scope = appScope.child('runtimes');
   let workers: DesktopWorkersHandle | undefined;
   try {
+    let confirming = false;
     const mcp = new EmdashMcpServer({
+      async confirm(detail, signal) {
+        if (confirming) return false;
+        confirming = true;
+        try {
+          const answer = await dialog.showMessageBox({
+            signal,
+            type: 'question',
+            message: 'Allow this agent action in Emdash?',
+            detail,
+            buttons: ['Decline', 'Allow once'],
+            defaultId: 0,
+            cancelId: 0,
+            noLink: true,
+          });
+          return answer.response === 1;
+        } finally {
+          confirming = false;
+        }
+      },
       db: database.db,
       logger: log,
       appVersion: app.getVersion(),

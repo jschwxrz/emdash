@@ -19,6 +19,7 @@ import type { EmdashMcpSettings } from '../../api/settings';
 import { localScope } from '../local-scope';
 import { McpSessionRegistry, type McpCredentialEntry } from './session-registry';
 import { registerCapabilitiesTool } from './tools/capabilities';
+import { registerTools, instructions } from './tools/register';
 
 const MAX_REQUEST_BODY_BYTES = 4 * 1024 * 1024;
 const MAX_RESPONSE_BODY_BYTES = 1024 * 1024;
@@ -33,6 +34,7 @@ export type EmdashMcpServerDeps = Readonly<{
   getHostAvailability?: (host: HostRef) => HostAvailabilityState;
   getDependencySnapshot?: (host: HostRef) => Promise<HostDependencySnapshot | undefined>;
   registry?: McpSessionRegistry;
+  confirm?: (detail: string, signal: AbortSignal) => Promise<boolean>;
 }>;
 
 /**
@@ -230,6 +232,7 @@ export class EmdashMcpServer {
         version: this.deps.appVersion,
       },
       {
+        instructions,
         capabilities: {
           tools: {},
         },
@@ -239,6 +242,28 @@ export class EmdashMcpServer {
       db: this.deps.db,
       getHostAvailability: this.deps.getHostAvailability,
       getDependencySnapshot: this.deps.getDependencySnapshot,
+    });
+
+    registerTools(mcpServer, {
+      db: this.deps.db,
+      caller: scope,
+      signal: request.signal,
+      confirm: (detail) => this.deps.confirm?.(detail, request.signal) ?? Promise.resolve(false),
+      check: () => {
+        request.signal.throwIfAborted();
+        const current = localScope(this.deps.db, scope.conversationId, scope.runtime);
+        if (
+          entry.pending ||
+          !this.registry.touch(credentialId) ||
+          !current ||
+          current.workspaceId !== scope.workspaceId ||
+          current.workspacePath !== scope.workspacePath ||
+          current.taskId !== scope.taskId ||
+          current.projectId !== scope.projectId ||
+          current.providerId !== scope.providerId
+        )
+          throw new Error('Inactive conversation');
+      },
     });
 
     const transport = new WebStandardStreamableHTTPServerTransport({
@@ -296,7 +321,7 @@ export class EmdashMcpServer {
       return;
     }
     this.inFlight++;
-    const deadline = setTimeout(() => res.destroy(), 30_000);
+    const deadline = setTimeout(() => res.destroy(), 120_000);
     deadline.unref();
     res.once('close', onAborted);
 
