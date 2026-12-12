@@ -6,6 +6,7 @@ import type {
 } from '@agentclientprotocol/sdk';
 import type { Result } from '@emdash/shared';
 import { ok, toSerializedError } from '@emdash/shared';
+import { redactSecrets } from '@emdash/shared/logger';
 import type {
   AcpCancelTurnError,
   AcpPermissionRequest,
@@ -291,7 +292,7 @@ export class SessionCell {
       this.agentOutputCount += 1;
     }
     if (event.kind === 'mcp_startup_failure') {
-      this.mcpStartupFailures.set(event.server, event.error);
+      this.mcpStartupFailures.set(event.server, redactSecrets(event.error));
       this.deps.callbacks?.onSessionStateChanged?.();
       return;
     }

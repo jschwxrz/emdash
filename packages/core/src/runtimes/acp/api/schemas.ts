@@ -1,5 +1,4 @@
 import { z } from 'zod';
-import { sessionMcpServerRegistrationSchema } from '#primitives/mcp/api';
 import { permissionDecisionSchema } from '#runtimes/acp/api/models/permissions';
 import { promptInputSchema, queuedPromptSchema } from '#runtimes/acp/api/models/prompt';
 import { transcriptTurnSchema } from '#runtimes/acp/api/models/turns';
@@ -15,8 +14,6 @@ export const acpStartInputSchema = z.object({
   options: providerOptionValuesSchema.optional(),
   initialQueue: z.array(promptInputSchema).optional(),
   env: z.record(z.string(), z.string()).optional(),
-  /** Ephemeral per-session MCP servers (e.g. built-in Emdash server); never persisted to disk. */
-  sessionMcpServers: z.array(sessionMcpServerRegistrationSchema).optional(),
 });
 export type AcpStartInputWire = z.infer<typeof acpStartInputSchema>;
 

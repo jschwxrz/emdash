@@ -1,9 +1,4 @@
-import {
-  formatHostRef,
-  hostRef,
-  LOCAL_HOST_REF,
-  type HostRef,
-} from '@emdash/core/primitives/host/api';
+import { formatHostRef, type HostRef } from '@emdash/core/primitives/host/api';
 import type { HostDependencySnapshot } from '@emdash/core/services/host-dependencies/node';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { and, eq, isNull } from 'drizzle-orm';
@@ -11,14 +6,13 @@ import { z } from 'zod';
 import { listPlugins } from '@core/features/agents/api/node/plugin-registry';
 import { workspaceRegistryTable } from '@core/features/workspaces/api/node/registry';
 import type { AppDb } from '@core/services/app-db/node/db';
-import { projects, sshConnections, tasks } from '@core/services/app-db/node/schema';
+import { projects, tasks } from '@core/services/app-db/node/schema';
 import type { HostAvailabilityState } from '@core/services/hosts/api/availability';
 import type { McpSessionScope } from '../../../api/node/mcp-server';
-import type { EmdashMcpSettings } from '../../../api/settings';
 
 export type CapabilitiesToolDeps = Readonly<{
   db: AppDb;
-  getSettings: () => Promise<EmdashMcpSettings>;
+
   getHostAvailability?: (host: HostRef) => HostAvailabilityState;
   getDependencySnapshot?: (host: HostRef) => Promise<HostDependencySnapshot | undefined>;
 }>;
@@ -40,7 +34,7 @@ export function registerCapabilitiesTool(
     {
       title: 'Emdash Capabilities',
       description:
-        'Return the current caller context (project, task, conversation, host, branch, worktree, nesting depth), connected hosts, and available ACP agent providers.',
+        'Return the current caller context (project, task, conversation, host, branch, worktree), caller host, and available ACP agent providers.',
       inputSchema: capabilitiesInputSchema,
       annotations: {
         readOnlyHint: true,
@@ -69,39 +63,17 @@ export async function buildCapabilitiesPayload(
   deps: CapabilitiesToolDeps,
   options: { includeUnavailableProviders?: boolean } = {}
 ) {
-  const [settings, callerDetails, remoteConnections, dependencySnapshot] = await Promise.all([
-    deps.getSettings(),
+  const [callerDetails, dependencySnapshot] = await Promise.all([
     loadCallerDetails(deps.db, caller),
-    deps.db
-      .select({
-        id: sshConnections.id,
-        name: sshConnections.name,
-        host: sshConnections.host,
-      })
-      .from(sshConnections),
     deps.getDependencySnapshot?.(caller.hostRef).catch(() => undefined),
   ]);
 
-  const localState = deps.getHostAvailability?.(LOCAL_HOST_REF) ?? { kind: 'ready' as const };
   const hosts = [
     {
-      hostRef: formatHostRef(LOCAL_HOST_REF),
-      type: 'local' as const,
-      name: 'Local',
-      availability: localState.kind,
+      hostRef: formatHostRef(caller.hostRef),
+      type: caller.hostRef.type,
+      availability: deps.getHostAvailability?.(caller.hostRef)?.kind ?? 'ready',
     },
-    ...remoteConnections.map((conn) => {
-      const ref = hostRef('remote', conn.id);
-      const state = deps.getHostAvailability?.(ref);
-      return {
-        hostRef: formatHostRef(ref),
-        type: 'remote' as const,
-        connectionId: conn.id,
-        name: conn.name,
-        host: conn.host,
-        availability: state?.kind ?? 'unavailable',
-      };
-    }),
   ];
 
   const includeUnavailable = options.includeUnavailableProviders ?? false;
@@ -114,7 +86,7 @@ export async function buildCapabilitiesPayload(
         name: plugin.metadata.name,
         acpSupported: plugin.capabilities.acp.kind === 'supported',
         status,
-        installed: status === 'available',
+        installed: status === 'unknown' ? null : status === 'available',
         capabilities: {
           models: plugin.capabilities.models.kind === 'selectable',
           effort: plugin.capabilities.effort.kind === 'selectable',
@@ -125,7 +97,7 @@ export async function buildCapabilitiesPayload(
     })
     .filter((provider) => {
       if (!provider.acpSupported) return false;
-      if (includeUnavailable || !dependencySnapshot) return true;
+      if (includeUnavailable || provider.status === 'unknown') return true;
       return provider.installed;
     });
 
@@ -142,13 +114,6 @@ export async function buildCapabilitiesPayload(
       workspaceId: callerDetails.workspaceId,
       workspacePath: callerDetails.workspacePath,
       branch: callerDetails.branch,
-      depth: caller.depth ?? 0,
-      maxDepth: settings.maxDepth,
-    },
-    settings: {
-      enabled: settings.enabled,
-      allowCrossProject: settings.allowCrossProject,
-      maxDepth: settings.maxDepth,
     },
     hosts,
     providers,

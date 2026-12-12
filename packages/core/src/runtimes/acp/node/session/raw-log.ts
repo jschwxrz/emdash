@@ -93,6 +93,13 @@ export class RawAcpLog {
     let bytes: number;
     try {
       const json = JSON.stringify(event);
+      // A provider can echo a session header in a startup diagnostic. Keep the
+      // credential out of both retained raw events and exported snapshots.
+      if (json.includes('emdash_mcp_')) {
+        event = JSON.parse(
+          json.replace(/emdash_mcp_[A-Za-z0-9_-]{43}/g, '[REDACTED_MCP_CREDENTIAL]')
+        ) as RawAcpEvent;
+      }
       bytes = json === undefined ? 0 : Buffer.byteLength(json, 'utf8');
     } catch {
       bytes = 0;

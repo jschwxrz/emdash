@@ -84,6 +84,9 @@ export type AcpExtraClientCapabilities = Omit<
 >;
 
 export interface IAcpBehavior {
+  /** Opt in only when the adapter receives session MCP headers outside process arguments. */
+  supportsPrivateMcpHeaders?: boolean;
+
   /**
    * Pure description of how to spawn the agent adapter process.
    * The APP spawns it and retains the ChildProcess handle for graceful cleanup.

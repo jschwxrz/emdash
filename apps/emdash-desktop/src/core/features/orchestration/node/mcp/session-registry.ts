@@ -9,6 +9,7 @@ export type McpCredentialEntry = {
   readonly tokenHash: string;
   readonly scope: McpSessionScope;
   readonly createdAt: number;
+  pending: boolean;
   lastUsedAt: number;
 };
 
@@ -52,21 +53,25 @@ export class McpSessionRegistry {
 
   issue(scope: McpSessionScope): IssuedMcpCredential {
     const credentialId = crypto.randomUUID();
-    const token = crypto.randomBytes(32).toString('base64url');
+    const token = 'emdash_mcp_' + crypto.randomBytes(32).toString('base64url');
     const tokenHash = hashBearerToken(token);
     const now = this.clock();
 
     const entry: McpCredentialEntry = {
       credentialId,
       tokenHash,
-      scope: {
-        ...scope,
-        depth: scope.depth ?? 0,
-      },
+      scope,
+      pending: true,
       createdAt: now,
       lastUsedAt: now,
     };
 
+    // One candidate and one accepted activation at most. A failed replacement
+    // must not disrupt an already running session.
+    this.pruneExpired();
+    for (const id of this.byConversationId.get(scope.conversationId) ?? []) {
+      if (this.byCredentialId.get(id)?.pending) this.revokeCredential(id);
+    }
     this.byTokenHash.set(tokenHash, entry);
     this.byCredentialId.set(credentialId, entry);
 
@@ -87,7 +92,7 @@ export class McpSessionRegistry {
     if (!entry) return { ok: false, reason: 'unknown' };
 
     const now = this.clock();
-    if (now - entry.lastUsedAt > this.idleTtlMs) {
+    if (this.expired(entry, now)) {
       this.revokeCredential(entry.credentialId);
       return { ok: false, reason: 'expired' };
     }
@@ -100,14 +105,39 @@ export class McpSessionRegistry {
     return { ok: true, entry };
   }
 
-  touchConversation(conversationId: string): void {
-    const ids = this.byConversationId.get(conversationId);
-    if (!ids) return;
+  private expired(entry: McpCredentialEntry, now: number): boolean {
+    return (
+      now - entry.lastUsedAt >= this.idleTtlMs ||
+      (entry.pending && now - entry.createdAt >= 120_000)
+    );
+  }
+
+  pruneExpired(): void {
     const now = this.clock();
-    for (const credentialId of ids) {
-      const entry = this.byCredentialId.get(credentialId);
-      if (entry) entry.lastUsedAt = now;
+    for (const entry of this.byCredentialId.values()) {
+      if (this.expired(entry, now)) this.revokeCredential(entry.credentialId);
     }
+  }
+
+  accept(credentialId: string): void {
+    const entry = this.byCredentialId.get(credentialId);
+    if (!entry?.pending || !this.touch(credentialId)) return;
+    entry.pending = false;
+    for (const id of this.byConversationId.get(entry.scope.conversationId) ?? []) {
+      if (id !== credentialId) this.revokeCredential(id);
+    }
+  }
+
+  touch(credentialId: string): boolean {
+    const entry = this.byCredentialId.get(credentialId);
+    if (!entry) return false;
+    const now = this.clock();
+    if (this.expired(entry, now)) {
+      this.revokeCredential(credentialId);
+      return false;
+    }
+    entry.lastUsedAt = now;
+    return true;
   }
 
   revokeCredential(credentialId: string): boolean {

@@ -15,7 +15,6 @@ import { and, eq } from 'drizzle-orm';
 import { conversationRegistryTable as conversations } from '@core/features/conversations/api/node/registry';
 import { createConversationOperations } from '@core/features/conversations/node/controller';
 import type { CompensationRunner } from '@core/features/conversations/node/createConversation';
-import type { EmdashMcpServerHandle } from '@core/features/orchestration/api/node/mcp-server';
 import type { ProjectAttachmentError } from '@core/features/projects/api';
 import {
   requireAttachedProjectOrThrow,
@@ -86,10 +85,6 @@ export type CreateConversationsWireControllerOptions = Readonly<{
   withCompensation: CompensationRunner;
   hostIsReachable: (hostRef: SerializedHostRef) => boolean;
   transcriptCache?: Pick<TranscriptCacheService, 'getSnapshot' | 'saveSnapshot' | 'delete'>;
-  emdashMcp?: Pick<
-    EmdashMcpServerHandle,
-    'resolveSessionMcpServer' | 'touchConversation' | 'revokeConversation'
-  >;
 }>;
 
 export function createConversationsWireController(
@@ -111,9 +106,7 @@ export function createConversationsWireController(
         options.workspaceIdentity,
         options.db,
         options.getProviderEnv,
-        options.sessionLaunchContexts,
-        options.emdashMcp,
-        options.logger
+        options.sessionLaunchContexts
       ));
   // Conversations attached via the lightweight path (without resolving provider env /
   // task launch context) hydrate their full descriptor on demand before the first
@@ -223,7 +216,6 @@ export function createConversationsWireController(
       await conversationOperations.deleteConversation(projectId, taskId, conversationId);
       attachedWithoutEnv.delete(conversationId);
       options.transcriptCache?.delete(conversationId);
-      options.emdashMcp?.revokeConversation(conversationId);
     },
     hydrateConversation: ({ projectId, taskId, conversationId, initialSize }) =>
       withAttachedProject(options.projects, projectId, async () => {
@@ -254,7 +246,6 @@ export function createConversationsWireController(
       await conversationOperations.deleteHostConversation(conversationId);
       attachedWithoutEnv.delete(conversationId);
       options.transcriptCache?.delete(conversationId);
-      options.emdashMcp?.revokeConversation(conversationId);
     },
     events: conversationWireEvents,
     acp: {
@@ -385,7 +376,6 @@ export function createConversationsWireController(
       startSession: async ({ conversationId, mode }, meta) => {
         if (mode === 'fresh') {
           options.transcriptCache?.delete(conversationId);
-          options.emdashMcp?.revokeConversation(conversationId);
         }
         const runtimeTarget = await startTarget(conversationId);
         const input = runtimeTarget.acpInput;
@@ -433,13 +423,11 @@ export function createConversationsWireController(
       },
       terminate: (input, meta) => {
         attachedWithoutEnv.delete(input.conversationId);
-        options.emdashMcp?.revokeConversation(input.conversationId);
         return run(input.conversationId, (client) =>
           client.acp.terminate(input, callOptions(meta))
         );
       },
       sendPrompt: async (input, meta) => {
-        options.emdashMcp?.touchConversation(input.conversationId);
         if (attachedWithoutEnv.has(input.conversationId)) {
           const conversationId = input.conversationId;
           let hydration = pendingEnvHydration.get(conversationId);
@@ -643,9 +631,7 @@ async function resolveConversationStartTarget(
   workspaceIdentity: WorkspaceIdentityResolver,
   db: AppDb,
   getProviderEnv: ((providerId: string) => Promise<Record<string, string> | undefined>) | undefined,
-  sessionLaunchContexts: Pick<TaskSessionLaunchContextResolver, 'resolve'>,
-  emdashMcp?: Pick<EmdashMcpServerHandle, 'resolveSessionMcpServer'>,
-  logger?: Logger
+  sessionLaunchContexts: Pick<TaskSessionLaunchContextResolver, 'resolve'>
 ): Promise<ConversationRuntimeTarget> {
   const route = await resolveConversationRouteTarget(conversationId, workspaceIdentity, db);
   const acpConfig = route.config?.type === 'acp' ? route.config : undefined;
@@ -653,7 +639,7 @@ async function resolveConversationStartTarget(
   const initialQueue = acpConfig?.initialQueue?.length ? acpConfig.initialQueue : undefined;
   // Resolve the ACP agent environment in main from provider and project/task settings. The
   // renderer supplies only a conversation id and cannot inject spawn variables.
-  const [providerEnv, launchContext, sessionMcpServer] = await Promise.all([
+  const [providerEnv, launchContext] = await Promise.all([
     route.providerId && getProviderEnv ? getProviderEnv(route.providerId) : undefined,
     route.conversationType === 'acp' && route.workspacePath
       ? sessionLaunchContexts.resolve({
@@ -661,25 +647,6 @@ async function resolveConversationStartTarget(
           taskId: route.taskId,
           ...(route.workspaceId ? { workspaceId: route.workspaceId } : {}),
         })
-      : undefined,
-    route.conversationType === 'acp' && route.workspacePath && route.providerId && emdashMcp
-      ? emdashMcp
-          .resolveSessionMcpServer({
-            hostRef: route.host,
-            projectId: route.projectId,
-            taskId: route.taskId,
-            conversationId,
-            providerId: route.providerId,
-            workspaceId: route.workspaceId,
-            workspacePath: route.workspacePath,
-          })
-          .catch((error) => {
-            logger?.warn('Failed to resolve ephemeral Emdash MCP server for ACP session', {
-              conversationId,
-              error: error instanceof Error ? error.message : String(error),
-            });
-            return null;
-          })
       : undefined,
   ]);
   if (launchContext && !launchContext.success) {
@@ -699,7 +666,6 @@ async function resolveConversationStartTarget(
           options: acpConfig?.options,
           ...(initialQueue && { initialQueue }),
           ...(Object.keys(processEnv).length > 0 ? { env: processEnv } : {}),
-          ...(sessionMcpServer ? { sessionMcpServers: [sessionMcpServer] } : {}),
         }
       : undefined;
 

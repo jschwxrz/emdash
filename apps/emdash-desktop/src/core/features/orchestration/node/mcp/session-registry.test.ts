@@ -31,7 +31,6 @@ describe('McpSessionRegistry', () => {
     expect(resolved.entry.credentialId).toBe(issued.credentialId);
     expect(resolved.entry.tokenHash).toBe(hashBearerToken(issued.token));
     expect(resolved.entry.scope.conversationId).toBe('conv-1');
-    expect(resolved.entry.scope.depth).toBe(0);
   });
 
   it('rejects tokens presented from a different host (host-pinning)', () => {
@@ -53,13 +52,13 @@ describe('McpSessionRegistry', () => {
     expect(registry.resolve(remoteIssued.token, remoteHost).ok).toBe(true);
   });
 
-  it('enforces idle expiry and refreshes expiry on touchConversation', () => {
+  it('enforces idle expiry and refreshes expiry on touch', () => {
     let now = 10_000;
     const registry = new McpSessionRegistry({ idleTtlMs: 5_000, clock: () => now });
     const issued = registry.issue(makeScope());
 
     now += 4_000;
-    registry.touchConversation('conv-1');
+    registry.touch(issued.credentialId);
 
     now += 4_000;
     expect(registry.resolve(issued.token, LOCAL_HOST_REF).ok).toBe(true);
@@ -75,6 +74,7 @@ describe('McpSessionRegistry', () => {
   it('revokes all credentials for a conversation and on revokeAll', () => {
     const registry = new McpSessionRegistry();
     const first = registry.issue(makeScope({ conversationId: 'conv-1' }));
+    registry.accept(first.credentialId);
     const second = registry.issue(makeScope({ conversationId: 'conv-1' }));
     const other = registry.issue(makeScope({ conversationId: 'conv-2' }));
 
@@ -95,5 +95,30 @@ describe('McpSessionRegistry', () => {
       ok: false,
       reason: 'unknown',
     });
+  });
+  it('cannot revive an expired credential with prompt activity', () => {
+    let now = 0;
+    const registry = new McpSessionRegistry({ idleTtlMs: 100, clock: () => now });
+    const issued = registry.issue(makeScope());
+    registry.accept(issued.credentialId);
+    now = 101;
+    expect(registry.touch(issued.credentialId)).toBe(false);
+    expect(registry.resolve(issued.token, LOCAL_HOST_REF).ok).toBe(false);
+  });
+
+  it('rotates on acceptance only and ignores stale cleanup or abandoned starts', () => {
+    let now = 0;
+    const registry = new McpSessionRegistry({ clock: () => now });
+    const first = registry.issue(makeScope());
+    registry.accept(first.credentialId);
+    const failed = registry.issue(makeScope());
+    now += 121_000;
+    registry.accept(failed.credentialId);
+    expect(registry.resolve(first.token, LOCAL_HOST_REF).ok).toBe(true);
+    const next = registry.issue(makeScope());
+    registry.accept(next.credentialId);
+    expect(registry.resolve(first.token, LOCAL_HOST_REF).ok).toBe(false);
+    registry.revokeCredential(first.credentialId);
+    expect(registry.resolve(next.token, LOCAL_HOST_REF).ok).toBe(true);
   });
 });

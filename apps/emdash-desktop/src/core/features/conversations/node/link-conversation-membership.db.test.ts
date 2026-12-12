@@ -103,7 +103,9 @@ vi.mock('@core/features/conversations/api/browser/chat/shared-chat-context', () 
   getSharedChatContext: () => ({}),
 }));
 vi.mock('@core/features/conversations/api/browser/chat/chat-ui-runtime', () => ({
-  getChatUiRuntime: () => ({ createChatState: () => ({ dispose() {} }) }),
+  getChatUiRuntime: () => ({
+    createChatState: () => ({ transcript: { state: { displayTurns: [] } }, dispose() {} }),
+  }),
 }));
 vi.mock('@core/primitives/mementos/browser', async (importOriginal) => ({
   ...(await importOriginal<object>()),

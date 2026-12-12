@@ -4,7 +4,6 @@ import { toSerializedError } from '@emdash/shared';
 import { acquireResourceAsResult } from '@emdash/shared/concurrency';
 import type { Scope } from '@emdash/shared/concurrency';
 import { redactSecrets, type Logger } from '@emdash/shared/logger';
-import type { McpServerRegistration } from '#primitives/mcp/api';
 import type { AcpStartError, ConversationNotFoundError } from '#runtimes/acp/api';
 import { acpErr } from '#runtimes/acp/api';
 import { acceptsProviderValue } from '#runtimes/acp/api/models/config';
@@ -20,11 +19,7 @@ import { isSessionNotFound } from '#runtimes/acp/node/session/session-not-found'
 import type { IAcpBehavior } from '#services/agent-plugins/api/plugins';
 import type { ConversationHandle } from './conversation-handle';
 import type { ConnectionLeaseState, SessionRecord } from './conversation-types';
-import {
-  mergeMcpRegistrations,
-  registrationsToAcpMcpServers,
-  summarizeAcpMcpServers,
-} from './mcp-servers';
+import { registrationsToAcpMcpServers, summarizeAcpMcpServers } from './mcp-servers';
 import { routeOwnerId, type PendingNewSession, type SessionRouter } from './session-router';
 import type { AcpRuntimeDeps, AcpStartInput } from './types';
 
@@ -54,7 +49,10 @@ export class SessionMaterializer {
   private readonly handshakeTails = new Map<string, Promise<void>>();
 
   constructor(
-    private readonly deps: Pick<AcpRuntimeDeps, 'agentHost' | 'resolveAttachment'> & {
+    private readonly deps: Pick<
+      AcpRuntimeDeps,
+      'agentHost' | 'resolveAttachment' | 'activationMcp'
+    > & {
       logger: Logger;
     },
     private readonly connections: AcpConnectionSource,
@@ -93,7 +91,16 @@ export class SessionMaterializer {
     }
 
     const connection = acquired.value;
-    const mcpServers = await this.resolveSessionMcpServers(input, connection);
+    const configured = await this.resolveSessionMcpServers(input);
+    const mcpServers = registrationsToAcpMcpServers(configured, connection.mcpCapabilities);
+    const collision = configured.some((server) => server.name === 'emdash');
+    if (collision) this.deps.logger.debug('Preserving configured emdash MCP registration');
+    const mcpCredentialId = collision
+      ? undefined
+      : await this.addActivationServer(input, connection, binding.behavior, mcpServers, scope);
+    if (!this.callbacks.isCurrent(entry, epoch) || signal.aborted) {
+      return acpErr.conversationNotFound(entry.conversationId);
+    }
     const mcpServerSummary = summarizeAcpMcpServers(mcpServers);
     const processOwner = routeOwnerId(connection.key, connection.generation);
     let record: SessionRecord | null = null;
@@ -164,7 +171,7 @@ export class SessionMaterializer {
             conversationId: input.conversationId,
             sessionId: input.sessionId,
             operation: 'loadSession',
-            error: toSerializedError(error),
+            error: safeActivationError(error),
             ...providerErrorDetails(error),
           });
           if (isSessionNotFound(error, input.sessionId, binding.behavior.isSessionNotFound)) {
@@ -201,7 +208,7 @@ export class SessionMaterializer {
             return acpErr.conversationNotFound(entry.conversationId);
           }
           if (isAuthRequiredError(error)) throw error;
-          return acpErr.newSessionFailed(toSerializedError(error));
+          return acpErr.newSessionFailed(safeActivationError(error));
         }
         if (!this.callbacks.isCurrent(entry, epoch)) {
           pending.end();
@@ -247,12 +254,13 @@ export class SessionMaterializer {
           'The agent gave this conversation the session of one of its subagents.'
         );
       }
+      record.mcpCredentialId = mcpCredentialId;
       record.mcpServers = mcpServerSummary;
       record.resumeOutcome = resumeOutcome;
       return { success: true, data: { record, unstarted } };
     } catch (error) {
-      if (isAuthRequiredError(error)) return acpErr.authRequired(toSerializedError(error));
-      return acpErr.initializeFailed(toSerializedError(error));
+      if (isAuthRequiredError(error)) return acpErr.authRequired(safeActivationError(error));
+      return acpErr.initializeFailed(safeActivationError(error));
     }
   }
 
@@ -409,11 +417,43 @@ export class SessionMaterializer {
     } while (entry.desiredRevision !== revision);
   }
 
-  private async resolveSessionMcpServers(
-    { providerId, env, sessionMcpServers }: AcpStartInput,
-    connection: AcpConnectionEntry
-  ) {
-    let configured: McpServerRegistration[] = [];
+  // Acquire only when a provider session is actually being built. An attach, a
+  // rejected fresh start or a redundant resume must never rotate a live token.
+  private async addActivationServer(
+    { conversationId, providerId, cwd }: AcpStartInput,
+    connection: AcpConnectionEntry,
+    behavior: IAcpBehavior,
+    servers: NewSessionRequest['mcpServers'],
+    scope: Scope
+  ): Promise<string | undefined> {
+    const source = this.deps.activationMcp;
+    if (!source || !connection.mcpCapabilities.http || !behavior.supportsPrivateMcpHeaders) return;
+    try {
+      const registration = await source.acquire(
+        { conversationId, providerId, cwd },
+        { timeoutMs: 3000 }
+      );
+      if (!registration) return;
+      const { credentialId } = registration;
+      scope.add(() =>
+        source.release({ credentialId }).catch(() => {
+          this.deps.logger.warn('Failed to release ACP activation credential', { conversationId });
+        })
+      );
+      servers.push({
+        name: 'emdash',
+        type: 'http',
+        url: registration.url,
+        headers: [{ name: 'Authorization', value: registration.authorization }],
+      });
+      return credentialId;
+    } catch {
+      this.deps.logger.warn('Built-in MCP unavailable for this activation', { conversationId });
+      return;
+    }
+  }
+
+  private async resolveSessionMcpServers({ providerId, env }: AcpStartInput) {
     try {
       const result = await this.deps.agentHost.readMcpServers(providerId, env);
       if (!result.success) {
@@ -421,34 +461,16 @@ export class SessionMaterializer {
           providerId,
           error: 'message' in result.error ? result.error.message : result.error.type,
         });
-      } else {
-        configured = result.data;
+        return [];
       }
+      return result.data;
     } catch (error) {
       this.deps.logger.warn('SessionMaterializer: failed to read MCP servers for session', {
         providerId,
         error: error instanceof Error ? error.message : String(error),
       });
+      return [];
     }
-
-    const merged = mergeMcpRegistrations(configured, sessionMcpServers);
-    const resolved = registrationsToAcpMcpServers(merged, connection.mcpCapabilities);
-    if (sessionMcpServers?.length) {
-      const resolvedNames = new Set(resolved.map((server) => server.name));
-      for (const ephemeral of sessionMcpServers) {
-        if (ephemeral.enabled !== false && !resolvedNames.has(ephemeral.name)) {
-          this.deps.logger.debug(
-            'SessionMaterializer: skipped ephemeral MCP server unsupported by provider capabilities',
-            {
-              providerId,
-              serverName: ephemeral.name,
-              mcpCapabilities: connection.mcpCapabilities,
-            }
-          );
-        }
-      }
-    }
-    return resolved;
   }
 
   private buildNewSessionRequest(
@@ -488,7 +510,7 @@ function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
  * invalid), as a failed new session does.
  */
 function restoreFailedMessage(error: unknown): string {
-  const detail = redactSecrets(toSerializedError(error).message.trim()).slice(0, 2_000);
+  const detail = safeActivationError(error).message.trim().slice(0, 2_000);
   const preserved = 'Could not restore this conversation. Its saved session has been preserved.';
   return detail ? `${preserved} ${detail} Retry loading it.` : `${preserved} Retry loading it.`;
 }
@@ -509,4 +531,9 @@ function providerErrorDetails(error: unknown): { code?: number; providerMessage?
     ...(code !== undefined && { code }),
     ...(message !== undefined && { providerMessage: redactSecrets(message).slice(0, 2_000) }),
   };
+}
+
+function safeActivationError(error: unknown) {
+  const serialized = toSerializedError(error);
+  return { name: redactSecrets(serialized.name), message: redactSecrets(serialized.message) };
 }

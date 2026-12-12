@@ -148,6 +148,7 @@ export const plugin = definePlugin(
 export const provider = registerPluginBehavior(plugin, {
   usageLimits: { probe: probeCodexUsage },
   acp: {
+    supportsPrivateMcpHeaders: true,
     buildSpawn: (ctx) => ({
       command: process.execPath,
       args: [resolveAdapterAsset(codexAdapter)],

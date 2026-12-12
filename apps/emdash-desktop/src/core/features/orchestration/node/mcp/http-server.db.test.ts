@@ -1,5 +1,8 @@
 import { formatHostRef, hostRef, LOCAL_HOST_REF } from '@emdash/core/primitives/host/api';
+import { activationMcpContract } from '@emdash/core/runtimes/acp/api';
 import type { HostDependencySnapshot } from '@emdash/core/services/host-dependencies/node';
+import { deferred } from '@emdash/shared/testing';
+import { createTestWire } from '@emdash/wire/testing';
 import { openFixture } from '@tooling/utils/db';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createConversationRegistry } from '@core/features/conversations/api/node/registry';
@@ -10,28 +13,30 @@ describe('EmdashMcpServer', () => {
   let fixture: Awaited<ReturnType<typeof openFixture>>;
   let server: EmdashMcpServer;
   let settings: EmdashMcpSettings;
+  const probe = vi.fn<() => Promise<HostDependencySnapshot | undefined>>();
   let dependencySnapshot: HostDependencySnapshot | undefined;
 
   beforeEach(async () => {
     fixture = await openFixture('empty');
-    settings = { ...DEFAULT_EMDASH_MCP_SETTINGS };
+    settings = { enabled: true };
     dependencySnapshot = {
       dependencies: {
-        claude: {
-          status: 'available',
-          candidates: [],
-          installOptions: [],
-          definition: { id: 'claude', category: 'agent' },
-        },
         codex: {
-          status: 'missing',
+          status: 'available',
           candidates: [],
           installOptions: [],
           definition: { id: 'codex', category: 'agent' },
         },
+        claude: {
+          status: 'missing',
+          candidates: [],
+          installOptions: [],
+          definition: { id: 'claude', category: 'agent' },
+        },
       },
     } as unknown as HostDependencySnapshot;
 
+    probe.mockReset().mockImplementation(async () => dependencySnapshot);
     server = new EmdashMcpServer({
       db: fixture.db,
       logger: {
@@ -46,7 +51,7 @@ describe('EmdashMcpServer', () => {
         host.type === 'local'
           ? { kind: 'ready', generation: 1 }
           : { kind: 'unavailable', recovery: 'eligible' },
-      getDependencySnapshot: async () => dependencySnapshot,
+      getDependencySnapshot: probe,
     });
   });
 
@@ -83,7 +88,7 @@ describe('EmdashMcpServer', () => {
       projectId,
       taskId,
       title: `Conversation ${suffix}`,
-      provider: 'claude',
+      provider: 'codex',
       type: 'acp',
       location: 'local',
       sshConnectionId: null,
@@ -91,6 +96,127 @@ describe('EmdashMcpServer', () => {
 
     return { projectId, workspaceId, taskId, conversationId };
   }
+
+  async function register(suffix = '1') {
+    const seeded = seedLiveConversation(suffix);
+    const wire = createTestWire(activationMcpContract, server.controller);
+    try {
+      const input = {
+        conversationId: seeded.conversationId,
+        providerId: 'codex',
+        cwd: '/tmp/worktrees/task-' + suffix,
+      };
+      const reg = await wire.client.acquire(input);
+      if (!reg) throw new Error('Expected activation credential');
+      await wire.client.accept({ credentialId: reg.credentialId });
+      return { reg, seeded, input };
+    } finally {
+      await wire.dispose();
+    }
+  }
+
+  it('defaults to opt-in and rejects mismatched launches before opening a listener', async () => {
+    const { conversationId } = seedLiveConversation();
+    const input = { conversationId, providerId: 'codex', cwd: '/tmp/worktrees/task-1' };
+    settings = DEFAULT_EMDASH_MCP_SETTINGS;
+    expect(await server.acquire(input)).toBeNull();
+    settings = { enabled: true };
+    expect(await server.acquire({ ...input, cwd: '/another' })).toBeNull();
+    expect(await server.acquire({ ...input, providerId: 'other' })).toBeNull();
+    expect(server.url).toBeNull();
+  });
+
+  it('rejects expired activations after a settings or worker reset', async () => {
+    const { reg } = await register();
+    server.revokeAll();
+    const response = await fetch(reg.url, {
+      method: 'POST',
+      headers: { Authorization: reg.authorization },
+    });
+    expect(response.status).toBe(401);
+  });
+
+  it('rejects a credential if the workspace identity changes', async () => {
+    const { reg, seeded } = await register();
+    fixture.sqlite
+      .prepare('UPDATE workspaces SET path = ? WHERE id = ?')
+      .run('/tmp/moved', seeded.workspaceId);
+    const response = await fetch(reg.url, {
+      method: 'POST',
+      headers: { Authorization: reg.authorization },
+    });
+    expect(response.status).toBe(401);
+  });
+
+  it('reports unknown availability while the local probe is incomplete', async () => {
+    const { reg } = await register();
+    dependencySnapshot = { ...dependencySnapshot!, dependencies: {} };
+    const response = await fetch(capabilitiesRequest(reg));
+    const result = (await response.json()) as { result: { content: { text: string }[] } };
+    expect(JSON.parse(result.result.content[0]!.text).providers).toContainEqual(
+      expect.objectContaining({ id: 'codex', status: 'unknown' })
+    );
+  });
+
+  function capabilitiesRequest(reg: { url: string; authorization: string }) {
+    return new Request(reg.url, {
+      method: 'POST',
+      headers: { Authorization: reg.authorization, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'emdash_capabilities', arguments: {} },
+      }),
+    });
+  }
+
+  it('stops waiting when the caller disconnects during discovery', async () => {
+    const { reg } = await register();
+    const started = deferred();
+    const pending = deferred<HostDependencySnapshot | undefined>();
+    probe.mockImplementationOnce(() => {
+      started.resolve();
+      return pending.promise;
+    });
+    const controller = new AbortController();
+    const result = server.handleMcpRequest(capabilitiesRequest(reg), {
+      sourceHostRef: LOCAL_HOST_REF,
+      signal: controller.signal,
+    });
+    try {
+      await started.promise;
+      controller.abort();
+      await expect(result).rejects.toMatchObject({ name: 'AbortError' });
+    } finally {
+      pending.resolve(undefined);
+    }
+  });
+
+  it('bounds the discovery response before returning it to a caller', async () => {
+    const { reg, seeded } = await register();
+    fixture.sqlite
+      .prepare('UPDATE tasks SET name = ? WHERE id = ?')
+      .run('x'.repeat(1024 * 1024), seeded.taskId);
+    const response = await fetch(capabilitiesRequest(reg));
+    expect(response.status).toBe(500);
+    expect(await response.text()).toContain('Response exceeds maximum size');
+  });
+
+  it('bounds HTTP bodies and checks auth before reading them', async () => {
+    const { reg } = await register();
+    const body = 'a'.repeat(4 * 1024 * 1024 + 1);
+    const response = await server.handleMcpRequest(new Request(reg.url, { method: 'POST', body }), {
+      sourceHostRef: LOCAL_HOST_REF,
+    });
+    expect(response.status).toBe(401);
+    const large = await fetch(reg.url, {
+      method: 'POST',
+      headers: { Authorization: reg.authorization },
+      body,
+    });
+    expect(large.status).toBe(413);
+  });
 
   it('rejects requests carrying an Origin header before authentication', async () => {
     const endpoint = await server.ensureStarted();
@@ -134,28 +260,20 @@ describe('EmdashMcpServer', () => {
   });
 
   it('serves initialize, tools/list, emdash_capabilities, and DELETE over loopback HTTP', async () => {
-    const seeded = seedLiveConversation();
-    const reg = await server.resolveSessionMcpServer({
-      hostRef: LOCAL_HOST_REF,
-      projectId: seeded.projectId,
-      taskId: seeded.taskId,
-      conversationId: seeded.conversationId,
-      providerId: 'claude',
-      workspaceId: seeded.workspaceId,
-      workspacePath: '/tmp/worktrees/task-1',
-    });
-
-    expect(reg).not.toBeNull();
-    expect(reg?.name).toBe('emdash');
-    expect(reg?.transport).toBe('http');
-    expect(reg?.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/mcp$/);
-    const authHeader = reg?.headers?.Authorization;
+    fixture.sqlite
+      .prepare(
+        "INSERT INTO ssh_connections (id, name, host, username) VALUES ('private-id', 'private-name', 'private-host', 'owner')"
+      )
+      .run();
+    const { reg, seeded } = await register();
+    expect(reg.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/mcp$/);
+    const authHeader = reg.authorization;
     expect(authHeader).toMatch(/^Bearer /);
 
-    const initRes = await fetch(reg!.url!, {
+    const initRes = await fetch(reg.url, {
       method: 'POST',
       headers: {
-        Authorization: authHeader!,
+        Authorization: authHeader,
         'Content-Type': 'application/json',
         Accept: 'application/json',
       },
@@ -176,10 +294,10 @@ describe('EmdashMcpServer', () => {
     };
     expect(initJson.result.serverInfo).toEqual({ name: 'emdash', version: '1.2.19-test' });
 
-    const listRes = await fetch(reg!.url!, {
+    const listRes = await fetch(reg.url, {
       method: 'POST',
       headers: {
-        Authorization: authHeader!,
+        Authorization: authHeader,
         'Content-Type': 'application/json',
         Accept: 'application/json, text/event-stream',
       },
@@ -196,10 +314,10 @@ describe('EmdashMcpServer', () => {
     };
     expect(listJson.result.tools.map((tool) => tool.name)).toEqual(['emdash_capabilities']);
 
-    const callRes = await fetch(reg!.url!, {
+    const callRes = await fetch(reg.url, {
       method: 'POST',
       headers: {
-        Authorization: authHeader!,
+        Authorization: authHeader,
         'Content-Type': 'application/json',
         Accept: 'application/json, text/event-stream',
       },
@@ -219,9 +337,9 @@ describe('EmdashMcpServer', () => {
     };
     const payload = JSON.parse(callJson.result.content[0]!.text) as {
       caller: Record<string, unknown>;
-      settings: EmdashMcpSettings;
+
       hosts: Array<{ hostRef: string; availability: string }>;
-      providers: Array<{ id: string; installed: boolean }>;
+      providers: Array<{ id: string; installed: boolean | null }>;
     };
     expect(payload.caller).toMatchObject({
       projectId: seeded.projectId,
@@ -229,45 +347,37 @@ describe('EmdashMcpServer', () => {
       taskId: seeded.taskId,
       taskName: 'Task 1',
       conversationId: seeded.conversationId,
-      providerId: 'claude',
+      providerId: 'codex',
       hostRef: formatHostRef(LOCAL_HOST_REF),
       workspacePath: '/tmp/worktrees/task-1',
       branch: 'feat/task-1',
-      depth: 0,
-      maxDepth: 1,
     });
-    expect(payload.settings).toEqual(DEFAULT_EMDASH_MCP_SETTINGS);
+    expect(payload.hosts).toHaveLength(1);
+    expect(JSON.stringify(payload)).not.toContain('private-');
     expect(payload.hosts[0]).toMatchObject({
       hostRef: formatHostRef(LOCAL_HOST_REF),
       availability: 'ready',
     });
-    expect(payload.providers.map((provider) => provider.id)).toEqual(['claude']);
+    expect(
+      payload.providers.filter((provider) => provider.installed).map((provider) => provider.id)
+    ).toEqual(['codex']);
 
-    const deleteRes = await fetch(reg!.url!, {
+    const deleteRes = await fetch(reg.url, {
       method: 'DELETE',
       headers: {
-        Authorization: authHeader!,
+        Authorization: authHeader,
       },
     });
     expect(deleteRes.status).toBe(200);
   });
 
   it('enforces host pinning on handleMcpRequest, settings disablement, and archived task revocation', async () => {
-    const seeded = seedLiveConversation('2');
-    const reg = await server.resolveSessionMcpServer({
-      hostRef: LOCAL_HOST_REF,
-      projectId: seeded.projectId,
-      taskId: seeded.taskId,
-      conversationId: seeded.conversationId,
-      providerId: 'claude',
-      workspaceId: seeded.workspaceId,
-      workspacePath: '/tmp/worktrees/task-2',
-    });
-    const authHeader = reg!.headers!.Authorization!;
+    const { reg, input, seeded } = await register('2');
+    const authHeader = reg.authorization;
 
     // Presenting a local token via a remote sourceHostRef fails closed with 401.
     const wrongHostResponse = await server.handleMcpRequest(
-      new Request(reg!.url!, {
+      new Request(reg.url, {
         method: 'POST',
         headers: {
           Authorization: authHeader,
@@ -281,7 +391,7 @@ describe('EmdashMcpServer', () => {
 
     // Disabling the built-in MCP server returns 503 and prevents new session injection.
     settings = { ...settings, enabled: false };
-    const disabledRes = await fetch(reg!.url!, {
+    const disabledRes = await fetch(reg.url, {
       method: 'POST',
       headers: {
         Authorization: authHeader,
@@ -290,26 +400,18 @@ describe('EmdashMcpServer', () => {
       body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
     });
     expect(disabledRes.status).toBe(503);
-    expect(
-      await server.resolveSessionMcpServer({
-        hostRef: LOCAL_HOST_REF,
-        projectId: seeded.projectId,
-        taskId: seeded.taskId,
-        conversationId: seeded.conversationId,
-        providerId: 'claude',
-      })
-    ).toBeNull();
-
-    // Re-enabling works until the task is archived, after which auth fails closed with 401.
-    settings = { ...settings, enabled: true };
+    expect(await server.acquire(input)).toBeNull();
+    settings = { enabled: true };
+    const next = await server.acquire(input);
+    if (!next) throw new Error('Expected new registration');
     fixture.sqlite
       .prepare(`UPDATE tasks SET archived_at = CURRENT_TIMESTAMP WHERE id = ?`)
       .run(seeded.taskId);
 
-    const archivedRes = await fetch(reg!.url!, {
+    const archivedRes = await fetch(next.url, {
       method: 'POST',
       headers: {
-        Authorization: authHeader,
+        Authorization: next.authorization,
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/list', params: {} }),

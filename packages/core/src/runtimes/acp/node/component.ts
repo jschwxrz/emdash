@@ -3,7 +3,7 @@ import type { Logger } from '@emdash/shared/logger';
 import type { PluginRegistry } from '@emdash/shared/plugins';
 import { defineWireComponent, requireContract } from '@emdash/wire/worker';
 import { z } from 'zod';
-import { acpApiContract } from '#runtimes/acp/api';
+import { acpApiContract, activationMcpContract } from '#runtimes/acp/api';
 import { createAcpController } from '#runtimes/acp/node/api/controller';
 import { ChildAcpProcessHost } from '#runtimes/acp/node/node/child-process-host';
 import { AcpRuntime } from '#runtimes/acp/node/runtime/runtime';
@@ -48,6 +48,7 @@ export function createAcpComponent(options: CreateAcpComponentOptions) {
     requirements: {
       hostDependencies: requireContract(hostDependencyResolverContract),
       conversations: requireContract(conversationReportsContract),
+      activationMcp: requireContract(activationMcpContract),
       attachments: requireContract(conversationAttachmentsContract),
       userEnv: requireContract(userShellEnvContract),
     },
@@ -75,6 +76,7 @@ export function createAcpComponent(options: CreateAcpComponentOptions) {
       });
       const acp = new AcpRuntime({
         agentHost,
+        activationMcp: dependencies.activationMcp,
         host: childHost,
         resolveAttachment: async (conversationId, attachment) => {
           const stored = await dependencies.attachments.attachments.download({

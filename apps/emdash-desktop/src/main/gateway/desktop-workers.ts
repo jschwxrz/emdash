@@ -62,6 +62,7 @@ import { createUserShellEnvController } from '@emdash/core/services/shell-env/no
 import { pluginRegistry } from '@emdash/plugins/agents';
 import type { Unsubscribe } from '@emdash/shared';
 import type { Scope } from '@emdash/shared/concurrency';
+import type { Controller } from '@emdash/wire/rpc';
 import { queuedClient, type ContractClient } from '@emdash/wire/rpc';
 import {
   createVitalsCollectingSpawner,
@@ -172,6 +173,7 @@ export type DesktopWorkersHandle = {
 };
 
 export type StartDesktopWorkersDeps = {
+  readonly activationMcp?: Controller;
   readonly scope: Scope;
   getFilesSettings(): Promise<{ watcherExclude: string[] }>;
 };
@@ -268,6 +270,7 @@ function startDesktopWorkersWithHost(
   const acpStart = conversationsReady.then(async (conversations) => {
     const worker = host.create(
       ...acpWorkerSpec({
+        activationMcp: deps.activationMcp,
         pluginRegistry,
         logger: log,
         executable: desktopWorkerPath('acp'),

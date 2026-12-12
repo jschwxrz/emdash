@@ -1,4 +1,11 @@
-import { defineContract, fallible, liveLog, liveModel, liveState } from '@emdash/wire/rpc';
+import {
+  defineContract,
+  procedure,
+  fallible,
+  liveLog,
+  liveModel,
+  liveState,
+} from '@emdash/wire/rpc';
 import { z } from 'zod';
 import { terminalStateSchema } from '#runtimes/acp/api/models';
 import { agentStateSchema } from '#runtimes/acp/api/models/agents';
@@ -157,3 +164,15 @@ export const acpApiContract = defineContract({
 });
 
 export type AcpApiContract = typeof acpApiContract;
+
+/** Private ACP worker dependency. Never part of the renderer or workspace contract. */
+const registrationKey = z.object({ credentialId: z.string().uuid() });
+export const activationMcpContract = defineContract({
+  acquire: procedure({
+    input: z.object({ conversationId: z.string(), providerId: z.string(), cwd: z.string() }),
+    output: registrationKey.extend({ url: z.string(), authorization: z.string() }).nullable(),
+  }),
+  accept: procedure({ input: registrationKey, output: z.void() }),
+  touch: procedure({ input: registrationKey, output: z.void() }),
+  release: procedure({ input: registrationKey, output: z.void() }),
+});

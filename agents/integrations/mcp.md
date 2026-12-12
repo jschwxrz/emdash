@@ -24,3 +24,17 @@
 - do not assume all providers support the same MCP transport types
 - keep canonical MCP data in shared types and adapt at the edges
 - if you add provider-specific MCP behavior, update both service and UI compatibility handling
+
+## Built-in Emdash server
+
+Settings → MCP enables local discovery for new Codex ACP activations. It defaults to off.
+The server listens on IPv4 loopback and exposes only `emdash_capabilities` for the
+current task and local host. Disabling it invalidates credentials immediately.
+The local ACP worker requests a registration over its private Wire dependency at
+materialization, including prompt-driven wakeups. It releases that registration with
+the activation scope. Raw credentials stay out of descriptors, saved intents and UI state.
+
+Only opt adapters into `supportsPrivateMcpHeaders` after verifying HTTP support and that
+the adapter sends session headers outside process arguments. Claude's current compatibility
+mode passes MCP configuration through CLI arguments and is excluded. A configured server
+named `emdash` takes precedence. Remote hosts do not receive a local registration.

@@ -1,27 +1,33 @@
 import http from 'node:http';
-import { isLocalHostRef, LOCAL_HOST_REF, type HostRef } from '@emdash/core/primitives/host/api';
-import type { SessionMcpServerRegistration } from '@emdash/core/primitives/mcp/api';
+import { LOCAL_HOST_REF, type HostRef } from '@emdash/core/primitives/host/api';
+import { activationMcpContract } from '@emdash/core/runtimes/acp/api';
 import type { HostDependencySnapshot } from '@emdash/core/services/host-dependencies/node';
 import type { Logger } from '@emdash/shared/logger';
+import { abortableWait } from '@emdash/shared/scheduling';
+import { createController } from '@emdash/wire/rpc';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import { and, eq, isNull } from 'drizzle-orm';
 import { conversationRegistryTable } from '@core/features/conversations/api/node/registry';
+import {
+  liveWorkspaces,
+  workspaceRegistryTable,
+} from '@core/features/workspaces/api/node/registry';
 import type { AppDb } from '@core/services/app-db/node/db';
 import { projects, tasks } from '@core/services/app-db/node/schema';
 import type { HostAvailabilityState } from '@core/services/hosts/api/availability';
 import {
   EMDASH_MCP_HTTP_PATH,
   EMDASH_MCP_SERVER_NAME,
-  type EmdashMcpServerHandle,
   type McpRequestContext,
   type McpSessionScope,
 } from '../../api/node/mcp-server';
 import type { EmdashMcpSettings } from '../../api/settings';
-import { McpSessionRegistry } from './session-registry';
+import { McpSessionRegistry, type McpCredentialEntry } from './session-registry';
 import { registerCapabilitiesTool } from './tools/capabilities';
 
 const MAX_REQUEST_BODY_BYTES = 4 * 1024 * 1024;
+const MAX_RESPONSE_BODY_BYTES = 1024 * 1024;
 const ALLOWED_METHODS = new Set(['POST', 'DELETE']);
 
 export type EmdashMcpServerDeps = Readonly<{
@@ -41,15 +47,31 @@ export type EmdashMcpServerDeps = Readonly<{
  * HTTP-agnostic `handleMcpRequest()` entrypoint so remote workspace-server relays can route
  * requests through the exact same auth, host-pinning, and tool execution pipeline.
  */
-export class EmdashMcpServer implements EmdashMcpServerHandle {
+export class EmdashMcpServer {
   private readonly registry: McpSessionRegistry;
   private server: http.Server | null = null;
   private port = 0;
   private starting: Promise<string> | null = null;
   private disposed = false;
+  private generation = 0;
+  private readonly sweep: ReturnType<typeof setInterval>;
+  private inFlight = 0;
+
+  readonly controller = createController(activationMcpContract, {
+    acquire: (input) => this.acquire(input),
+    accept: ({ credentialId }) => this.registry.accept(credentialId),
+    touch: ({ credentialId }) => {
+      this.registry.touch(credentialId);
+    },
+    release: ({ credentialId }) => {
+      this.registry.revokeCredential(credentialId);
+    },
+  });
 
   constructor(private readonly deps: EmdashMcpServerDeps) {
     this.registry = deps.registry ?? new McpSessionRegistry();
+    this.sweep = setInterval(() => this.registry.pruneExpired(), 60_000);
+    this.sweep.unref();
   }
 
   get url(): string | null {
@@ -69,10 +91,18 @@ export class EmdashMcpServer implements EmdashMcpServerHandle {
     const server = http.createServer((req, res) => {
       void this.handleNodeHttpRequest(req, res);
     });
+    server.requestTimeout = 30_000;
+    server.headersTimeout = 10_000;
+    server.maxConnections = 64;
     this.server = server;
 
     this.starting = new Promise<string>((resolve, reject) => {
       server.listen(0, '127.0.0.1', () => {
+        if (this.disposed || this.server !== server) {
+          server.close();
+          reject(new Error('Emdash MCP server stopped during startup'));
+          return;
+        }
         const addr = server.address();
         this.port = addr && typeof addr === 'object' ? addr.port : 0;
         const endpoint = `http://127.0.0.1:${this.port}${EMDASH_MCP_HTTP_PATH}`;
@@ -94,39 +124,33 @@ export class EmdashMcpServer implements EmdashMcpServerHandle {
     return this.starting;
   }
 
-  async resolveSessionMcpServer(
-    scope: McpSessionScope
-  ): Promise<SessionMcpServerRegistration | null> {
-    if (this.disposed) return null;
-    const settings = await this.deps.getSettings();
-    if (!settings.enabled) return null;
-    // Local ACP sessions connect to the loopback HTTP server; remote workspace-server
-    // relay URLs will be wired separately.
-    if (!isLocalHostRef(scope.hostRef)) return null;
-
-    const endpoint = await this.ensureStarted();
-    const issued = this.registry.issue(scope);
-    return {
-      name: EMDASH_MCP_SERVER_NAME,
-      transport: 'http',
-      type: 'http',
-      url: endpoint,
-      headers: {
-        Authorization: `Bearer ${issued.token}`,
-      },
-      enabled: true,
-    };
+  async acquire(input: { conversationId: string; providerId: string; cwd: string }) {
+    const generation = this.generation;
+    if (this.disposed || !(await this.deps.getSettings()).enabled) return null;
+    const scope = await this.localScope(input.conversationId);
+    if (!scope || scope.providerId !== input.providerId || scope.workspacePath !== input.cwd)
+      return null;
+    const url = await this.ensureStarted();
+    if (this.disposed || generation !== this.generation) return null;
+    const { credentialId, token } = this.registry.issue(scope);
+    return { credentialId, url, authorization: 'Bearer ' + token };
   }
 
-  touchConversation(conversationId: string): void {
-    this.registry.touchConversation(conversationId);
-  }
-
-  revokeConversation(conversationId: string): void {
-    this.registry.revokeByConversation(conversationId);
+  revokeAll(): void {
+    this.generation++;
+    this.registry.revokeAll();
   }
 
   async handleMcpRequest(request: Request, context: McpRequestContext): Promise<Response> {
+    const result = await this.authorize(request, context);
+    if (result instanceof Response) return result;
+    const signal = context.signal
+      ? AbortSignal.any([request.signal, context.signal])
+      : request.signal;
+    return this.serve(new Request(request, { signal }), result);
+  }
+
+  private async authorize(request: Request, context: McpRequestContext) {
     const pathname = parsePathname(request.url);
     if (pathname !== EMDASH_MCP_HTTP_PATH) {
       return jsonErrorResponse(404, -32000, 'Not Found');
@@ -145,7 +169,8 @@ export class EmdashMcpServer implements EmdashMcpServerHandle {
     }
 
     const settings = await this.deps.getSettings();
-    if (!settings.enabled) {
+    if (this.disposed || !settings.enabled) {
+      this.revokeAll();
       return jsonErrorResponse(503, -32000, 'Emdash MCP server is disabled');
     }
 
@@ -165,13 +190,26 @@ export class EmdashMcpServer implements EmdashMcpServerHandle {
       );
     }
 
-    const live = await this.isConversationLive(resolved.entry.scope);
-    if (!live) {
-      this.registry.revokeByConversation(resolved.entry.scope.conversationId);
+    return resolved.entry;
+  }
+
+  private async serve(request: Request, entry: McpCredentialEntry): Promise<Response> {
+    request.signal.throwIfAborted();
+    const { scope, credentialId } = entry;
+    const live = await this.localScope(scope.conversationId);
+    if (
+      !live ||
+      live.taskId !== scope.taskId ||
+      live.projectId !== scope.projectId ||
+      live.workspaceId !== scope.workspaceId ||
+      live.workspacePath !== scope.workspacePath ||
+      live.providerId !== scope.providerId ||
+      !this.registry.touch(credentialId)
+    ) {
+      this.registry.revokeCredential(credentialId);
       return unauthorizedResponse('Conversation is no longer active');
     }
-
-    const normalizedRequest = await normalizeAcceptHeader(request);
+    const normalizedRequest = normalizeAcceptHeader(request);
     const mcpServer = new McpServer(
       {
         name: EMDASH_MCP_SERVER_NAME,
@@ -183,9 +221,8 @@ export class EmdashMcpServer implements EmdashMcpServerHandle {
         },
       }
     );
-    registerCapabilitiesTool(mcpServer, resolved.entry.scope, {
+    registerCapabilitiesTool(mcpServer, entry.scope, {
       db: this.deps.db,
-      getSettings: this.deps.getSettings,
       getHostAvailability: this.deps.getHostAvailability,
       getDependencySnapshot: this.deps.getDependencySnapshot,
     });
@@ -197,8 +234,23 @@ export class EmdashMcpServer implements EmdashMcpServerHandle {
     });
 
     await mcpServer.connect(transport);
+    // The SDK's JSON transport waits for all handlers even if the caller disconnects.
     try {
-      return await transport.handleRequest(normalizedRequest);
+      const response = await abortableWait<Response>(
+        { signal: request.signal },
+        ({ resolve, reject }) => {
+          void transport.handleRequest(normalizedRequest).then(resolve, reject);
+        }
+      );
+      if (!this.registry.touch(credentialId)) return unauthorizedResponse('Session ended');
+      if (!response.body) return response;
+      // JSON responses are complete at this point. Bound the payload before sending it
+      // to either the loopback socket or an in-process caller.
+      const body = await response.arrayBuffer();
+      if (body.byteLength > MAX_RESPONSE_BODY_BYTES) {
+        return jsonErrorResponse(500, -32603, 'Response exceeds maximum size');
+      }
+      return new Response(body, response);
     } finally {
       await Promise.allSettled([transport.close(), mcpServer.close()]);
     }
@@ -206,7 +258,8 @@ export class EmdashMcpServer implements EmdashMcpServerHandle {
 
   async dispose(): Promise<void> {
     this.disposed = true;
-    this.registry.revokeAll();
+    clearInterval(this.sweep);
+    this.revokeAll();
     const server = this.server;
     this.server = null;
     this.port = 0;
@@ -217,10 +270,15 @@ export class EmdashMcpServer implements EmdashMcpServerHandle {
     });
   }
 
-  private async isConversationLive(scope: McpSessionScope): Promise<boolean> {
+  private async localScope(conversationId: string): Promise<McpSessionScope | null> {
     const [row] = await this.deps.db
       .select({
         conversationId: conversationRegistryTable.id,
+        projectId: tasks.projectId,
+        taskId: tasks.id,
+        providerId: conversationRegistryTable.provider,
+        workspaceId: workspaceRegistryTable.id,
+        workspacePath: workspaceRegistryTable.path,
       })
       .from(conversationRegistryTable)
       .innerJoin(
@@ -232,19 +290,34 @@ export class EmdashMcpServer implements EmdashMcpServerHandle {
           isNull(tasks.archivedAt)
         )
       )
+      .innerJoin(
+        workspaceRegistryTable,
+        and(
+          eq(workspaceRegistryTable.id, tasks.workspaceId),
+          eq(workspaceRegistryTable.location, 'local'),
+          isNull(workspaceRegistryTable.deletionTombstone),
+          liveWorkspaces()
+        )
+      )
       .innerJoin(projects, and(eq(projects.id, tasks.projectId), isNull(projects.deletedAt)))
       .where(
         and(
-          eq(conversationRegistryTable.id, scope.conversationId),
-          eq(conversationRegistryTable.projectId, scope.projectId),
-          eq(conversationRegistryTable.taskId, scope.taskId),
+          eq(conversationRegistryTable.id, conversationId),
+          eq(conversationRegistryTable.type, 'acp'),
+          eq(conversationRegistryTable.location, 'local'),
           isNull(conversationRegistryTable.deletionTombstone),
           isNull(conversationRegistryTable.untrackedAt)
         )
       )
       .limit(1);
 
-    return row !== undefined;
+    if (!row?.providerId || !row.workspacePath) return null;
+    return {
+      ...row,
+      hostRef: LOCAL_HOST_REF,
+      providerId: row.providerId,
+      workspacePath: row.workspacePath,
+    };
   }
 
   private async handleNodeHttpRequest(
@@ -253,19 +326,17 @@ export class EmdashMcpServer implements EmdashMcpServerHandle {
   ): Promise<void> {
     const abortController = new AbortController();
     const onAborted = () => abortController.abort();
-    req.once('aborted', onAborted);
+    if (this.inFlight >= 32) {
+      res.writeHead(503, { Connection: 'close' });
+      res.end();
+      return;
+    }
+    this.inFlight++;
+    const deadline = setTimeout(() => res.destroy(), 30_000);
+    deadline.unref();
+    res.once('close', onAborted);
 
     try {
-      const bodyResult = await readRequestBody(req, MAX_REQUEST_BODY_BYTES);
-      if (!bodyResult.ok) {
-        sendNodeJsonResponse(res, 413, {
-          jsonrpc: '2.0',
-          error: { code: -32000, message: 'Request body exceeds maximum size' },
-          id: null,
-        });
-        return;
-      }
-
       const headers = new Headers();
       for (const [key, value] of Object.entries(req.headers)) {
         if (value === undefined) continue;
@@ -278,37 +349,49 @@ export class EmdashMcpServer implements EmdashMcpServerHandle {
 
       const method = (req.method ?? 'GET').toUpperCase();
       const requestUrl = `http://127.0.0.1:${this.port}${req.url ?? '/'}`;
-      const webRequest = new Request(requestUrl, {
-        method,
-        headers,
-        body:
-          method === 'GET' || method === 'HEAD' || bodyResult.body.length === 0
-            ? undefined
-            : new Uint8Array(bodyResult.body),
-        signal: abortController.signal,
-      });
-
-      const webResponse = await this.handleMcpRequest(webRequest, {
+      const head = new Request(requestUrl, { method, headers, signal: abortController.signal });
+      const auth = await this.authorize(head, {
         sourceHostRef: LOCAL_HOST_REF,
         signal: abortController.signal,
       });
+      let webResponse: Response;
+      if (auth instanceof Response) {
+        res.setHeader('Connection', 'close');
+        webResponse = auth;
+      } else {
+        const bodyResult = await readRequestBody(req, MAX_REQUEST_BODY_BYTES);
+        if (!bodyResult.ok) {
+          // readRequestBody drains excess bytes without buffering them.
+          sendNodeJsonResponse(res, 413, {
+            jsonrpc: '2.0',
+            error: { code: -32000, message: 'Request body exceeds maximum size' },
+            id: null,
+          });
+          return;
+        }
 
+        const webRequest = new Request(head, {
+          body: bodyResult.body.length ? new Uint8Array(bodyResult.body) : undefined,
+        });
+        webResponse = await this.serve(webRequest, auth);
+      }
       const responseHeaders: Record<string, string> = {};
       webResponse.headers.forEach((value, key) => {
         responseHeaders[key] = value;
       });
       const responseBuffer = Buffer.from(await webResponse.arrayBuffer());
-      if (!res.writableEnded) {
+      if (!res.writableEnded && !res.destroyed) {
         res.writeHead(webResponse.status, responseHeaders);
         res.end(responseBuffer);
       }
     } catch (error) {
+      if (abortController.signal.aborted) return;
       // Never log Authorization headers or request bodies.
       this.deps.logger.warn('EmdashMcpServer: unhandled HTTP request error', {
         method: req.method,
-        error: error instanceof Error ? error.message : String(error),
+        error: error instanceof Error ? error.name : 'Unknown',
       });
-      if (!res.writableEnded) {
+      if (!res.writableEnded && !res.destroyed) {
         sendNodeJsonResponse(res, 500, {
           jsonrpc: '2.0',
           error: { code: -32603, message: 'Internal server error' },
@@ -316,7 +399,9 @@ export class EmdashMcpServer implements EmdashMcpServerHandle {
         });
       }
     } finally {
-      req.off('aborted', onAborted);
+      clearTimeout(deadline);
+      this.inFlight--;
+      res.off('close', onAborted);
     }
   }
 }
@@ -335,7 +420,7 @@ function parseBearerToken(header: string | null): string | null {
   return match?.[1] ?? null;
 }
 
-async function normalizeAcceptHeader(request: Request): Promise<Request> {
+function normalizeAcceptHeader(request: Request): Request {
   if (request.method.toUpperCase() !== 'POST') return request;
   const accept = request.headers.get('accept');
   if (accept?.includes('application/json') && accept.includes('text/event-stream')) {
@@ -350,13 +435,7 @@ async function normalizeAcceptHeader(request: Request): Promise<Request> {
         : accept
     : 'application/json, text/event-stream';
   headers.set('accept', nextAccept);
-  const body = await request.arrayBuffer();
-  return new Request(request.url, {
-    method: request.method,
-    headers,
-    body: body.byteLength > 0 ? new Uint8Array(body) : undefined,
-    signal: request.signal,
-  });
+  return new Request(request, { headers });
 }
 
 function unauthorizedResponse(message: string): Response {

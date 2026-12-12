@@ -43,7 +43,6 @@ import type { PromptLibraryService } from '@core/features/library/node/prompt-li
 import { createPromptLibraryWireController } from '@core/features/library/node/wire-controller';
 import { createMachinesWireController } from '@core/features/machines/node/wire-controller';
 import { createMcpWireController } from '@core/features/mcp/node/wire-controller';
-import type { EmdashMcpServerHandle } from '@core/features/orchestration/api/node/mcp-server';
 import type { PreviewServerAccessOperations } from '@core/features/preview-servers/node/preview-server-access-service';
 import { createPreviewServersWireController } from '@core/features/preview-servers/node/wire-controller';
 import type { ProjectAttachmentManager } from '@core/features/projects/api/node/project-attachment-manager';
@@ -141,7 +140,6 @@ export type DesktopControllerContext = {
   readonly github: Omit<Parameters<typeof createGithubWireController>[0], 'logger'>;
   readonly gitlabRepositories: GitLabRepositoryService;
   readonly gitCredentials: GitCredentialsService;
-  readonly emdashMcp?: EmdashMcpServerHandle;
   readonly getGitExecutable: (connectionId?: string) => string;
   readonly hostAvailability: HostAvailabilityService;
   readonly hostIsReachable: HostReachabilityProbe;
@@ -417,7 +415,6 @@ export const desktopNodeControllers = {
     create: ({
       compensation,
       db,
-      emdashMcp,
       terminalFileSources,
       hostIsReachable,
       logger,
@@ -433,7 +430,6 @@ export const desktopNodeControllers = {
       createConversationsWireController({
         terminalFileSources,
         db,
-        emdashMcp,
         logger,
         projects,
         getProviderEnv: async (providerId) => (await providerSettings.getItem(providerId))?.env,
