@@ -46,6 +46,57 @@ async function startTurn(
 }
 
 describe('AcpRuntime session manager', () => {
+  it('isolates resume model defaults by process and preserves explicit provider settings', async () => {
+    const h = makeAcpHarness();
+    const behavior = h.deps.agentHost.resolveAcp('claude')!.behavior;
+    behavior.resumeModelEnv = vi.fn((model) => ({ RESUME_MODEL: model }));
+    const spawn = vi.spyOn(h.fakeHost, 'spawn');
+    const rt = new AcpRuntime(h.deps);
+    async function resume(id: string, model: string, env?: Record<string, string>) {
+      const input = makeStartInput({ conversationId: id, sessionId: id, options: { model }, env });
+      expect(await rt.startSession(input, 'resume')).toMatchObject({ success: true });
+      expect(input.env).toEqual(env);
+    }
+    try {
+      await resume('one', 'a');
+      await resume('two', 'b');
+      await resume('three', 'a');
+      await resume('four', 'b', { RESUME_MODEL: 'explicit' });
+      expect(h.agent.loadSession).toHaveBeenCalledTimes(4);
+      expect(spawn.mock.calls.map(([spec]) => spec.env.RESUME_MODEL)).toEqual([
+        'a',
+        'b',
+        'explicit',
+      ]);
+      expect(rt.getSessionState('one').lifecycle).toBe('ready');
+      expect(rt.getSessionState('two').lifecycle).toBe('ready');
+    } finally {
+      await rt.dispose();
+    }
+  });
+
+  it('leaves fresh sessions and resumes without a saved model on the default process', async () => {
+    const h = makeAcpHarness();
+    const behavior = h.deps.agentHost.resolveAcp('claude')!.behavior;
+    behavior.resumeModelEnv = vi.fn((model) => ({ RESUME_MODEL: model }));
+    const rt = new AcpRuntime(h.deps);
+    try {
+      expect(
+        await rt.startSession(makeStartInput({ options: { model: 'a' } }), 'fresh')
+      ).toMatchObject({ success: true });
+      expect(
+        await rt.startSession(
+          makeStartInput({ conversationId: 'two', sessionId: 'saved' }),
+          'resume'
+        )
+      ).toMatchObject({ success: true });
+      expect(behavior.resumeModelEnv).not.toHaveBeenCalled();
+      expect(h.children).toHaveLength(1);
+    } finally {
+      await rt.dispose();
+    }
+  });
+
   it('publishes adapter startup diagnostics through MCP live state without starting a turn', async () => {
     const agent = new FakeAcpAgent();
     const h = makeAcpHarness({

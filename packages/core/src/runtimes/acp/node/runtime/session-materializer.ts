@@ -61,14 +61,24 @@ export class SessionMaterializer {
 
   async materialize(
     entry: ConversationHandle,
-    input: AcpStartInput,
+    descriptor: AcpStartInput,
     epoch: number,
     scope: Scope,
     signal: AbortSignal
   ): Promise<Result<MaterializedSession, MaterializationStartError>> {
-    const binding = this.deps.agentHost.resolveAcp(input.providerId);
-    if (!binding) return acpErr.providerUnsupported(input.providerId);
+    const binding = this.deps.agentHost.resolveAcp(descriptor.providerId);
+    if (!binding) return acpErr.providerUnsupported(descriptor.providerId);
 
+    // Keep the effective env on the activation for both pool lookup and liveness
+    // checks. Never carry adapter defaults back into the saved conversation.
+    const model = descriptor.options?.model;
+    const defaults =
+      descriptor.sessionId && typeof model === 'string' && model.trim()
+        ? binding.behavior.resumeModelEnv?.(model)
+        : undefined;
+    const input = defaults
+      ? { ...descriptor, env: { ...defaults, ...descriptor.env } }
+      : descriptor;
     const connectionKey: AcpConnectionKey = {
       providerId: input.providerId,
       cwd: input.cwd,

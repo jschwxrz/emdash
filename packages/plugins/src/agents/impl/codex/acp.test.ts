@@ -48,6 +48,14 @@ describe('codex acp behavior', () => {
   describe('buildSpawn', () => {
     const spawnCtx = { cwd: '/home/user/worktrees/task-1', env: {}, cli: '/usr/local/bin/codex' };
 
+    it('sets only the model in the adapter config for a saved session', () => {
+      const model = 'gpt-6-sol';
+      expect(acpBehavior().resumeModelEnv?.(model)).toEqual({
+        CODEX_CONFIG: JSON.stringify({ model }),
+      });
+      expect(acpBehavior().buildSpawn(spawnCtx).env).not.toHaveProperty('CODEX_CONFIG');
+    });
+
     it('passes CODEX_PATH from ctx.cli', () => {
       const result = acpBehavior().buildSpawn(spawnCtx);
       expect(result.env?.CODEX_PATH).toBe('/usr/local/bin/codex');

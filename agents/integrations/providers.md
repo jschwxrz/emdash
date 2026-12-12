@@ -154,6 +154,10 @@ you select an OrcaRouter model from the OpenCode model picker.
   compatible with the provider's ACP catalog and terminal model flag. Preserve saved IDs that are
   absent from the static suggestions; only the live ACP catalog can determine whether a chat
   selection is unsupported on that host.
+- Codex checks the recorded model during `thread/resume`, before ACP can restore settings.
+  For a saved session, the plugin seeds the adapter's `CODEX_CONFIG` with its model.
+  The connection pool separates these defaults by environment. An explicit provider
+  `CODEX_CONFIG` wins. Normal ACP configuration still runs after loading.
 - Codex ACP exposes collaboration mode separately from permission mode. The ACP runtime maps the
   provider-owned `collaboration_mode` config category to the chat composer's Default/Plan selector
   and persists that selection with the conversation; filesystem and approval controls remain in

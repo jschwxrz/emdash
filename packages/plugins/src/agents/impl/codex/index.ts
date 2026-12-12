@@ -172,6 +172,9 @@ export const provider = registerPluginBehavior(plugin, {
       plan: { id: 'collaboration_mode', value: 'plan' },
     },
     supportsPrivateMcpHeaders: true,
+    // Codex checks the recorded model during thread/resume, before ACP can
+    // restore the session's config options. Supply only the saved model here.
+    resumeModelEnv: (model) => ({ CODEX_CONFIG: JSON.stringify({ model }) }),
     buildSpawn: (ctx) => ({
       command: process.execPath,
       args: [resolveAdapterAsset(codexAdapter)],
