@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
+import type { ExpectedIdle } from '@emdash/core/runtimes/acp/api/client';
 import { z } from 'zod';
+import { runtimeModeSchema, interactionModeSchema } from './permissions';
 
 export const defaultLimits = {
   depth: 1,
@@ -13,7 +15,8 @@ export const requestSchema = z.strictObject({
   clientRequestId: z.string().trim().min(1).max(128),
   targetId: z.string().min(1).optional(),
   provider: z.string().min(1),
-  mode: z.string().min(1),
+  mode: runtimeModeSchema.default('inherit'),
+  interactionMode: interactionModeSchema.default('inherit'),
   text: z.string().trim().min(1).max(128_000),
   notify: z.boolean().default(true),
 });
@@ -23,43 +26,13 @@ export function requestDigest({
   targetId,
   provider,
   mode,
+  interactionMode,
   text,
   notify,
 }: z.output<typeof requestSchema>) {
   return createHash('sha256')
-    .update(JSON.stringify([targetId ?? null, provider, mode, text, notify]))
+    .update(JSON.stringify([targetId ?? null, provider, mode, interactionMode, text, notify]))
     .digest('hex');
-}
-
-type Mode = { provider: string; mode: string };
-
-// Only modes with an explicit human reviewer and a known sandbox are comparable.
-// Provider labels such as "plan" alone do not describe an OS permission boundary.
-function permissions({ provider, mode }: Mode) {
-  if (provider === 'codex' && (mode === 'read-only' || mode === 'workspace-write')) {
-    return {
-      files: mode === 'read-only' ? 0 : 1,
-      commands: 'sandbox',
-      network: false,
-      approval: 'human',
-    };
-  }
-  throw new Error('Unsupported orchestration permission mode');
-}
-
-export function checkMode(request: Mode, ...ceilings: Mode[]) {
-  const target = permissions(request);
-  for (const ceiling of ceilings) {
-    const allowed = permissions(ceiling);
-    if (
-      target.files > allowed.files ||
-      target.commands !== allowed.commands ||
-      target.network !== allowed.network ||
-      target.approval !== allowed.approval
-    ) {
-      throw new Error('Orchestration permission denied');
-    }
-  }
 }
 
 export type Turn = { conversationId: string; generation: string; turnId: string; promptId: string };
@@ -82,7 +55,7 @@ export interface LocalSessions {
     projectId: string;
     taskId: string;
     provider: string;
-    mode: string;
+    options: Record<string, string>;
   }): Promise<void>;
   start(conversationId: string, guard: () => Promise<void>): Promise<void>;
   snapshot(conversationId: string): Promise<Snapshot | null>;
@@ -95,7 +68,7 @@ export interface LocalSessions {
     conversationId: string,
     promptId: string,
     text: string,
-    expectedIdle: { generation: string; mode: string },
+    expectedIdle: ExpectedIdle,
     guard: () => Promise<void>
   ): Promise<void>;
   dequeue(conversationId: string, promptId: string): Promise<void>;

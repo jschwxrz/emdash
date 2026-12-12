@@ -108,7 +108,7 @@ it('routes human input, a sibling review and a recovered wake through one deskto
         clientRequestId: 'one',
         targetId: 'reviewer',
         provider: 'codex',
-        mode: 'read-only',
+        mode: 'approval-required',
         text: 'review',
       }
     );

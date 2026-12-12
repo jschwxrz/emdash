@@ -30,7 +30,7 @@ import type {
   TerminalState,
 } from '#runtimes/acp/api';
 import { ACP_UNAMBIGUOUS_START_ERROR_TYPES, acpErr } from '#runtimes/acp/api';
-import { acceptsProviderValue } from '#runtimes/acp/api/models/config';
+import { acceptsProviderValue, acpModeKey } from '#runtimes/acp/api/models/config';
 import type { AcpSetOptionResult } from '#runtimes/acp/api/schemas';
 import type { FsPort } from '#runtimes/acp/node/agent-ports/fs-port';
 import type { AgentTerminalManager } from '#runtimes/acp/node/agent-ports/terminal-manager';
@@ -415,6 +415,15 @@ export class SessionManager {
       try {
         acceptance = {
           id: input.promptId,
+          ...(input.expectedIdle?.confirmUntil !== undefined
+            ? {
+                confirmation: {
+                  mode: input.expectedIdle.mode,
+                  until: input.expectedIdle.confirmUntil,
+                  cwd: lease.value.input.cwd,
+                },
+              }
+            : {}),
           onAccepted,
           resolvedAttachments: await Promise.all(
             (input.prompt.attachments ?? []).map((attachment) =>
@@ -439,8 +448,10 @@ export class SessionManager {
           state.queuedPrompts.length ||
           state.pendingPermissions.length ||
           state.returnedPrompts?.length ||
-          cell.config.options?.find((option) => option.id === 'mode')?.currentValue !==
-            input.expectedIdle.mode
+          lease.value.input.providerId !== input.expectedIdle.providerId ||
+          acpModeKey(cell.config.options) !== input.expectedIdle.mode ||
+          (input.expectedIdle.confirmUntil !== undefined &&
+            input.expectedIdle.confirmUntil <= Date.now())
         ) {
           return acpErr.invalidState('The expected idle session or permission mode changed');
         }

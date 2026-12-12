@@ -251,7 +251,7 @@ export function createConversationBackend(options: CreateConversationsWireContro
 
   const coordinator = options.scope
     ? startCoordinator(options, options.scope, {
-        async create({ id, projectId, taskId, provider, mode }) {
+        async create({ id, projectId, taskId, provider, options: selections }) {
           requireAttachedProjectOrThrow(options.projects, projectId);
           await conversationOperations.createConversation({
             id,
@@ -260,7 +260,7 @@ export function createConversationBackend(options: CreateConversationsWireContro
             type: 'acp',
             title: 'Review',
             provider,
-            options: { mode },
+            options: selections,
           });
         },
         async start(conversationId, guard) {

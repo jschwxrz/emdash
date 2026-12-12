@@ -7,6 +7,7 @@ import type {
   PromptInput,
   PromptPlacement,
 } from '#runtimes/acp/api';
+import type { ExpectedIdle } from '#runtimes/acp/api/schemas';
 import type { AcpProcessHost } from '#runtimes/acp/api/transport';
 import type { AgentPluginHost, ResolvedAcpProvider } from '#services/agent-plugins/api/plugins';
 import type { ConversationLifecycleReporter } from '#services/conversation-reports/node';
@@ -48,7 +49,7 @@ export interface AcpRuntimeDeps {
 }
 
 export interface SendPromptInput {
-  expectedIdle?: { generation: string; mode: string };
+  expectedIdle?: ExpectedIdle;
   conversationId: string;
   promptId: string;
   prompt: PromptInput;

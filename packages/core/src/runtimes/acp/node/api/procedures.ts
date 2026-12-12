@@ -18,7 +18,7 @@ import type {
   PromptPlacement,
 } from '#runtimes/acp/api';
 import { acpErr } from '#runtimes/acp/api';
-import type { AcpSetOptionResult } from '#runtimes/acp/api/schemas';
+import type { AcpSetOptionResult, ExpectedIdle } from '#runtimes/acp/api/schemas';
 import type { AcpRuntime } from '#runtimes/acp/node/runtime/runtime';
 import { isAcpWakeFailure, type AcpWakeFailure } from '#runtimes/acp/node/runtime/session-manager';
 
@@ -43,7 +43,7 @@ export function createAcpProcedures(runtime: AcpRuntime) {
       promptId: string;
       prompt: PromptInput;
       placement?: PromptPlacement;
-      expectedIdle?: { generation: string; mode: string };
+      expectedIdle?: ExpectedIdle;
     }): Promise<Result<{ queued: boolean }, AcpSendPromptError>> {
       return runtime.sendPrompt(
         input.conversationId,

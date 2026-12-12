@@ -1,4 +1,5 @@
 import { LOCAL_HOST_REF } from '@emdash/core/primitives/host/api';
+import { acpModeKey } from '@emdash/core/runtimes/acp/api/client';
 import type { ConversationsRuntimeBroker } from '@core/features/conversations/api/runtime-adapter';
 import type { LocalSessions } from './policy';
 
@@ -22,7 +23,7 @@ export function localAcpSessions(
       if (!state.transcript) return null;
       const active = state.transcript.activeTurn;
       const message = active?.items.find((i) => i.kind === 'message' && i.role === 'user');
-      const mode = config.options?.find((o) => o.id === 'mode')?.currentValue;
+
       const promptId = message?.kind === 'message' ? message.promptId : undefined;
       const bound =
         state.activeTurnId && promptId && active
@@ -30,7 +31,7 @@ export function localAcpSessions(
           : null;
       return {
         generation: state.transcript.generation,
-        mode: typeof mode === 'string' ? mode : '',
+        mode: acpModeKey(config.options),
         active: bound,
         queued: state.queuedPrompts.map((p) => p.id),
         blocked: !!(

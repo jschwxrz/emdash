@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import type { ExpectedIdle } from '@emdash/core/runtimes/acp/api/client';
 import { and, eq, isNotNull, isNull, or } from 'drizzle-orm';
 import type { AppDb } from '@core/services/app-db/node/db';
 import {
@@ -9,8 +10,8 @@ import {
 } from '@core/services/app-db/node/schema';
 import { completionBatch } from './delivery';
 import { localScope } from './local-scope';
+import { checkMode, resolveMode, creationOptions, targetAllowed } from './permissions';
 import {
-  checkMode,
   defaultLimits,
   requestDigest,
   requestSchema,
@@ -241,7 +242,7 @@ export class OrchestrationCoordinator {
           if (old.digest !== digest) throw new Error('Conflicting request key');
           return { watch: old, existing: true };
         }
-        checkMode(req, root, mode);
+        const requestedMode = resolveMode(req, root, mode);
         const depth = parentId ? this.watch(parentId).depth + 1 : 1;
         if (depth > this.limits.depth || root.launches >= this.limits.launches)
           throw new Error('Orchestration budget exhausted');
@@ -277,7 +278,7 @@ export class OrchestrationCoordinator {
             targetId: req.targetId ?? randomUUID(),
             promptId: randomUUID(),
             provider: req.provider,
-            mode: req.mode,
+            mode: requestedMode,
             notify: req.notify,
             status: 'provisioning',
             createdAt: this.now(),
@@ -292,7 +293,7 @@ export class OrchestrationCoordinator {
     if (!reserved.existing) {
       this.launching.add(w.id);
       try {
-        await this.launch(w, turn, req.text, !req.targetId);
+        await this.launch(w, turn, req.text, !req.targetId, req.mode === 'inherit');
       } catch (error) {
         // The worker may have accepted the prompt while the acknowledgement
         // was in flight. Preserve the claim until the observer can reconcile it.
@@ -307,7 +308,7 @@ export class OrchestrationCoordinator {
     return this.status(callerId, w.id);
   }
 
-  private async launch(w: Watch, turn: Turn, text: string, create: boolean) {
+  private async launch(w: Watch, turn: Turn, text: string, create: boolean, inherit: boolean) {
     const authorize = async () => {
       const state = await this.foreground(turn);
       const { root, mode } = this.authority(turn, state);
@@ -328,7 +329,7 @@ export class OrchestrationCoordinator {
         projectId: root.projectId,
         taskId: root.taskId,
         provider: w.provider,
-        mode: w.mode,
+        options: creationOptions(w),
       });
     }
     this.scope(w.targetId, root, w.provider);
@@ -341,11 +342,13 @@ export class OrchestrationCoordinator {
       target.blocked ||
       target.active ||
       target.queued.length ||
-      target.mode !== w.mode
+      !targetAllowed({ provider: w.provider, mode: target.mode }, w, inherit)
     ) {
       this.finish(w, 'failed');
       return;
     }
+    const selection = { provider: w.provider, mode: target.mode };
+    const confirm = checkMode(selection, root, { provider: w.callerProvider, mode: w.callerMode });
     const generation = target.generation;
     const guard = async () => {
       const [, live] = await Promise.all([authorize(), this.sessions.snapshot(w.targetId)]);
@@ -353,7 +356,7 @@ export class OrchestrationCoordinator {
       if (
         !live ||
         live.generation !== generation ||
-        live.mode !== w.mode ||
+        live.mode !== selection.mode ||
         live.blocked ||
         live.active ||
         live.queued.length ||
@@ -364,10 +367,21 @@ export class OrchestrationCoordinator {
     await guard();
     this.db
       .update(watches)
-      .set({ targetGeneration: generation, status: 'dispatching' })
+      .set({ targetGeneration: generation, mode: selection.mode, status: 'dispatching' })
       .where(eq(watches.id, w.id))
       .run();
-    await this.submit(w.targetId, generation, w.promptId, text, w.mode, guard);
+    await this.submit(
+      w.targetId,
+      w.promptId,
+      text,
+      {
+        generation,
+        mode: selection.mode,
+        providerId: w.provider,
+        ...(confirm ? { confirmUntil: root.deadline } : {}),
+      },
+      guard
+    );
     this.db
       .update(watches)
       .set({ status: 'queued' })
@@ -380,19 +394,23 @@ export class OrchestrationCoordinator {
   // submission and receipt is reconciled from the exact ACP prompt, never retried.
   private async submit(
     conversationId: string,
-    generation: string,
     promptId: string,
     text: string,
-    mode: string,
+    expectedIdle: ExpectedIdle,
     guard: () => Promise<void>
   ) {
     const claimed = this.db
       .insert(inbox)
-      .values({ conversationId, generation, promptId, claimedAt: this.now() })
+      .values({
+        conversationId,
+        generation: expectedIdle.generation,
+        promptId,
+        claimedAt: this.now(),
+      })
       .onConflictDoNothing()
       .run();
     if (!claimed.changes) throw new Error('Prompt already claimed');
-    await this.sessions.send(conversationId, promptId, text, { generation, mode }, guard);
+    await this.sessions.send(conversationId, promptId, text, expectedIdle, guard);
     this.accept(promptId);
   }
   private accept(id: string) {
@@ -629,9 +647,22 @@ export class OrchestrationCoordinator {
       return !state.active && !state.blocked && state.queued.length === 0;
     };
     if (!(await ready())) return;
-    await this.submit(d.conversationId, d.generation, d.id, d.body, member.callerMode, async () => {
-      if (!(await ready())) throw new Error('Caller no longer idle');
-    });
+    const root = this.root(d.rootId);
+    const confirm = checkMode({ provider: member.callerProvider, mode: member.callerMode }, root);
+    await this.submit(
+      d.conversationId,
+      d.id,
+      d.body,
+      {
+        generation: d.generation,
+        mode: member.callerMode,
+        providerId: member.callerProvider,
+        ...(confirm ? { confirmUntil: root.deadline } : {}),
+      },
+      async () => {
+        if (!(await ready())) throw new Error('Caller no longer idle');
+      }
+    );
     this.settleDelivery(d, 'accepted');
   }
 

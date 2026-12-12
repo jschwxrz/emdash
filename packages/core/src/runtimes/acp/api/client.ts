@@ -5,6 +5,7 @@ export {
   acpSessionStartModeSchema,
   setOptionResultSchema,
   type AcpSessionStartMode,
+  type ExpectedIdle,
   type AcpStartInputWire,
   type HistoryPage,
   type PromptPlacement,

@@ -548,7 +548,11 @@ describe('AcpRuntime session manager', () => {
       const turn = deferred<{ stopReason: 'end_turn' }>();
       h.agent.prompt.mockImplementationOnce(() => turn.promise);
       await expect(
-        rt.sendPrompt(conversationId, { text: 'review' }, 'auto', promptId, { generation, mode })
+        rt.sendPrompt(conversationId, { text: 'review' }, 'auto', promptId, {
+          generation,
+          mode,
+          providerId: 'claude',
+        })
       ).resolves.toEqual(ok({ queued: false }));
       const active = rt.getSessionState(conversationId);
       expect(active.transcript?.activeTurn?.items).toContainEqual(
@@ -559,7 +563,7 @@ describe('AcpRuntime session manager', () => {
         { text: 'duplicate' },
         'auto',
         'duplicate',
-        { generation, mode }
+        { generation, mode, providerId: 'claude' }
       );
       expect(blocked.success).toBe(false);
       expect(h.agent.prompt).toHaveBeenCalledTimes(1);
@@ -583,6 +587,64 @@ describe('AcpRuntime session manager', () => {
       await rt.dispose();
     }
   });
+  it.each(['run', 'deny', 'stop', 'expiry', 'takeover', 'queue'])(
+    'gates a delegated prompt without a native mode (%s)',
+    async (action) => {
+      const { h, rt, conversationId } = await launchHarness();
+      try {
+        const generation = rt.getSessionState(conversationId).transcript!.generation;
+        const expected = {
+          generation,
+          mode: '',
+          providerId: 'claude',
+          confirmUntil: Date.now() + (action === 'expiry' ? 120 : 60_000),
+        };
+        const submission = await rt.sendPrompt(
+          conversationId,
+          { text: 'agent request' },
+          'auto',
+          'delegated',
+          expected
+        );
+        expect(submission).toEqual(ok({ queued: false }));
+        expect(h.agent.prompt).not.toHaveBeenCalled();
+        const state = rt.getSessionState(conversationId);
+        const approval = state.pendingPermissions[0];
+        expect(approval.toolCall.title).toContain('claude');
+        expect(approval.options.map((o) => o.kind)).toEqual(['reject_once', 'allow_once']);
+        if (action === 'stop') {
+          await rt.cancelTurn(conversationId, state.activeTurnId, generation);
+          expect(h.agent.cancel).not.toHaveBeenCalled();
+        } else if (action === 'takeover' || action === 'queue') {
+          await rt.sendPrompt(
+            conversationId,
+            { text: 'human request' },
+            action === 'queue' ? 'queue' : 'auto'
+          );
+        } else if (action !== 'expiry') {
+          expect(rt.resolvePermission(conversationId, approval.requestId, action)).toEqual(ok());
+        }
+        await vi.waitFor(() => expect(rt.getSessionState(conversationId).lifecycle).toBe('ready'));
+        expect(rt.getSessionState(conversationId).pendingPermissions).toEqual([]);
+        expect(h.agent.prompt).toHaveBeenCalledTimes(
+          ['run', 'takeover', 'queue'].includes(action) ? 1 : 0
+        );
+        if (action === 'takeover' || action === 'queue')
+          expect(h.agent.prompt.mock.calls[0][0].prompt).toEqual([
+            { type: 'text', text: 'human request' },
+          ]);
+        if (action === 'run') {
+          await rt.sendPrompt(conversationId, { text: 'another' }, 'auto', 'second', expected);
+          const next = rt.getSessionState(conversationId).pendingPermissions[0];
+          expect(next.requestId).not.toBe(approval.requestId);
+          rt.resolvePermission(conversationId, next.requestId, 'deny');
+          expect(h.agent.prompt).toHaveBeenCalledTimes(1);
+        }
+      } finally {
+        await rt.dispose();
+      }
+    }
+  );
   it('guards automated work against session replacement and permission changes', async () => {
     const { h, rt, conversationId } = await launchHarness();
     const generation = rt.getSessionState(conversationId).transcript!.generation;
@@ -591,7 +653,10 @@ describe('AcpRuntime session manager', () => {
       { generation, mode: 'missing' },
     ]) {
       await expect(
-        rt.sendPrompt(conversationId, { text: 'review' }, 'auto', undefined, expectedIdle)
+        rt.sendPrompt(conversationId, { text: 'review' }, 'auto', undefined, {
+          ...expectedIdle,
+          providerId: 'claude',
+        })
       ).resolves.toMatchObject({ success: false });
     }
     expect(h.agent.prompt).not.toHaveBeenCalled();

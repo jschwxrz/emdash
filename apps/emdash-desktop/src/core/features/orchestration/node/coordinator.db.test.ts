@@ -1,12 +1,19 @@
 import { openFixture } from '@tooling/utils/db';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { listPlugins } from '@core/features/agents/api/node/plugin-registry';
 import { createConversationRegistry } from '@core/features/conversations/api/node/registry';
 import { orchestrationDeliveries, orchestrationWatches } from '@core/services/app-db/node/schema';
 import { OrchestrationCoordinator } from './coordinator';
+import { orchestrationSupport } from './permissions';
 import { defaultLimits, type Completion, type LocalSessions, type Snapshot } from './policy';
 
 const caller = { conversationId: 'parent', promptId: 'human', generation: 'gen', turnId: 'turn' };
-const input = { clientRequestId: 'key', provider: 'codex', mode: 'read-only', text: 'review this' };
+const input = {
+  clientRequestId: 'key',
+  provider: 'codex',
+  mode: 'approval-required' as const,
+  text: 'review this',
+};
 const idle = (): Snapshot => ({
   generation: 'gen',
   mode: 'read-only',
@@ -34,13 +41,13 @@ describe('local conversation orchestration', () => {
     coordinator?.dispose();
     coordinator = new OrchestrationCoordinator(fixture.db, sessions, report, limits, () => now);
   }
-  function seed(id: string) {
+  function seed(id: string, provider = 'codex') {
     createConversationRegistry(fixture.db).register({
       id,
       projectId: 'project',
       taskId: 'task',
       title: 'Review',
-      provider: 'codex',
+      provider,
       type: 'acp',
       location: 'local',
       sshConnectionId: null,
@@ -69,14 +76,17 @@ describe('local conversation orchestration', () => {
     vi.clearAllMocks();
     seed('parent');
     sessions = {
-      create: async ({ id }) => seed(id),
+      create: async ({ id, provider, options }) => {
+        seed(id, provider);
+        states.set(id, { ...idle(), mode: options.mode ?? '' });
+      },
       start: async (_, guard) => guard(),
       snapshot: async (id) => states.get(id) ?? null,
       completion: async (_id, _gen, promptId) => completed.get(promptId) ?? null,
       send: async (conversationId, promptId, text, _expected, guard) => {
         await guard();
         sent.push({ conversationId, promptId, text });
-        states.set(conversationId, { ...idle(), active: active(promptId) });
+        states.set(conversationId, { ...idle(), mode: _expected.mode, active: active(promptId) });
       },
       dequeue: async (id, promptId) => {
         const state = states.get(id);
@@ -90,6 +100,56 @@ describe('local conversation orchestration', () => {
   afterEach(() => {
     coordinator.dispose();
     fixture.close();
+  });
+
+  it.each(
+    listPlugins()
+      .filter((p) => p.capabilities.acp.kind === 'supported')
+      .map((p) => p.metadata.id)
+  )('starts %s with a provider-appropriate selection and a guarded follow-up', async (provider) => {
+    const create = vi.spyOn(sessions, 'create');
+    const send = vi.spyOn(sessions, 'send');
+    const op = await coordinator.request(caller, { ...input, provider, mode: 'inherit' });
+    expect(op.status).toBe('running');
+    const expected = send.mock.calls[0][3];
+    expect(expected.providerId).toBe(provider);
+    if (orchestrationSupport(provider).confirmEachPrompt) {
+      expect(expected.confirmUntil).toBe(now + defaultLimits.lifetimeMs);
+      expect(create.mock.calls[0][0].options).toEqual({});
+    } else {
+      expect(expected.confirmUntil).toBeUndefined();
+      expect(expected.mode).toBe(provider === 'claude' ? 'default' : 'read-only');
+    }
+    complete(op);
+    states.set(op.conversationId, { ...idle(), mode: expected.mode });
+    await coordinator.reconcile();
+    const next = await coordinator.request(caller, {
+      ...input,
+      provider,
+      clientRequestId: 'next',
+      targetId: op.conversationId,
+    });
+    expect(next.status).toBe('running');
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[1][3]).toEqual(expected);
+  });
+  it('requires a new confirmation when returning to an unmapped caller', async () => {
+    seed('other', 'opencode');
+    coordinator.humanInput('other', 'manual');
+    states.set('other', { ...idle(), mode: 'build', active: active('manual') });
+    const send = vi.spyOn(sessions, 'send');
+    const op = await coordinator.request(
+      { ...caller, conversationId: 'other', promptId: 'manual' },
+      input
+    );
+    complete(op);
+    states.set('other', { ...idle(), mode: 'build' });
+    await coordinator.reconcile();
+    expect(send.mock.calls[1][3]).toMatchObject({
+      providerId: 'opencode',
+      mode: 'build',
+      confirmUntil: now + defaultLimits.lifetimeMs,
+    });
   });
 
   it('reserves once under concurrent retries and rejects conflicting keys and cycles', async () => {
@@ -112,7 +172,7 @@ describe('local conversation orchestration', () => {
   });
 
   it('fails closed on mode escalation, privileged options, ambiguous activity and untrusted origins', async () => {
-    for (const mode of ['workspace-write', 'agent', 'agent-full-access', 'other']) {
+    for (const mode of ['auto-accept-edits', 'auto', 'full-access'] as const) {
       await expect(coordinator.request(caller, { ...input, mode })).rejects.toThrow();
     }
     await expect(

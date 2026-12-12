@@ -147,6 +147,33 @@ export const plugin = definePlugin(
 export const provider = registerPluginBehavior(plugin, {
   usageLimits: { probe: probeClaudeUsage },
   acp: {
+    orchestration: {
+      modes: {
+        'approval-required': {
+          value: 'default',
+          files: 'ask',
+          commands: 'ask',
+          network: false,
+          reviewer: 'human',
+        },
+        'auto-accept-edits': {
+          value: 'acceptEdits',
+          files: 'any',
+          commands: 'ask',
+          network: false,
+          reviewer: 'human',
+        },
+        auto: { value: 'auto', files: 'any', commands: 'any', network: true, reviewer: 'agent' },
+        'full-access': {
+          value: 'bypassPermissions',
+          files: 'any',
+          commands: 'any',
+          network: true,
+          reviewer: 'none',
+        },
+      },
+      plan: { id: 'mode', value: 'plan' },
+    },
     supportsPrivateMcpHeaders: true,
     canDeliverPrivateMcp: async (env, version) => {
       const cli = env.CLAUDE_CODE_EXECUTABLE;
