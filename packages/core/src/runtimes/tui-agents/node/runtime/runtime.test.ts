@@ -45,6 +45,8 @@ function createRuntime(
     platform?: NodeJS.Platform;
     userEnv?: NodeJS.ProcessEnv;
     commandEnv?: Record<string, string>;
+    activationMcp?: ConstructorParameters<typeof TuiAgentsRuntime>[0]['activationMcp'];
+    mcpOverride?: ResolvedTuiProvider['activationMcp'];
     command?: string;
     args?: string[];
     releaseGitCredentialChannel?: (nonce: string) => Promise<void>;
@@ -54,6 +56,7 @@ function createRuntime(
   const hooks = options.hooks ?? { kind: 'none' as const };
   const provider: ResolvedTuiProvider = {
     name: 'Test Agent',
+    activationMcp: options.mcpOverride,
     prompt: { kind: 'argv' },
     hooks,
     buildCommand: () => ({ command: 'agent', args: ['run'], env: {} }),
@@ -61,6 +64,7 @@ function createRuntime(
   const agentHost = {
     homeDir: '/home/test-user',
     resolveTuiProvider: vi.fn(() => provider),
+    readMcpServers: vi.fn(async () => ok([])),
     get: vi.fn(() => ({
       capabilities: { hooks },
       behavior: options.trustWorkspace ? { trust: { trustWorkspace: options.trustWorkspace } } : {},
@@ -84,6 +88,7 @@ function createRuntime(
     ...options.exec,
   } satisfies IExecutionContext;
   const runtime = new TuiAgentsRuntime({
+    activationMcp: options.activationMcp,
     agentHost,
     env: async () =>
       options.userEnv ??
@@ -117,6 +122,115 @@ function startInput(overrides: Partial<TuiAgentStartInput> = {}): TuiAgentStartI
     ...overrides,
   };
 }
+
+describe('TUI activation MCP', () => {
+  const token = 'emdash_mcp_' + 'x'.repeat(43);
+  function fixture() {
+    const activationMcp = {
+      acquire: vi.fn(async () => ({
+        credentialId: 'generation',
+        url: 'http://127.0.0.1:3300/mcp',
+        authorization: 'Bearer ' + token,
+      })),
+      accept: vi.fn(async () => {}),
+      release: vi.fn(async () => {}),
+      touch: vi.fn(async () => {}),
+    };
+    const intents = createMemorySessionIntentStore();
+    const mcpOverride = (url: string, variable: string) => ({ args: ['--config', url, variable] });
+    return { activationMcp, mcpOverride, intents };
+  }
+
+  it.each(['direct', 'shell', 'tmux', 'windows'])(
+    'keeps secrets off %s command lines and saved intents',
+    async (mode) => {
+      const setup = fixture();
+      const { runtime, spawner, agentHost } = createRuntime({
+        ...setup,
+        platform: mode === 'windows' ? 'win32' : 'linux',
+      });
+      const input = startInput({
+        shellSetup: mode === 'shell' ? 'source ~/.profile' : undefined,
+        tmux: mode === 'tmux' ? { identity: 'task' } : undefined,
+      });
+      try {
+        expect((await runtime.startSession(input)).success).toBe(true);
+        expect(await runtime.startSession(input)).toEqual(ok({ outcome: 'attached' }));
+        expect(setup.activationMcp.acquire).toHaveBeenCalledOnce();
+        expect(setup.activationMcp.accept).toHaveBeenCalledOnce();
+        runtime.sendInput(input.conversationId, 'review');
+        expect(setup.activationMcp.touch).not.toHaveBeenCalled();
+        runtime.sendInput(input.conversationId, '\r');
+        expect(setup.activationMcp.touch).toHaveBeenCalledOnce();
+        expect(Object.values(spawner.specs[0]!.env ?? {})).toContain(token);
+        expect(JSON.stringify(spawner.specs[0]!.invocation)).not.toContain(token);
+        expect(agentHost.buildPromptCommand).toHaveBeenCalledWith(
+          'test',
+          expect.objectContaining({ extraArgs: expect.arrayContaining(['--config']) })
+        );
+        expect(JSON.stringify(setup.intents.snapshot())).not.toContain(token);
+        await runtime.stopSession(input.conversationId);
+        expect(setup.activationMcp.release).toHaveBeenCalledOnce();
+      } finally {
+        await runtime.dispose();
+      }
+    }
+  );
+
+  it('leaves a surviving tmux process and explicit CLI overrides alone', async () => {
+    const setup = fixture();
+    const identity = 'project:task:conversation-1';
+    const name = makeTmuxSessionName(identity, 'workspace');
+    const { runtime, spawner } = createRuntime({
+      ...setup,
+      exec: { exec: async () => ({ stdout: name + '\t42\t\n', stderr: '' }) },
+    });
+    try {
+      await runtime.startSession(startInput({ tmux: { identity } }));
+      await runtime.startSession(
+        startInput({ conversationId: 'second', extraArgs: ['--mcp-config=user.json'] })
+      );
+      expect(spawner.specs).toHaveLength(2);
+      expect(setup.activationMcp.acquire).not.toHaveBeenCalled();
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it.each(['collision', 'failure', 'exit', 'cancelled'])(
+    'revokes a TUI registration on %s',
+    async (reason) => {
+      const setup = fixture();
+      const { runtime, spawner, agentHost } = createRuntime(setup);
+      const input = startInput();
+      try {
+        if (reason === 'collision')
+          vi.mocked(agentHost.readMcpServers).mockResolvedValue(
+            ok([{ name: 'emdash', command: 'personal' }])
+          );
+        if (reason === 'failure') spawner.failWith = new Error('test ' + token);
+        if (reason === 'cancelled')
+          setup.activationMcp.acquire.mockImplementationOnce(async () => {
+            await runtime.stopSession(input.conversationId);
+            return {
+              credentialId: 'generation',
+              url: 'http://127.0.0.1:3300/mcp',
+              authorization: 'Bearer ' + token,
+            };
+          });
+        const result = await runtime.startSession(input);
+        if (reason === 'exit') spawner.processes[0]!.emitExit({ exitCode: 0, signal: null });
+        else expect(setup.activationMcp.accept).not.toHaveBeenCalled();
+        expect(setup.activationMcp.release).toHaveBeenCalledOnce();
+        if (reason === 'collision') expect(JSON.stringify(spawner.specs)).not.toContain(token);
+        if (reason === 'cancelled') expect(spawner.specs).toHaveLength(0);
+        expect(JSON.stringify(result)).not.toContain(token);
+      } finally {
+        await runtime.dispose();
+      }
+    }
+  );
+});
 
 describe('TuiAgentsRuntime', () => {
   it('cancels a queued start when disposed while the preceding launch is in flight', async () => {

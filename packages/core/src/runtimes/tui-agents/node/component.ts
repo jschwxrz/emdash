@@ -3,6 +3,7 @@ import type { Logger } from '@emdash/shared/logger';
 import type { PluginRegistry } from '@emdash/shared/plugins';
 import { defineWireComponent, requireContract } from '@emdash/wire/worker';
 import { z } from 'zod';
+import { activationMcpContract } from '#primitives/mcp/api';
 import { tuiAgentsContract } from '#runtimes/tui-agents/api';
 import { createTuiAgentsController } from '#runtimes/tui-agents/node/api/controller';
 import { cleanupStalePromptSpills } from '#runtimes/tui-agents/node/runtime/prompt-spill';
@@ -46,6 +47,7 @@ export function createTuiAgentsComponent(options: CreateTuiAgentsComponentOption
     contract: tuiAgentsContract,
     requirements: {
       hostDependencies: requireContract(hostDependencyResolverContract),
+      activationMcp: requireContract(activationMcpContract),
       conversations: requireContract(conversationReportsContract),
       userEnv: requireContract(userShellEnvContract),
       gitCredentialChannels: requireContract(gitCredentialChannelsContract),
@@ -72,6 +74,7 @@ export function createTuiAgentsComponent(options: CreateTuiAgentsComponentOption
         homeDir,
       });
       const runtime = new TuiAgentsRuntime({
+        activationMcp: dependencies.activationMcp,
         agentHost,
         env,
         exec,

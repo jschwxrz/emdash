@@ -2,12 +2,47 @@ import { PassThrough } from 'node:stream';
 import type { LoadSessionRequest, NewSessionRequest } from '@agentclientprotocol/sdk';
 import type { AcpAgentApi } from '@emdash/core/services/agent-plugins/api/plugins';
 import { describe, expect, it, vi } from 'vitest';
-import { deliverOverCliFlags, withCliFlagDelivery } from './cli-delivery';
+import {
+  deliverOverCliFlags,
+  withCliFlagDelivery,
+  supportsInitializeDelivery,
+} from './cli-delivery';
 import { provider } from './index';
 
 const stdio = { name: 'fixed', command: 'node', args: ['server.mjs'], env: [] };
 
 describe('withCliFlagDelivery', () => {
+  it.each([
+    ['2.1.325', false],
+    ['2.1.326 (Claude Code)', true],
+    ['2.2.0', true],
+    ['unknown', false],
+    ['2.1.326-beta', false],
+  ] as const)('checks private MCP delivery for %s', (version, supported) => {
+    expect(supportsInitializeDelivery(version)).toBe(supported);
+  });
+  it('forces private HTTP and stdio registrations through initialize for new and resumed sessions', () => {
+    const value = 'Bearer emdash_mcp_' + 'x'.repeat(43);
+    const servers: NewSessionRequest['mcpServers'] = [
+      {
+        name: 'emdash',
+        type: 'http',
+        url: 'http://127.0.0.1:1234/mcp',
+        headers: [{ name: 'Authorization', value }],
+      },
+      { ...stdio, name: 'emdash', env: [{ name: 'EMDASH_MCP_AUTH', value }] },
+    ];
+    for (const server of servers) {
+      const request = withCliFlagDelivery({
+        cwd: '/repo',
+        sessionId: 's1',
+        mcpServers: [server],
+        _meta: { claudeCode: { options: { mcpServersDelivery: 'argv' } } },
+      });
+      expect(request._meta.claudeCode.options.mcpServersDelivery).toBe('initialize');
+      expect(request._meta.claudeCode.options).toMatchObject({ settingsDelivery: 'argv' });
+    }
+  });
   it('asks for MCP servers and settings on the command line', () => {
     const request: NewSessionRequest = { cwd: '/repo', mcpServers: [stdio] };
     expect(withCliFlagDelivery(request)).toEqual({

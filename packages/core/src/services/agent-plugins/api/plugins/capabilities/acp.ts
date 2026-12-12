@@ -84,6 +84,14 @@ export type AcpExtraClientCapabilities = Omit<
 >;
 
 export interface IAcpBehavior {
+  /** Opt in only when the adapter receives session MCP headers outside process arguments. */
+  supportsPrivateMcpHeaders?: boolean;
+  /** A compatibility adapter may need to check the connected CLI before using stdin. */
+  canDeliverPrivateMcp?: (
+    env: Readonly<Record<string, string>>,
+    version: (cli: string) => Promise<string>
+  ) => Promise<boolean>;
+
   /**
    * Pure description of how to spawn the agent adapter process.
    * The APP spawns it and retains the ChildProcess handle for graceful cleanup.

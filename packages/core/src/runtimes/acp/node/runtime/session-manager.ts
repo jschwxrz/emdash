@@ -340,6 +340,16 @@ export class SessionManager {
       );
       if (!prepared.success) return prepared;
       if (entry.pendingEviction()) return acpErr.invalidState('Session startup was stopped.');
+      if (record.mcpCredentialId && this.deps.activationMcp) {
+        await this.deps.activationMcp
+          .accept({ credentialId: record.mcpCredentialId }, { timeoutMs: 3000 })
+          .catch(() => {
+            this.deps.logger.warn('Failed to confirm built-in MCP registration');
+          });
+        if (entry.pendingEviction() || !entry.isCurrentRecord(record)) {
+          return acpErr.invalidState('Session startup was stopped.');
+        }
+      }
       if (record.input.initialQueue?.length) {
         const committedQueue = await entry.commitInitialQueue(record);
         if (!committedQueue.success) return committedQueue;
@@ -414,6 +424,12 @@ export class SessionManager {
       if (!preserved.success) return this.mapWakeError(preserved.error);
       if (lease.value.cell.sessionGone) return acpErr.invalidState('The agent session has ended.');
       this.lifecycle.recordInput(input.conversationId);
+      const credentialId = lease.value.mcpCredentialId;
+      if (credentialId && this.deps.activationMcp) {
+        void this.deps.activationMcp.touch({ credentialId }).catch(() => {
+          this.deps.logger.warn('Could not refresh ACP activation credential');
+        });
+      }
       if (input.placement === 'queue') {
         const state = lease.value.cell.sessionState;
         if (state.lifecycle !== 'ready' || state.isGenerating || state.queuedPrompts.length > 0) {

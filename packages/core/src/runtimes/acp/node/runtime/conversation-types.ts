@@ -20,6 +20,7 @@ export interface SessionRecord {
   connectionLeaseState: ConnectionLeaseState;
   cell: SessionCell;
   mcpServers: SessionMcpServer[];
+  mcpCredentialId?: string;
   machineStateBinding: { dispose(): void };
   disposed: boolean;
 }

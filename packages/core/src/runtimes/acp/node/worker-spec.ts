@@ -1,8 +1,10 @@
 import type { Logger } from '@emdash/shared/logger';
 import type { PluginRegistry } from '@emdash/shared/plugins';
+import type { Controller } from '@emdash/wire/rpc';
 import type { ProvidedWireComponentRequirements } from '@emdash/wire/worker';
 import type { WireComponentWorkerCreateOptions } from '@emdash/wire/worker';
 import type { z } from 'zod';
+import { disabledActivationMcp } from '#primitives/mcp/api';
 import type { CLIAgentPluginProvider } from '#services/agent-plugins/api/plugins';
 import { type acpComponentConfigSchema, createAcpComponent } from './component';
 
@@ -33,7 +35,11 @@ export type AcpWorkerSpecInput = {
   executable: string;
   env: NodeJS.ProcessEnv;
   logger?: Logger;
-  dependencies: ProvidedWireComponentRequirements<AcpComponent['requirements']>;
+  dependencies: Omit<
+    ProvidedWireComponentRequirements<AcpComponent['requirements']>,
+    'activationMcp'
+  >;
+  activationMcp?: Controller;
   intentsFilePath: string;
 };
 
@@ -55,7 +61,10 @@ export function acpWorkerSpec(
       name: 'acp',
       executable: input.executable,
       env: input.env,
-      dependencies: input.dependencies,
+      dependencies: {
+        ...input.dependencies,
+        activationMcp: input.activationMcp ?? disabledActivationMcp(),
+      },
       config: {
         intentsFilePath: input.intentsFilePath,
         lifecycle: {

@@ -297,6 +297,7 @@ export function testPluginHost(
     capabilities: {
       acp: options.acpBehavior ? { kind: 'supported' } : { kind: 'none' },
       auth: options.authProvider?.auth ?? { kind: 'none' },
+      mcp: { kind: 'none' },
       hostDependency: {
         binaryNames: [providerId],
         installCommands: {},

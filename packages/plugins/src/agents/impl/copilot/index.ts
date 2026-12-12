@@ -57,6 +57,17 @@ export const provider = registerPluginBehavior(plugin, {
     args: ['--acp'],
   })),
   prompt: {
+    activationMcp: (url, variable) => {
+      const headers = { Authorization: 'Bearer ${' + variable + '}' };
+      return {
+        args: [
+          '--additional-mcp-config=' +
+            JSON.stringify({
+              mcpServers: { emdash: { type: 'http', url, headers, tools: ['*'] } },
+            }),
+        ],
+      };
+    },
     buildCommand: (ctx) =>
       buildStandardCommand(ctx, {
         autoApproveFlag: '--allow-all-tools',

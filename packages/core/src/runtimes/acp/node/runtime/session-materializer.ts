@@ -49,7 +49,10 @@ export class SessionMaterializer {
   private readonly handshakeTails = new Map<string, Promise<void>>();
 
   constructor(
-    private readonly deps: Pick<AcpRuntimeDeps, 'agentHost' | 'resolveAttachment'> & {
+    private readonly deps: Pick<
+      AcpRuntimeDeps,
+      'agentHost' | 'resolveAttachment' | 'activationMcp'
+    > & {
       logger: Logger;
     },
     private readonly connections: AcpConnectionSource,
@@ -88,7 +91,17 @@ export class SessionMaterializer {
     }
 
     const connection = acquired.value;
-    const mcpServers = await this.resolveSessionMcpServers(input, connection);
+    const configured = await this.resolveSessionMcpServers(input);
+    const mcpServers = registrationsToAcpMcpServers(configured ?? [], connection.mcpCapabilities);
+    const collision = configured?.some((server) => server.name === 'emdash');
+    if (collision) this.deps.logger.debug('Preserving configured emdash MCP registration');
+    const mcpCredentialId =
+      configured === null || collision
+        ? undefined
+        : await this.addActivationServer(input, connection, binding.behavior, mcpServers, scope);
+    if (!this.callbacks.isCurrent(entry, epoch) || signal.aborted) {
+      return acpErr.conversationNotFound(entry.conversationId);
+    }
     const mcpServerSummary = summarizeAcpMcpServers(mcpServers);
     const processOwner = routeOwnerId(connection.key, connection.generation);
     let record: SessionRecord | null = null;
@@ -159,7 +172,7 @@ export class SessionMaterializer {
             conversationId: input.conversationId,
             sessionId: input.sessionId,
             operation: 'loadSession',
-            error: toSerializedError(error),
+            error: safeActivationError(error),
             ...providerErrorDetails(error),
           });
           if (isSessionNotFound(error, input.sessionId, binding.behavior.isSessionNotFound)) {
@@ -196,7 +209,7 @@ export class SessionMaterializer {
             return acpErr.conversationNotFound(entry.conversationId);
           }
           if (isAuthRequiredError(error)) throw error;
-          return acpErr.newSessionFailed(toSerializedError(error));
+          return acpErr.newSessionFailed(safeActivationError(error));
         }
         if (!this.callbacks.isCurrent(entry, epoch)) {
           pending.end();
@@ -242,12 +255,13 @@ export class SessionMaterializer {
           'The agent gave this conversation the session of one of its subagents.'
         );
       }
+      record.mcpCredentialId = mcpCredentialId;
       record.mcpServers = mcpServerSummary;
       record.resumeOutcome = resumeOutcome;
       return { success: true, data: { record, unstarted } };
     } catch (error) {
-      if (isAuthRequiredError(error)) return acpErr.authRequired(toSerializedError(error));
-      return acpErr.initializeFailed(toSerializedError(error));
+      if (isAuthRequiredError(error)) return acpErr.authRequired(safeActivationError(error));
+      return acpErr.initializeFailed(safeActivationError(error));
     }
   }
 
@@ -404,26 +418,89 @@ export class SessionMaterializer {
     } while (entry.desiredRevision !== revision);
   }
 
-  private async resolveSessionMcpServers(
-    { providerId, env }: AcpStartInput,
-    connection: AcpConnectionEntry
-  ) {
+  // Acquire only when a provider session is actually being built. An attach, a
+  // rejected fresh start or a redundant resume must never rotate a live token.
+  private async addActivationServer(
+    { conversationId, providerId, cwd }: AcpStartInput,
+    connection: AcpConnectionEntry,
+    behavior: IAcpBehavior,
+    servers: NewSessionRequest['mcpServers'],
+    scope: Scope
+  ): Promise<string | undefined> {
+    const source = this.deps.activationMcp;
+    if (!source || !behavior.supportsPrivateMcpHeaders) return;
+    try {
+      const registration = await source.acquire(
+        { conversationId, providerId, cwd },
+        { timeoutMs: 3000 }
+      );
+      if (!registration) return;
+      const { credentialId } = registration;
+      const release = () =>
+        source.release({ credentialId }, { timeoutMs: 3000 }).catch(() => {
+          this.deps.logger.warn('Failed to release ACP activation credential', { conversationId });
+        });
+      const http = connection.mcpCapabilities.http;
+      const bridge = registration.stdioBridge;
+      if (
+        (!http && !bridge) ||
+        (behavior.canDeliverPrivateMcp &&
+          !(await this.deps.agentHost
+            .canDeliverPrivateMcp(behavior, connection.env)
+            .catch(() => false)))
+      ) {
+        this.deps.logger.warn('Skipping built-in MCP because private delivery is unavailable', {
+          providerId,
+        });
+        await release();
+        return;
+      }
+      scope.add(release);
+      if (http) {
+        servers.push({
+          name: 'emdash',
+          type: 'http',
+          url: registration.url,
+          headers: [{ name: 'Authorization', value: registration.authorization }],
+        });
+      } else if (bridge) {
+        servers.push({
+          name: 'emdash',
+          command: process.execPath,
+          args: [bridge],
+          env: [
+            { name: 'ELECTRON_RUN_AS_NODE', value: '1' },
+            { name: 'EMDASH_MCP_URL', value: registration.url },
+            { name: 'EMDASH_MCP_AUTH', value: registration.authorization },
+          ],
+        });
+      }
+      return credentialId;
+    } catch {
+      this.deps.logger.warn('Built-in MCP unavailable for this activation', { conversationId });
+      return;
+    }
+  }
+
+  private async resolveSessionMcpServers({ providerId, env }: AcpStartInput) {
     try {
       const result = await this.deps.agentHost.readMcpServers(providerId, env);
       if (!result.success) {
+        // Native ACP can accept a session registration even without a config-file adapter.
+        if (result.error.type === 'capability-unsupported') return [];
         this.deps.logger.warn('SessionMaterializer: failed to read MCP servers for session', {
           providerId,
           error: 'message' in result.error ? result.error.message : result.error.type,
         });
-        return [];
+        return null;
       }
-      return registrationsToAcpMcpServers(result.data, connection.mcpCapabilities);
+      return result.data;
     } catch (error) {
       this.deps.logger.warn('SessionMaterializer: failed to read MCP servers for session', {
         providerId,
         error: error instanceof Error ? error.message : String(error),
       });
-      return [];
+      return null;
     }
   }
 
@@ -464,7 +541,7 @@ function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
  * invalid), as a failed new session does.
  */
 function restoreFailedMessage(error: unknown): string {
-  const detail = redactSecrets(toSerializedError(error).message.trim()).slice(0, 2_000);
+  const detail = safeActivationError(error).message.trim().slice(0, 2_000);
   const preserved = 'Could not restore this conversation. Its saved session has been preserved.';
   return detail ? `${preserved} ${detail} Retry loading it.` : `${preserved} Retry loading it.`;
 }
@@ -485,4 +562,9 @@ function providerErrorDetails(error: unknown): { code?: number; providerMessage?
     ...(code !== undefined && { code }),
     ...(message !== undefined && { providerMessage: redactSecrets(message).slice(0, 2_000) }),
   };
+}
+
+function safeActivationError(error: unknown) {
+  const serialized = toSerializedError(error);
+  return { name: redactSecrets(serialized.name), message: redactSecrets(serialized.message) };
 }
