@@ -44,6 +44,11 @@ import type {
   TerminalOutputSnapshot,
   TranscriptTurn,
 } from '../model';
+import {
+  indexConversationActivity,
+  type ActivityIndex,
+  type ConversationActivity,
+} from './conversation-activity';
 import { createTranscript } from './transcript';
 import type { TranscriptApi } from './transcript';
 import { createViewState } from './view-state';
@@ -119,6 +124,8 @@ export type ConnectSessionOptions = {
 export type ChatState = {
   /** Reactive transcript (history + active turn + turn status). */
   readonly transcript: TranscriptApi;
+  readonly conversationActivity: () => ActivityIndex | undefined;
+  setConversationActivity(activity: ConversationActivity): void;
   /** Per-messageId parse caches. Stable Block identities enable WeakMap hits. */
   readonly parseCaches: ParseCaches;
   /**
@@ -198,6 +205,7 @@ export type ChatStateOptions = {
  * @param opts - Optional per-conversation options (e.g. `uri`).
  */
 export function createChatState(ctx: ChatContext, opts?: ChatStateOptions): ChatState {
+  const [conversationActivity, setActivity] = createSignal<ActivityIndex>();
   let transcript!: TranscriptApi;
   let parseCaches!: ParseCaches;
   let viewState!: ViewState;
@@ -255,6 +263,13 @@ export function createChatState(ctx: ChatContext, opts?: ChatStateOptions): Chat
 
   return {
     transcript,
+    conversationActivity,
+    setConversationActivity: (activity) =>
+      setActivity(
+        activity.rows.length || activity.deliveryIds.length
+          ? indexConversationActivity(activity)
+          : undefined
+      ),
     parseCaches,
     uri: opts?.uri,
     providerId: opts?.providerId,

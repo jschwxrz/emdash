@@ -1,5 +1,6 @@
 import { activationMcpContract } from '@emdash/core/primitives/mcp/api';
 import { createScope } from '@emdash/shared/concurrency';
+import { remote, snapshot, whenReady } from '@emdash/wire/state';
 import { createTestWire } from '@emdash/wire/testing';
 import { openFixture } from '@tooling/utils/db';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -7,9 +8,13 @@ import { listPlugins } from '@core/features/agents/api/node/plugin-registry';
 import { createConversationRegistry } from '@core/features/conversations/api/node/registry';
 import type { CreateTaskParams } from '@core/primitives/tasks/api';
 import { orchestrationDeliveries, orchestrationWatches } from '@core/services/app-db/node/schema';
+import { orchestrationContract } from '../api/contract';
+import { conversationActivity, resolveConversation } from './activity';
 import { OrchestrationCoordinator } from './coordinator';
+import { localScope } from './local-scope';
 import { bindToolBackend } from './mcp/backend';
 import { EmdashMcpServer } from './mcp/http-server';
+import { executeAction, mutations } from './mcp/tools/actions';
 import { orchestrationSupport } from './permissions';
 import {
   SelectionError,
@@ -18,6 +23,7 @@ import {
   type LocalSessions,
   type Snapshot,
 } from './policy';
+import { createOrchestrationController } from './wire-controller';
 
 const caller = { conversationId: 'parent', promptId: 'human', generation: 'gen', turnId: 'turn' };
 const input = {
@@ -127,6 +133,9 @@ describe('local conversation orchestration', () => {
         placement: 'queue',
       });
       expect(follow.status).toBe('waiting');
+      expect(conversationActivity(fixture.db, 'parent').rows).toMatchObject([
+        { operationId: first.operationId, status: 'running' },
+      ]);
       expect(sent).toHaveLength(1);
       if (outcome === 'cancel')
         expect(await coordinator.cancel(caller, follow.operationId)).toBe(true);
@@ -135,6 +144,10 @@ describe('local conversation orchestration', () => {
       complete(first);
       await coordinator.reconcile();
       expect(sent).toHaveLength(outcome === 'finish' ? 2 : 1);
+      if (outcome === 'finish')
+        expect(conversationActivity(fixture.db, 'parent').rows).toMatchObject([
+          { operationId: follow.operationId, clientRequestId: 'key', status: 'running' },
+        ]);
       expect(coordinator.status('parent', follow.operationId).status).toBe(
         {
           finish: 'running',
@@ -188,6 +201,8 @@ describe('local conversation orchestration', () => {
   });
 
   it('refuses a stale desktop approval when a different prompt takes over', async () => {
+    restart();
+    await expect(coordinator.approve('parent', async () => false)).rejects.toThrow('declined');
     await expect(
       coordinator.approve('parent', async () => {
         coordinator.humanInput('parent', 'new');
@@ -353,7 +368,7 @@ describe('local conversation orchestration', () => {
       );
       const send = vi.spyOn(sessions, 'send');
       const op = await call('start_conversation', start);
-      expect(confirm.mock.calls[0][0]).toContain('gpt-6.1-sol) at low effort');
+      expect(op.link).toBe('[Review](emdash-conversation://open/' + op.conversationId + ')');
       expect(send.mock.calls[0][3]).toMatchObject({ model: start.model, effort: start.effort });
       expect(op.status).toBe('running');
       expect(sessions.configure).toHaveBeenCalledExactlyOnceWith(
@@ -368,7 +383,7 @@ describe('local conversation orchestration', () => {
       await expect(call('start_conversation', { ...start, prompt: 'different' })).rejects.toThrow(
         /Conflicting/
       );
-      expect(confirm).toHaveBeenCalledTimes(1);
+      expect(confirm).not.toHaveBeenCalled();
       const target = { conversationId: op.conversationId };
       expect((await call('get_conversation_status', target)).operation.promptId).toBe(op.promptId);
       complete(op);
@@ -387,10 +402,7 @@ describe('local conversation orchestration', () => {
       expect((await call('cancel_conversation', cancellation)).cancelled).toBe(true);
       await call('cancel_conversation', cancellation);
       expect(cancel).toHaveBeenCalledTimes(1);
-      confirm.mockResolvedValueOnce(false);
       const rename = { clientRequestId: 'name', title: 'New name' };
-      await expect(call('rename_task', rename)).rejects.toThrow();
-      expect(renameTask).not.toHaveBeenCalled();
       await call('rename_task', rename);
       await call('rename_task', rename);
       expect(renameTask).toHaveBeenCalledExactlyOnceWith('project', 'task', 'New name');
@@ -406,12 +418,34 @@ describe('local conversation orchestration', () => {
       });
       expect(isolated.status).toBe('running');
       expect(isolated.taskId).not.toBe('task');
+      expect(resolveConversation(db, 'parent', isolated.conversationId)).toEqual({
+        projectId: 'project',
+        taskId: isolated.taskId,
+        conversationId: isolated.conversationId,
+      });
       expect(createTask.mock.calls[1][1]?.parentTaskId).toBe('task');
       expect(provisionWorkspace).toHaveBeenCalledTimes(2);
+      expect(confirm).not.toHaveBeenCalled();
       states.set('parent', idle());
       await coordinator.reconcile();
       await coordinator.reconcile();
       expect(sent.filter((s) => s.conversationId === 'parent')).toHaveLength(1);
+      expect(send.mock.calls.find(([id]) => id === 'parent')?.[5]).toBe(true);
+
+      seed('unmapped', 'opencode');
+      coordinator.humanInput('unmapped', 'manual');
+      states.set('unmapped', { ...idle(), mode: 'build', active: active('manual') });
+      const unmapped = localScope(db, 'unmapped', 'acp');
+      if (!unmapped) throw new Error('Missing caller');
+      confirm.mockResolvedValueOnce(false);
+      await expect(
+        executeAction(
+          { caller: unmapped, db, check: () => {}, confirm, signal: scope.signal },
+          { name: 'create_task', args: mutations.create_task.parse(task) }
+        )
+      ).rejects.toThrow('not approved');
+      expect(confirm).toHaveBeenCalledTimes(1);
+      expect(createTask).toHaveBeenCalledTimes(2);
     } finally {
       await wire.dispose();
       await server.dispose();
@@ -565,6 +599,67 @@ describe('local conversation orchestration', () => {
     await expect(
       coordinator.request(caller, { ...input, clientRequestId: 'another' })
     ).rejects.toThrow('Concurrent');
+  });
+
+  it('publishes the live row and resolves only available project conversations', async () => {
+    const scope = createScope();
+    const wire = createTestWire(
+      orchestrationContract,
+      createOrchestrationController(fixture.db, scope)
+    );
+    const key = { conversationId: 'parent' };
+    const activity = remote(orchestrationContract.activity, wire.client.activity, { scope })(key)
+      .states.value;
+    try {
+      await whenReady(activity, { scope });
+      expect(snapshot(activity).value?.rows).toEqual([]);
+      const op = await coordinator.request(caller, input);
+      const targetId = op.conversationId;
+      await vi.waitFor(() =>
+        expect(snapshot(activity).value?.rows).toEqual([
+          expect.objectContaining({
+            conversationId: targetId,
+            operationId: op.operationId,
+            status: 'running',
+            title: 'Review',
+            available: true,
+          }),
+        ])
+      );
+      expect(await wire.client.resolve({ ...key, targetId })).toEqual({
+        projectId: 'project',
+        taskId: 'task',
+        conversationId: targetId,
+      });
+      expect(await wire.client.resolve({ ...key, targetId: 'missing' })).toBeNull();
+      complete(op);
+      states.set('parent', idle());
+      await coordinator.reconcile();
+      await vi.waitFor(() =>
+        expect(snapshot(activity).value).toMatchObject({
+          rows: [{ status: 'completed', operationId: op.operationId }],
+          deliveryIds: [deliveries()[0].id],
+        })
+      );
+    } finally {
+      await wire.dispose();
+      await scope.dispose();
+    }
+  });
+
+  it('allows Stop after the parent settles, only for the same child operation', async () => {
+    const op = await coordinator.request(caller, input);
+    states.set('parent', idle());
+    expect(await coordinator.stopFromChat('other', op.operationId)).toBe(false);
+    const child = states.get(op.conversationId);
+    if (!child) throw new Error('Missing child');
+    states.set(op.conversationId, { ...child, generation: 'other' });
+    expect(await coordinator.stopFromChat('parent', op.operationId)).toBe(false);
+    states.set(op.conversationId, child);
+    expect(await coordinator.stopFromChat('parent', op.operationId)).toBe(true);
+    coordinator.humanInput(op.conversationId, 'next');
+    expect(await coordinator.stopFromChat('parent', op.operationId)).toBe(false);
+    expect(cancel).toHaveBeenCalledExactlyOnceWith(op.conversationId, 'turn', 'gen');
   });
 
   it('cancels only an owned operation with the bound control turn and generation', async () => {

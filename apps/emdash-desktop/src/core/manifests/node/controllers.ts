@@ -45,6 +45,7 @@ import { createPromptLibraryWireController } from '@core/features/library/node/w
 import { createMachinesWireController } from '@core/features/machines/node/wire-controller';
 import { createMcpWireController } from '@core/features/mcp/node/wire-controller';
 import { bindToolBackend } from '@core/features/orchestration/node/mcp/backend';
+import { createOrchestrationController } from '@core/features/orchestration/node/wire-controller';
 import type { PreviewServerAccessOperations } from '@core/features/preview-servers/node/preview-server-access-service';
 import { createPreviewServersWireController } from '@core/features/preview-servers/node/wire-controller';
 import type { ProjectAttachmentManager } from '@core/features/projects/api/node/project-attachment-manager';
@@ -458,6 +459,7 @@ export const desktopNodeControllers = {
       return controller;
     },
   },
+  orchestration: { create: ({ db, scope }) => createOrchestrationController(db, scope) },
   previewServers: {
     create: ({ previewServerAccess }) => createPreviewServersWireController(previewServerAccess),
   },

@@ -98,7 +98,8 @@ export interface LocalSessions {
     promptId: string,
     text: string,
     expectedIdle: ExpectedIdle,
-    guard: () => Promise<void>
+    guard: () => Promise<void>,
+    delivery?: boolean
   ): Promise<void>;
   dequeue(conversationId: string, promptId: string): Promise<void>;
   cancel(conversationId: string, expectedTurnId: string, expectedGeneration: string): Promise<void>;

@@ -15,6 +15,7 @@
  *   3. Register the UnitDef in UNIT_REGISTRY.
  */
 
+import { conversationUnitDef } from '@components/rows/conversation/conversation.def';
 import { messageFromItem, messageUnitDef } from '@components/rows/message/message.def';
 import { notificationUnitDef } from '@components/rows/notification/notification.def';
 import { planFromItem, planUnitDef } from '@components/rows/plan/plan.def';
@@ -356,6 +357,7 @@ export const SEGMENTERS: Record<string, ItemSegmenter> = {
   execute: nativePassthrough<ChatItem>('execute', (item) => item, COMPOSITE_CHROME),
   diff: nativePassthrough<ChatItem>('diff', (item) => item, COMPOSITE_CHROME),
   plan: nativePassthrough<ChatItem>('plan', (item) => item, COMPOSITE_CHROME),
+  conversation: nativePassthrough<ChatItem>('conversation', (item) => item, COMPOSITE_CHROME),
   subagent: nativePassthrough<ChatItem>('subagent', (item) => item, COMPOSITE_CHROME),
   'subagent-session': nativePassthrough<ChatItem>(
     'subagent-session',
@@ -401,6 +403,7 @@ export const UNIT_REGISTRY: Record<string, RegistryUnitDef> = {
   thinking: thinkingUnitDef as unknown as RegistryUnitDef,
   'thinking-group': thinkingGroupUnitDef as unknown as RegistryUnitDef,
   'file-op': fileOpUnitDef as unknown as RegistryUnitDef,
+  conversation: conversationUnitDef as unknown as RegistryUnitDef,
   subagent: subagentUnitDef as unknown as RegistryUnitDef,
   'subagent-session': subagentSessionUnitDef as unknown as RegistryUnitDef,
   tool: toolUnitDef as unknown as RegistryUnitDef,

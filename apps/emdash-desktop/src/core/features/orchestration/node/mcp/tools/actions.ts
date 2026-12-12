@@ -6,6 +6,7 @@ import {
   orchestrationActions as actions,
   orchestrationWatches as watches,
 } from '@core/services/app-db/node/schema';
+import { conversationLink } from '../../../api/conversation-link';
 import type { McpSessionScope } from '../../../api/node/mcp-server';
 import { localScope } from '../../local-scope';
 import { interactionModeSchema, runtimeModeSchema, orchestrationSupport } from '../../permissions';
@@ -99,6 +100,10 @@ function receipt(db: AppDb, projectId: string, callerId: string, action: Action,
       workspacePath: task.workspacePath,
       taskId: row.taskId,
       ...coordinator.status(callerId, watch.id),
+      link: conversationLink(
+        watch.targetId,
+        'title' in action.args ? action.args.title : undefined
+      ),
       next: watch.notify
         ? 'Completion is delivered automatically. Do not poll.'
         : 'Use read_conversation with the promptId for the result.',
@@ -207,14 +212,21 @@ export async function executeAction(context: ActionContext, action: Action) {
   ]
     .filter(Boolean)
     .join('\n');
-  const turn = await coordinator.approve(callerId, async () => {
-    check();
-    const accepted = await confirm(detail);
-    if (!accepted)
-      throw new ActionError('Action was not approved. Do not retry without asking the user.');
-    check();
-    return accepted;
-  });
+  const changesTask = isolated || action.name === 'rename_task';
+  const requiresTaskGrant =
+    changesTask && orchestrationSupport(caller.providerId).confirmEachPrompt;
+  const turn = await coordinator.approve(
+    callerId,
+    async () => {
+      check();
+      const accepted = await confirm(detail);
+      if (!accepted)
+        throw new ActionError('Action was not approved. Do not retry without asking the user.');
+      check();
+      return accepted;
+    },
+    requiresTaskGrant
+  );
   const checkWorkspace = () => {
     check();
     const live = localTask(db, projectId, task.taskId);
@@ -225,7 +237,7 @@ export async function executeAction(context: ActionContext, action: Action) {
     await coordinator.verify(turn);
     checkWorkspace();
   };
-  if (isolated || action.name === 'rename_task') await guard();
+  if (changesTask) await guard();
   else checkWorkspace();
   const duplicate = existing();
   if (duplicate) return duplicate;

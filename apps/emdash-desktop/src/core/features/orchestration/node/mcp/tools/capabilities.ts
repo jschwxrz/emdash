@@ -145,7 +145,8 @@ export async function buildCapabilitiesPayload(
     orchestration: {
       ...defaultLimits,
       actions: caller.runtime === 'acp',
-      requiresConfirmation: true,
+      requiresConfirmation: false,
+      confirmationPolicy: 'unverified-origin-or-permissions',
       scope: 'local-project',
       delivery: 'async',
     },

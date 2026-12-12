@@ -151,10 +151,24 @@ export function decodeSessionUpdate(update: SessionUpdate): NormalizedEvent {
     }
 
     case 'tool_call': {
+      // Keep just the correlation id on replay, never persist the full tool arguments.
+      const raw = update.rawInput as {
+        clientRequestId?: unknown;
+        arguments?: { clientRequestId?: unknown };
+      } | null;
+      const requestId =
+        /(?:^|[.:_\s])emdash[.:_\s]+(?:start_conversation|create_task|send_message)$/i.test(
+          update.title
+        )
+          ? (raw?.arguments?.clientRequestId ?? raw?.clientRequestId)
+          : undefined;
       const terminalId = extractTerminalId(update);
       const inputSummary = extractInputSummary(update);
       return {
         kind: 'tool_call',
+        ...(typeof requestId === 'string' && requestId.length <= 128
+          ? { clientRequestId: requestId.trim() }
+          : {}),
         toolCallId: update.toolCallId,
         title: update.title,
         toolKind: update.kind ?? null,
