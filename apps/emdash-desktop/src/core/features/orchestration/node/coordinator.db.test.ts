@@ -152,6 +152,25 @@ describe('local conversation orchestration', () => {
     });
   });
 
+  it('refuses dispatch when the caller takes over during the final target snapshot', async () => {
+    const send = sessions.send;
+    sessions.send = async (...args) => {
+      const targetId = args[0];
+      const snapshot = sessions.snapshot;
+      sessions.snapshot = async (id) => {
+        const state = await snapshot(id);
+        if (id === targetId) {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          coordinator.humanInput('parent', 'new-human-prompt');
+        }
+        return state;
+      };
+      return send(...args);
+    };
+    await expect(coordinator.request(caller, input)).rejects.toThrow();
+    expect(sent).toHaveLength(0);
+  });
+
   it('reserves once under concurrent retries and rejects conflicting keys and cycles', async () => {
     const [a, b] = await Promise.all([
       coordinator.request(caller, input),

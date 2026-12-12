@@ -351,7 +351,10 @@ export class OrchestrationCoordinator {
     const confirm = checkMode(selection, root, { provider: w.callerProvider, mode: w.callerMode });
     const generation = target.generation;
     const guard = async () => {
-      const [, live] = await Promise.all([authorize(), this.sessions.snapshot(w.targetId)]);
+      // A slow target lookup can outlast the caller's turn. Recheck the caller
+      // last. The ACP worker independently guards target state on receipt.
+      const live = await this.sessions.snapshot(w.targetId);
+      await authorize();
       this.scope(w.targetId, root, w.provider);
       if (
         !live ||
