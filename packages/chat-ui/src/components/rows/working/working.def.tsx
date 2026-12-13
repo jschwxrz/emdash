@@ -26,9 +26,16 @@ export const workingUnitDef = defineUnit<WorkingItem, { rowH: number }>({
       onCleanup(() => clearInterval(timer));
     });
     const label = () => {
-      if (props.data.startedAt === undefined) return 'Working…';
       const seconds = elapsedSeconds();
       const duration = seconds < 60 ? `${seconds}s` : formatTurnDuration(seconds * 1000);
+      if (props.data.retryReason) {
+        const status =
+          props.data.retryReason === 'overloaded' ? 'Server busy · Retrying' : 'Retrying';
+        return props.data.startedAt === undefined ? status : `${status} · ${duration}`;
+      }
+      if (props.data.startedAt === undefined) return 'Working…';
+      // Some providers retry silently. Elapsed time alone cannot identify the cause.
+      if (props.data.awaitingResponse && seconds >= 30) return `Waiting for response · ${duration}`;
       return `Working for ${duration}`;
     };
 
@@ -43,7 +50,9 @@ export const workingUnitDef = defineUnit<WorkingItem, { rowH: number }>({
           'font-variant-numeric': 'tabular-nums',
         }}
       >
-        {label()}
+        <span style={{ overflow: 'hidden', 'white-space': 'nowrap', 'text-overflow': 'ellipsis' }}>
+          {label()}
+        </span>
       </div>
     );
   },

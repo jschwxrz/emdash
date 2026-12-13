@@ -490,7 +490,7 @@ describe('local conversation orchestration', () => {
       expect(create.mock.calls[0][0].options).toEqual({});
     } else {
       expect(expected.confirmUntil).toBeUndefined();
-      expect(expected.mode).toBe(provider === 'claude' ? 'default' : 'read-only');
+      expect(expected.mode).toBe(provider === 'codex' ? 'read-only' : 'default');
     }
     complete(op);
     states.set(op.conversationId, { ...idle(), mode: expected.mode });
@@ -505,6 +505,22 @@ describe('local conversation orchestration', () => {
     expect(create).toHaveBeenCalledTimes(1);
     expect(send.mock.calls[1][3]).toEqual(expected);
   });
+  it('starts Antigravity in Auto under full access without a redundant permission handoff', async () => {
+    states.set('parent', { ...idle(), mode: 'agent-full-access', active: active('human') });
+    const create = vi.spyOn(sessions, 'create');
+    const send = vi.spyOn(sessions, 'send');
+    const op = await coordinator.request(caller, {
+      ...input,
+      provider: 'antigravity',
+      mode: 'inherit',
+      model: 'gemini-4-neon',
+    });
+    expect(op.status).toBe('running');
+    expect(create.mock.calls[0][0].options).toEqual({ mode: 'auto' });
+    expect(send.mock.calls[0][3]).toMatchObject({ mode: 'auto', model: 'gemini-4-neon' });
+    expect(send.mock.calls[0][3].confirmUntil).toBeUndefined();
+  });
+
   it('requires a new confirmation when returning to an unmapped caller', async () => {
     seed('other', 'opencode');
     coordinator.humanInput('other', 'manual');
@@ -648,6 +664,15 @@ describe('local conversation orchestration', () => {
           }),
         ])
       );
+      expect(conversationActivity(fixture.db, targetId).messages).toEqual([
+        {
+          promptId: op.promptId,
+          conversationId: 'parent',
+          title: 'Review',
+          providerId: 'codex',
+          available: true,
+        },
+      ]);
       expect(await wire.client.resolve({ ...key, targetId })).toEqual({
         projectId: 'project',
         taskId: 'task',
@@ -660,7 +685,13 @@ describe('local conversation orchestration', () => {
       await vi.waitFor(() =>
         expect(snapshot(activity).value).toMatchObject({
           rows: [{ status: 'completed', operationId: op.operationId }],
-          deliveryIds: [deliveries()[0].id],
+          messages: [
+            {
+              promptId: deliveries()[0].id,
+              conversationId: targetId,
+              report: { sourcePromptId: op.promptId, text: 'finished', status: 'completed' },
+            },
+          ],
         })
       );
     } finally {

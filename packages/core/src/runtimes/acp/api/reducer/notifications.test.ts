@@ -15,6 +15,38 @@ const message = (
 ): NormalizedEvent => ({ kind: 'message', role, text, messageId });
 const parser = () => new AcpTranscriptParser({ conversationId: 'notices' });
 
+describe('provider retries', () => {
+  const retry = { kind: 'response_retry', reason: 'overloaded' } as const;
+  it('updates only the live turn and clears on the first foreground output', () => {
+    const p = parser();
+    expect(p.advancesForeground(retry)).toBe(false);
+    p.pushEvent(retry, 0);
+    expect(p.activeTurn).toBeNull();
+    p.pushEvent(message('user', 'hi'), 1);
+    p.pushEvent(retry, 2);
+    p.pushEvent(notice, 3);
+    const live = p.activeTurn;
+    expect(transcriptTurnSchema.parse(live).retryReason).toBe('overloaded');
+    expect(p.historyRevision).toBe(0);
+    p.pushEvent(message('assistant', 'Hello'), 4);
+    expect(live?.retryReason).toBe('overloaded');
+    expect(p.activeTurn?.retryReason).toBeUndefined();
+    p.pushEvent(retry, 5);
+    p.settleTurn({ kind: 'cancelled' }, 6);
+    expect(p.history[0]).not.toHaveProperty('retryReason');
+    expect(p.history[0].items).toHaveLength(3);
+  });
+
+  it('ignores retry notices during replay', () => {
+    const p = parser();
+    p.beginReplay();
+    p.pushEvent(message('user', 'hi'));
+    p.pushEvent(retry);
+    expect(p.activeTurn?.retryReason).toBeUndefined();
+    p.endReplay();
+  });
+});
+
 describe('passive transcript notifications', () => {
   it('records an idle first notice without a user, outcome, or active turn', () => {
     const p = parser();

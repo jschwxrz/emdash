@@ -15,7 +15,7 @@
  */
 
 import type { SessionUpdate, ToolCallContent, ToolCallLocation } from '@agentclientprotocol/sdk';
-import { isHiddenContextBlock } from '../models/prompt';
+import { isHiddenContextBlock, replayReportRef } from '../models/prompt';
 import type {
   NormalizedDiff,
   NormalizedEvent,
@@ -122,7 +122,18 @@ export function decodeSessionUpdate(update: SessionUpdate): NormalizedEvent {
   switch (update.sessionUpdate) {
     case 'user_message_chunk': {
       if (update.content.type !== 'text' || !update.content.text) return { kind: 'ignored' };
-      if (isHiddenContextBlock(update.content.text)) return { kind: 'ignored' };
+      if (isHiddenContextBlock(update.content.text)) {
+        const ref = replayReportRef(update.content.text);
+        return ref
+          ? {
+              kind: 'message',
+              role: 'user',
+              text: '',
+              messageId: update.messageId ?? null,
+              replayReportRef: ref,
+            }
+          : { kind: 'ignored' };
+      }
       return {
         kind: 'message',
         role: 'user',

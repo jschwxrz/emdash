@@ -6,7 +6,7 @@ import {
   type TranscriptSubagent,
 } from '@emdash/core/runtimes/acp/api/client';
 import { clsx } from 'clsx';
-import { createSignal, onCleanup, Show } from 'solid-js';
+import { createEffect, createSignal, onCleanup, Show } from 'solid-js';
 import {
   avatar,
   avatarFallback,
@@ -32,50 +32,54 @@ const STATUS_DOT = {
   stopped: statusDotStopped,
 } as const;
 
-function SubagentSessionRow(props: { data: TranscriptSubagent }) {
-  const commands = useCommands();
-  const presentation = () => subagentPresentation(props.data);
+export function SubagentRow(props: {
+  sessionId?: string;
+  name: string;
+  provider?: string;
+  description?: string;
+  label: string;
+  icon?: string;
+  tone: keyof typeof STATUS_DOT;
+  working: boolean;
+  startedAt: number;
+  endedAt?: number | null;
+  replayed?: boolean;
+  disabled?: boolean;
+  onOpen: () => void;
+}) {
   const [now, setNow] = createSignal(Date.now());
-  const timer = window.setInterval(() => {
-    if (presentation().working) setNow(Date.now());
-  }, 1000);
-  onCleanup(() => window.clearInterval(timer));
-
+  createEffect(() => {
+    if (!props.working) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    onCleanup(() => window.clearInterval(timer));
+  });
   const elapsed = () =>
     formatElapsed(
-      (presentation().working ? now() : (props.data.endedAt ?? now())) - props.data.startedAt
+      Math.max(0, (props.working ? now() : (props.endedAt ?? now())) - props.startedAt)
     );
-  const name = () => props.data.title ?? 'Subagent';
-  const icon = () => commands().subagentIcon?.();
-  const open = () =>
-    commands().onOpenSubagent?.({
-      sessionId: props.data.sessionId,
-      title: props.data.title,
-      itemId: props.data.id,
-    });
-
   return (
     <button
       type="button"
       class={row}
-      data-subagent-session={props.data.sessionId}
-      aria-label={`Open subagent ${name()}, ${presentation().label}`}
-      onClick={open}
+      data-subagent-session={props.sessionId}
+      aria-label={`Open ${props.provider ?? 'subagent'} ${props.name}, ${props.label}`}
+      disabled={props.disabled}
+      onClick={props.onOpen}
     >
       <span class={avatar} aria-hidden="true">
         <Show
-          when={icon()}
-          fallback={<span class={avatarFallback}>{name().slice(0, 1).toUpperCase()}</span>}
+          when={props.icon}
+          fallback={<span class={avatarFallback}>{props.name.slice(0, 1).toUpperCase()}</span>}
         >
           {(src) => <img class={avatarIcon} src={src()} alt="" draggable={false} />}
         </Show>
-        <span class={STATUS_DOT[presentation().tone]} />
+        <span data-agent-status={props.tone} class={STATUS_DOT[props.tone]} />
       </span>
       <span class={text}>
-        <span class={clsx(title, presentation().working && textShimmer)} title={name()}>
-          {name()}
+        <span class={clsx(title, props.working && textShimmer)} title={props.name}>
+          {props.name}
         </span>
-        <Show when={props.data.description}>
+        <Show when={props.description}>
           {(description) => (
             <span class={subtitle} title={description()}>
               {description()}
@@ -84,9 +88,9 @@ function SubagentSessionRow(props: { data: TranscriptSubagent }) {
         </Show>
       </span>
       <span class={meta}>
-        <span>{presentation().label}</span>
+        <span>{props.label}</span>
         {/* A replayed row's times are when it was replayed, not how long it ran. */}
-        <Show when={!props.data.replayed}>
+        <Show when={!props.replayed}>
           <span>{elapsed()}</span>
         </Show>
         <span class={chevron} aria-hidden="true">
@@ -94,6 +98,32 @@ function SubagentSessionRow(props: { data: TranscriptSubagent }) {
         </span>
       </span>
     </button>
+  );
+}
+
+function SubagentSessionRow(props: { data: TranscriptSubagent }) {
+  const commands = useCommands();
+  const presentation = () => subagentPresentation(props.data);
+  return (
+    <SubagentRow
+      sessionId={props.data.sessionId}
+      name={props.data.title ?? 'Subagent'}
+      description={props.data.description}
+      label={presentation().label}
+      icon={commands().subagentIcon?.()}
+      working={presentation().working}
+      tone={presentation().tone}
+      startedAt={props.data.startedAt}
+      endedAt={props.data.endedAt}
+      replayed={props.data.replayed}
+      onOpen={() =>
+        commands().onOpenSubagent?.({
+          sessionId: props.data.sessionId,
+          title: props.data.title,
+          itemId: props.data.id,
+        })
+      }
+    />
   );
 }
 

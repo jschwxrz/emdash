@@ -173,7 +173,7 @@ you select an OrcaRouter model from the OpenCode model picker.
 - Antigravity Chat uses the [native ACP server](https://antigravity.google/docs/cli/acp/)
   over stdio. Check `agy acp --help` and sign in with `agy` or `agy acp --login` before
   starting Chat. ACP reports model and thinking level separately. Terminal passes the family ID
-  to `--model`. The adapter leaves permission decisions with the user.
+  to `--model`. Chat uses the native Default, Accept edits, Auto and Plan modes. The user handles remaining permission requests.
 - Antigravity CLI installs lifecycle hooks in `~/.gemini/config/plugins/emdash/` to report
   working and completion status while preserving existing user hooks.
 - Muse Code installs managed hooks through `managed_hooks_path` in `settings.json`.

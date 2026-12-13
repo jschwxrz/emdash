@@ -1,8 +1,20 @@
-import type { ChatItem, ChatConversation, TranscriptTurn, ToolNode } from '@/model';
+import type {
+  ChatItem,
+  ChatAgentMessage,
+  ChatConversation,
+  TranscriptTurn,
+  ToolNode,
+} from '@/model';
 
 export type ConversationActivity = {
   rows: readonly Omit<ChatConversation, 'kind' | 'id'>[];
-  deliveryIds: readonly string[];
+  messages: readonly (Pick<
+    ChatAgentMessage,
+    'conversationId' | 'title' | 'providerId' | 'available'
+  > & {
+    promptId: string;
+    report?: { sourcePromptId: string; text: string; status: string; truncated: boolean };
+  })[];
 };
 
 // A host record is the only source of a row. Tool arguments can locate a
@@ -10,7 +22,14 @@ export type ConversationActivity = {
 export function indexConversationActivity(activity: ConversationActivity) {
   const prompts = new Map<string, ChatConversation[]>();
   const requests = new Map<string, ChatConversation>();
-  const deliveries = new Set(activity.deliveryIds);
+  const messages = new Map<string, ConversationActivity['messages'][number][]>();
+  const reportPrompts = new Map<string, string>();
+  for (const entry of activity.messages) {
+    const list = messages.get(entry.promptId) ?? [];
+    list.push(entry);
+    messages.set(entry.promptId, list);
+    if (entry.report) reportPrompts.set(entry.report.sourcePromptId, entry.promptId);
+  }
   for (const record of activity.rows) {
     const row: ChatConversation = {
       ...record,
@@ -22,7 +41,7 @@ export function indexConversationActivity(activity: ConversationActivity) {
     prompts.set(row.callerPromptId, list);
     requests.set(row.clientRequestId, row);
   }
-  return { prompts, requests, deliveries };
+  return { prompts, requests, messages, reportPrompts };
 }
 
 export type ActivityIndex = ReturnType<typeof indexConversationActivity>;
@@ -32,7 +51,8 @@ export function isDelivery(item: TranscriptTurn['items'][number], index?: Activi
     item.kind === 'message' &&
     item.role === 'user' &&
     !item.attachments?.length &&
-    ((!item.text && !!item.promptId) || (!!item.promptId && index?.deliveries.has(item.promptId)))
+    ((!item.text && !!(item.promptId || item.replayReportRef)) ||
+      (!!item.promptId && index?.messages.has(item.promptId)))
   );
 }
 
@@ -42,7 +62,7 @@ export function conversationItems(
   turn: TranscriptTurn,
   index?: ActivityIndex
 ): readonly ChatItem[] {
-  if (!index || (!index.requests.size && !index.deliveries.size)) {
+  if (!index || (!index.requests.size && !index.messages.size)) {
     return turn.items.some((item) => isDelivery(item))
       ? turn.items.filter((item) => !isDelivery(item))
       : turn.items;
@@ -84,7 +104,24 @@ export function conversationItems(
     return [];
   };
   for (const item of turn.items) {
-    if (isDelivery(item, index)) continue;
+    if (isDelivery(item, index) && item.kind === 'message') {
+      const key =
+        item.promptId ?? (item.replayReportRef && index.reportPrompts.get(item.replayReportRef));
+      for (const entry of (key && index.messages.get(key)) || []) {
+        const report = entry.report;
+        projected.push({
+          kind: 'agent-message',
+          id: item.id + ':sender:' + (report?.sourcePromptId ?? entry.conversationId),
+          conversationId: entry.conversationId,
+          providerId: entry.providerId,
+          title: entry.title,
+          available: entry.available,
+          text: report ? report.text + (report.truncated ? '…' : '') : item.text,
+          outcome: report?.status,
+        });
+      }
+      continue;
+    }
     if ('toolCallId' in item || item.kind === 'tool-group') projected.push(...projectTool(item));
     else projected.push(item);
   }

@@ -759,6 +759,7 @@ export function foldItem(
         role: event.role,
         text: event.text,
         ...(event.promptId ? { promptId: event.promptId } : {}),
+        ...(event.replayReportRef ? { replayReportRef: event.replayReportRef } : {}),
         ...(event.attachments?.length ? { attachments: event.attachments } : {}),
       };
       return [...items, newMsg];

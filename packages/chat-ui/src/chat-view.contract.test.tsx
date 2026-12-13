@@ -359,6 +359,24 @@ describe('scroll range at the fit boundary', () => {
     f.canvas.querySelector(`[data-user-card="${id}"]`)!.getBoundingClientRect().top -
     f.scroll.getBoundingClientRect().top;
 
+  it('aligns the first prompt with the latest pinned prompt in another pane', async () => {
+    const short = await mount(['Hi!']);
+    const long = await mount(Array<string>(10).fill('Hi!'));
+    try {
+      await finishPinnedTurn(long);
+      expect(short.scroll.scrollTop).toBe(0);
+      const pinned = promptInset(long);
+      expect(pinned).toBe(8);
+      expect(promptInset(short, 'user-0')).toBe(pinned);
+      long.scroll.scrollTop = 0;
+      await nextPaint();
+      expect(promptInset(long, 'user-0')).toBe(pinned);
+    } finally {
+      short.dispose();
+      long.dispose();
+    }
+  });
+
   async function park(f: Fixture, up: number) {
     f.scroll.scrollTop -= up;
     // Let the real gesture settle before changing the layout underneath it.
@@ -422,8 +440,8 @@ describe('scroll range at the fit boundary', () => {
         f.view.setModel(f.state);
         await nextPaint();
         await nextPaint();
-        // main: no gap below the viewport; same-turn regeneration ends at 1386, not 1163.
-        expect(f.scroll.scrollTop).toBe(change === 'append' ? 1278 : 1386);
+        // Regeneration follows the new end of the reply.
+        expect(f.scroll.scrollTop).toBe(change === 'append' ? 1254 : 1362);
         expect(f.scroll.scrollHeight - f.scroll.clientHeight - f.scroll.scrollTop).toBe(0);
       } finally {
         f.dispose();
@@ -560,9 +578,9 @@ describe('scroll range at the fit boundary', () => {
             expect(scroll.scrollHeight).toBe(height);
           }
         };
-        // main: bottom=1164, height=1664; no unrequested movement on any nudge or return.
-        expect(bottom).toBe(1164);
-        expect(height).toBe(1664);
+        // No unrequested movement on any nudge or return.
+        expect(bottom).toBe(1140);
+        expect(height).toBe(1640);
         await checkScroll(bottom, () => view.scrollToBottom());
         view.setScrollMode(pinTopMode('outgoing'));
         for (const delta of [1, 47, 49]) {
@@ -611,6 +629,8 @@ describe('scroll range at the fit boundary', () => {
       scroll.focus({ preventScroll: true });
       await userEvent.keyboard('{PageUp}');
       await expect.poll(() => scroll.scrollTop).toBeLessThan(bottom - 100);
+      expect(getComputedStyle(scroll).outlineStyle).toBe('solid');
+      expect(getComputedStyle(scroll).outlineOffset).toBe('-1px');
       expect(f.state.scroll.get().kind).toBe('anchor');
       await userEvent.keyboard('{End}');
       await expect.poll(() => scroll.scrollTop).toBe(bottom);
@@ -644,7 +664,7 @@ describe('scroll range at the fit boundary', () => {
     const f = await mount([paragraphs(6), 'Hi!'], zoom);
     try {
       const natural = parseFloat(f.canvas.style.height);
-      expect(natural).toBe(496);
+      expect(natural).toBe(472);
       f.host.style.height = `${natural + 1}px`;
       await nextPaint();
       let peak = 0;
@@ -699,7 +719,7 @@ describe('scroll range at the fit boundary', () => {
         f.view.scrollToBottom();
         const initial = f.scroll.scrollTop;
         const grow = await movement(f.scroll, () => {
-          f.composer.style.height = '260px';
+          f.composer.style.height = '284px';
         });
         const grown = f.scroll.scrollTop;
         const gap =
@@ -708,10 +728,10 @@ describe('scroll range at the fit boundary', () => {
         const shrink = await movement(f.scroll, () => {
           f.composer.style.height = '80px';
         });
-        // main: the full pin is 268 / 952. Only the two-turn chat fits at 80px.
-        expect(initial).toBe(n === 2 ? 0 : 952);
-        expect(grown).toBe(n === 2 ? 268 : 952);
-        expect(gap).toBe(168);
+        // Only the two-turn chat fits at 80px. Both prompts are fully covered at 284px.
+        expect(initial).toBe(n === 2 ? 0 : 928);
+        expect(grown).toBe(n === 2 ? 244 : 928);
+        expect(gap).toBe(144);
         expect(f.scroll.scrollTop).toBe(initial);
         expect(Math.max(grow, shrink)).toBe(Math.abs(grown - initial));
       } finally {
@@ -747,8 +767,8 @@ describe('scroll range at the fit boundary', () => {
         expect(wide).toBe(0);
         expect(peak).toBeLessThanOrEqual(narrow);
         // Rewrapping the reply uses natural overflow. Rewrapping the earlier turn
-        // puts the last prompt fully behind the composer, granting main's full pin.
-        expect(narrow).toBe(wrap === 'reply' ? 186 : 508);
+        // puts the last prompt fully behind the composer, granting the full pin range.
+        expect(narrow).toBe(wrap === 'reply' ? 162 : 484);
         expect(gap).toBe(wrap === 'reply' ? 24 : 346);
         expect(f.scroll.scrollTop).toBe(0);
       } finally {
@@ -767,21 +787,21 @@ describe('scroll range at the fit boundary', () => {
       const card = f.canvas.querySelector<HTMLElement>('[data-user-card="pending"]')!;
       const inset = () => card.getBoundingClientRect().top - f.scroll.getBoundingClientRect().top;
       expect(f.scroll.scrollTop).toBe(0);
-      expect(inset()).toBe(276);
+      expect(inset()).toBe(252);
       let scrolls = 0;
       f.scroll.addEventListener('scroll', () => scrolls++);
-      await movement(f.scroll, () => f.view.setContentPadding({ bottom: 440 }));
+      await movement(f.scroll, () => f.view.setContentPadding({ bottom: 464 }));
       expect(inset()).toBe(8);
       expect(scrolls).toBe(1);
-      await movement(f.scroll, () => f.view.setContentPadding({ top: 12, bottom: 440 }));
+      await movement(f.scroll, () => f.view.setContentPadding({ top: 12, bottom: 464 }));
       expect(inset()).toBe(8);
       expect(scrolls).toBe(2);
       // When the prompt is only partly covered, the pin has an intermediate
       // position too. It must not switch from unpinned to fully pinned in one pixel.
       const full = f.scroll.scrollTop;
-      await movement(f.scroll, () => f.view.setContentPadding({ bottom: 405, top: 0 }));
+      await movement(f.scroll, () => f.view.setContentPadding({ bottom: 429, top: 0 }));
       const partial = f.scroll.scrollTop;
-      const step = await movement(f.scroll, () => f.view.setContentPadding({ bottom: 406 }));
+      const step = await movement(f.scroll, () => f.view.setContentPadding({ bottom: 430 }));
       expect(partial).toBeGreaterThan(0);
       expect(partial).toBeLessThan(full);
       expect(step).toBeLessThanOrEqual(4);
@@ -1007,7 +1027,7 @@ describe('ChatView.setModel', () => {
             overflow: scroll.scrollHeight - scroll.clientHeight,
           };
         };
-        const fittedLayout = { inset: 32, scrollTop: 0, overflow: 0 };
+        const fittedLayout = { inset: 8, scrollTop: 0, overflow: 0 };
 
         view.setModel(short);
         if (source === 'saved history') {
@@ -1181,6 +1201,40 @@ describe('compact transcript activity', () => {
     role: 'assistant',
     text: 'Here is the final answer',
   } as const;
+
+  it('distinguishes a quiet turn from confirmed retries and clears the status on progress', async () => {
+    const context = createChatContext({ theme: DEFAULT_THEME });
+    const state = createChatState(context);
+    const host = document.createElement('div');
+    host.style.cssText = 'position:fixed;top:0;left:0;width:440px;height:560px;';
+    document.body.append(host);
+    const view = createChatView({ context, state, parent: host, compactActivity: true });
+    const turn: TranscriptTurn = {
+      id: 'quiet',
+      seq: 0,
+      initiator: 'user',
+      startedAt: Date.now() - 230_000,
+      items: [{ kind: 'message', id: 'question', seq: 0, role: 'user', text: 'hi' }],
+    };
+    try {
+      const label = () => host.textContent;
+      state.transcript.activeTurn.set(turn, 'generating');
+      await expect.poll(label).toContain('Waiting for response · 3m');
+      state.transcript.activeTurn.set({ ...turn, retryReason: 'overloaded' });
+      await expect.poll(label).toContain('Server busy · Retrying · 3m');
+      state.transcript.activeTurn.set({ ...turn, retryReason: 'other' });
+      await expect.poll(label).not.toContain('Server busy');
+      expect(label()).toContain('Retrying · 3m');
+      state.transcript.activeTurn.set({ ...turn, items: [...turn.items, assistantReply] });
+      await expect.poll(label).toContain('Working for 3m');
+      expect(label()).not.toContain('Retrying');
+    } finally {
+      view.dispose();
+      state.dispose();
+      context.dispose();
+      host.remove();
+    }
+  });
 
   it('folds streaming reasoning and tools and keeps the disclosure open through completion', async () => {
     const context = createChatContext({ theme: DEFAULT_THEME });
@@ -1570,7 +1624,7 @@ describe('compact transcript activity', () => {
     }
   });
 
-  it('keeps a subagent batch visible while a child runs and folds it once all settle', async () => {
+  it('keeps a subagent batch visible and clickable after all children settle', async () => {
     const context = createChatContext({ theme: DEFAULT_THEME });
     const state = createChatState(context);
     const host = document.createElement('div');
@@ -1638,14 +1692,15 @@ describe('compact transcript activity', () => {
           items: [one, { ...two, state: 'idle', outcome: 'failed' }, assistantReply, late],
         },
       ]);
-      const settled = () =>
-        host.querySelector<HTMLElement>('[data-activity-group="turn"] > [data-collapse-id]');
-      await expect.poll(() => settled()?.textContent).toContain('Worked');
-      expect(settled()?.querySelector('[aria-label="error"]')).not.toBeNull();
-      expect(host.querySelector('[data-subagent-session="session-two"]')).toBeNull();
+      await expect.poll(() => batch()?.textContent).not.toContain('running');
+      expect(batch()?.textContent).toContain('2 subagents');
+      expect(batch()?.querySelector('[aria-label="error"]')).not.toBeNull();
+      expect(host.querySelector('[data-activity-group="turn"]')).toBeNull();
       expect(host.querySelector('[data-subagent-session="session-late"]')).not.toBeNull();
+      expect(
+        host.querySelector('[data-subagent-session="session-one"] [data-agent-status="done"]')
+      ).not.toBeNull();
 
-      settled()?.click();
       const completedChild = await waitFor(() =>
         host.querySelector<HTMLButtonElement>('[data-subagent-session="session-two"]')
       );

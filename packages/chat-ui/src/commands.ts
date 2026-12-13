@@ -106,7 +106,7 @@ export type ChatCommands = {
   onOpenConversation?: (conversationId: string) => void | Promise<void>;
   onStopConversation?: (operationId: string) => Promise<void>;
   /** Image source for the agent icon shown on subagent rows. */
-  subagentIcon?: () => string | undefined;
+  subagentIcon?: (providerId?: string) => string | undefined;
 };
 
 export type ScrollToItemOptions = {

@@ -266,7 +266,7 @@ export function createChatState(ctx: ChatContext, opts?: ChatStateOptions): Chat
     conversationActivity,
     setConversationActivity: (activity) =>
       setActivity(
-        activity.rows.length || activity.deliveryIds.length
+        activity.rows.length || activity.messages.length
           ? indexConversationActivity(activity)
           : undefined
       ),

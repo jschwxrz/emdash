@@ -135,12 +135,24 @@ export function flattenTier(
   for (const turn of turns) {
     const items = conversationItems(turn, ctx.conversationActivity);
     const displayItems = ctx.compactActivity ? groupTurnActivity(turn, ctx.active, items) : items;
-    let working = ctx.active && (ctx.compactActivity || shouldShowWorking(items));
+    const awaitingResponse = ctx.active && shouldShowWorking(items);
+    let working = ctx.active && (ctx.compactActivity || awaitingResponse || !!turn.retryReason);
     const showWorking = () =>
-      processItem({ kind: 'working', id: `${turn.id}:working`, startedAt: turn.startedAt });
+      processItem({
+        kind: 'working',
+        id: `${turn.id}:working`,
+        startedAt: turn.startedAt,
+        retryReason: turn.retryReason,
+        awaitingResponse,
+      });
     for (let i = 0; i < displayItems.length;) {
       const item = displayItems[i];
-      if (working && ctx.compactActivity && !(item.kind === 'message' && item.role === 'user')) {
+      if (
+        working &&
+        ctx.compactActivity &&
+        item.kind !== 'agent-message' &&
+        !(item.kind === 'message' && item.role === 'user')
+      ) {
         showWorking();
         working = false;
       }
@@ -169,7 +181,10 @@ export function flattenTier(
 
 function shouldShowWorking(items: readonly ChatItem[]): boolean {
   return !items.some(
-    (item) => item.kind !== 'notification' && (item.kind !== 'message' || item.role === 'assistant')
+    (item) =>
+      item.kind !== 'notification' &&
+      item.kind !== 'agent-message' &&
+      (item.kind !== 'message' || item.role === 'assistant')
   );
 }
 

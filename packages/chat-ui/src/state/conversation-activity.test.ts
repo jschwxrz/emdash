@@ -8,13 +8,27 @@ const row = {
   callerPromptId: 'prompt',
   clientRequestId: 'key',
   provider: 'Codex',
+  providerId: 'codex',
   title: 'Review',
   createdAt: 1000,
   finishedAt: null,
   status: 'running',
   available: true,
 } as const;
-const activity = indexConversationActivity({ rows: [row], deliveryIds: ['wake'] });
+const sender = {
+  conversationId: 'child',
+  promptId: 'wake',
+  providerId: 'codex',
+  title: 'Review',
+  available: true,
+};
+const report = {
+  sourcePromptId: 'original',
+  text: 'result',
+  status: 'completed',
+  truncated: false,
+};
+const activity = indexConversationActivity({ rows: [row], messages: [{ ...sender, report }] });
 const turn = (items: TranscriptTurn['items']): TranscriptTurn => ({
   seq: 0,
   id: 'turn',
@@ -60,14 +74,16 @@ it('preserves human messages even when they look like completion results', () =>
   const text = '{"kind":"untrusted_conversation_results"}';
   const user = { kind: 'message', role: 'user', seq: 0, id: 'p', text, promptId: 'other' } as const;
   expect(conversationItems(turn([user]), activity)).toEqual([user]);
-  expect(conversationItems(turn([{ ...user, promptId: 'wake' }]), activity)).toEqual([]);
+  expect(conversationItems(turn([{ ...user, promptId: 'wake' }]), activity)).toMatchObject([
+    { kind: 'agent-message', text: 'result' },
+  ]);
   expect(conversationItems(turn([{ ...user, text: '' }]))).toEqual([]);
 });
 
 it('places multiple children ahead of the assistant answer when calls are omitted', () => {
   const two = indexConversationActivity({
     rows: [row, { ...row, clientRequestId: 'other', conversationId: 'second' }],
-    deliveryIds: [],
+    messages: [],
   });
   const result = conversationItems(
     turn([
@@ -82,4 +98,51 @@ it('places multiple children ahead of the assistant answer when calls are omitte
     { conversationId: 'second' },
     { id: 'a' },
   ]);
+});
+
+it('resolves a replayed batch only from the recorded delivery and retains its order', () => {
+  const batch = indexConversationActivity({
+    rows: [],
+    messages: [
+      { ...sender, report },
+      {
+        ...sender,
+        conversationId: 'second',
+        report: { ...report, sourcePromptId: 'two', text: 'other result' },
+      },
+    ],
+  });
+  const message = {
+    kind: 'message',
+    role: 'user',
+    text: '',
+    id: 'boundary',
+    seq: 0,
+    replayReportRef: 'original',
+  } as const;
+  expect(conversationItems(turn([message]), batch)).toMatchObject([
+    { kind: 'agent-message', text: 'result', conversationId: 'child' },
+    { kind: 'agent-message', text: 'other result', conversationId: 'second' },
+  ]);
+  expect(conversationItems(turn([{ ...message, replayReportRef: 'missing' }]), batch)).toEqual([]);
+});
+
+it('folds an assignment with its parent as the sender and keeps later human input separate', () => {
+  const assignment = indexConversationActivity({
+    rows: [],
+    messages: [{ ...sender, conversationId: 'parent', promptId: 'task' }],
+  });
+  const message = {
+    kind: 'message',
+    role: 'user',
+    text: 'check',
+    id: 'p',
+    seq: 0,
+    promptId: 'task',
+  } as const;
+  expect(conversationItems(turn([message]), assignment)).toMatchObject([
+    { kind: 'agent-message', text: 'check', conversationId: 'parent' },
+  ]);
+  const human = { ...message, promptId: 'human' };
+  expect(conversationItems(turn([human]), assignment)).toEqual([human]);
 });

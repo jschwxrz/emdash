@@ -39,6 +39,9 @@ export const scrollContainer = style({
   overflowX: 'hidden',
   overflowY: 'auto',
   scrollbarGutter: 'stable',
+  selectors: {
+    '&:focus-visible': { outline: `1px solid ${vars.fgMuted}`, outlineOffset: '-1px' },
+  },
   '@media': {
     '(pointer: fine)': {
       selectors: {
