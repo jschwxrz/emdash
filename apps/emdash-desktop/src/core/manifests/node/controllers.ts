@@ -21,6 +21,7 @@ import {
 } from '@core/features/browser/node/wire-controller';
 import { createCatalogWireController } from '@core/features/catalog/node/wire-controller';
 import type { CompensationRunner } from '@core/features/conversations/node/createConversation';
+import { getProviderSettingsService } from '@core/features/conversations/node/provider-settings-service';
 import type { TranscriptCacheService } from '@core/features/conversations/node/transcript-cache-service';
 import { createConversationBackend } from '@core/features/conversations/node/wire-controller';
 import {
@@ -44,6 +45,7 @@ import { createPromptLibraryWireController } from '@core/features/library/node/w
 import { createMachinesWireController } from '@core/features/machines/node/wire-controller';
 import { createMcpWireController } from '@core/features/mcp/node/wire-controller';
 import { bindToolBackend } from '@core/features/orchestration/node/mcp/backend';
+import { createOrchestrationController } from '@core/features/orchestration/node/wire-controller';
 import type { PreviewServerAccessOperations } from '@core/features/preview-servers/node/preview-server-access-service';
 import { createPreviewServersWireController } from '@core/features/preview-servers/node/wire-controller';
 import type { ProjectAttachmentManager } from '@core/features/projects/api/node/project-attachment-manager';
@@ -451,11 +453,13 @@ export const desktopNodeControllers = {
           coordinator,
           runtimes,
           tasks: taskService,
+          catalogs: (host) => getProviderSettingsService(db).catalogsForHost(host),
           cached: (id, sessionId) => transcriptCache?.getSnapshot(id, sessionId) ?? null,
         });
       return controller;
     },
   },
+  orchestration: { create: ({ db, scope }) => createOrchestrationController(db, scope) },
   previewServers: {
     create: ({ previewServerAccess }) => createPreviewServersWireController(previewServerAccess),
   },

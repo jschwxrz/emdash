@@ -11,6 +11,26 @@ const baseContext: CommandContext = {
 };
 
 describe('antigravity provider', () => {
+  it('uses the resolved CLI and native stdio ACP without terminal permission flags', () => {
+    expect(provider.validate()).toEqual([]);
+    expect(provider.capabilities.acp.kind).toBe('supported');
+    expect(
+      provider.behavior.acp?.buildSpawn({
+        cwd: '/repo',
+        env: {},
+        cli: '/path with spaces/agy',
+      })
+    ).toEqual({ command: '/path with spaces/agy', args: ['acp'] });
+    expect(provider.behavior.acp?.supportsPrivateMcpHeaders).toBe(true);
+    expect(provider.behavior.acp?.orchestration).toBeUndefined();
+  });
+
+  it('passes the Neon family ID to the terminal without overriding effort', () => {
+    expect(
+      provider.behavior.prompt!.buildCommand({ ...baseContext, model: 'gemini-4-neon' }).args
+    ).toEqual(['--model', 'gemini-4-neon']);
+  });
+
   it('starts fresh with the initial prompt without passing the emdash conversation id', () => {
     const command = provider.behavior.prompt!.buildCommand({
       ...baseContext,

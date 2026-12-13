@@ -267,9 +267,14 @@ export function createConversationBackend(options: CreateConversationsWireContro
           const result = await startSession({ conversationId, mode: 'resume' }, {}, guard);
           if (!result.success) throw new Error('Conversation could not start');
         },
-        async send(conversationId, promptId, text, expectedIdle, guard) {
+        async send(conversationId, promptId, text, expectedIdle, guard, delivery) {
           const result = await sendPrompt(
-            { conversationId, promptId, prompt: { text }, expectedIdle },
+            {
+              conversationId,
+              promptId,
+              prompt: delivery ? { text: '', hiddenContext: text } : { text },
+              expectedIdle,
+            },
             {},
             guard
           );

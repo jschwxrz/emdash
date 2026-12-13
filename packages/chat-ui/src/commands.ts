@@ -75,7 +75,10 @@ export type ChatCommands = {
    */
   classifyLink?: (
     href: string
-  ) => { kind: 'workspace-file'; path: string; line?: number } | { kind: 'external' };
+  ) =>
+    | { kind: 'workspace-file'; path: string; line?: number }
+    | { kind: 'conversation'; conversationId?: string }
+    | { kind: 'external' };
 
   /**
    * Called when the user clicks a Mermaid diagram block preview.
@@ -100,6 +103,8 @@ export type ChatCommands = {
    */
   onOpenSubagent?: (arg: { sessionId: string; title?: string; itemId: string }) => void;
 
+  onOpenConversation?: (conversationId: string) => void | Promise<void>;
+  onStopConversation?: (operationId: string) => Promise<void>;
   /** Image source for the agent icon shown on subagent rows. */
   subagentIcon?: () => string | undefined;
 };

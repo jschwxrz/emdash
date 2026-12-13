@@ -107,6 +107,29 @@ function ProseFragment(props: {
     const href = props.run.href;
     const classification = () => commands().classifyLink?.(href);
 
+    const internal = classification();
+    if (internal?.kind === 'conversation') {
+      return (
+        <a
+          class={cls}
+          style={{ left: `${props.frag.x}px` }}
+          role="link"
+          tabIndex={internal.conversationId ? 0 : -1}
+          aria-disabled={!internal.conversationId}
+          onClick={() => {
+            if (internal.conversationId) commands().onOpenConversation?.(internal.conversationId);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && internal.conversationId) {
+              e.preventDefault();
+              commands().onOpenConversation?.(internal.conversationId);
+            }
+          }}
+        >
+          {props.frag.text}
+        </a>
+      );
+    }
     const handleClick = (e: MouseEvent) => {
       const result = classification();
       if (result?.kind === 'workspace-file') {

@@ -129,7 +129,7 @@ it('routes human input, a sibling review and a recovered wake through one deskto
     expect(sendPrompt).toHaveBeenCalledTimes(3);
     expect(sendPrompt.mock.calls[2][0]).toMatchObject({
       conversationId: 'parent',
-      prompt: { text: expect.stringContaining('reviewed') },
+      prompt: { text: '', hiddenContext: expect.stringContaining('reviewed') },
     });
     expect(JSON.stringify(sendPrompt.mock.calls[2][0])).not.toContain('private');
     await next.controller.call('acp.sendPrompt', {

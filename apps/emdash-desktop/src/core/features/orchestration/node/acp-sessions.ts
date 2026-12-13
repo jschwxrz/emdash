@@ -1,7 +1,12 @@
 import { LOCAL_HOST_REF } from '@emdash/core/primitives/host/api';
-import { acpModeKey } from '@emdash/core/runtimes/acp/api/client';
+import {
+  acpModeKey,
+  acpLaunchOption,
+  acceptsProviderValue,
+  matchesAcpSelection,
+} from '@emdash/core/runtimes/acp/api/client';
 import type { ConversationsRuntimeBroker } from '@core/features/conversations/api/runtime-adapter';
-import type { LocalSessions } from './policy';
+import { SelectionError, type LocalSessions } from './policy';
 
 export function localAcpSessions(
   runtimes: ConversationsRuntimeBroker,
@@ -14,6 +19,52 @@ export function localAcpSessions(
   }
   return {
     ...commands,
+    async configure(conversationId, selection, guard) {
+      const runtime = await runtimes.client(LOCAL_HOST_REF);
+      if (!runtime.success) throw new Error('Local runtime unavailable');
+      const { acp, conversations } = runtime.data;
+      const options = async () =>
+        (await acp.session.state({ conversationId }, 'config').snapshot()).data.options;
+      const entries: Record<string, string> = {};
+      // Selecting a model can replace the effort selector, including its id.
+      for (const [category, value] of [
+        ['model', selection.model],
+        ['thought_level', selection.effort],
+      ] as const) {
+        if (value === undefined) continue;
+        const option = acpLaunchOption(await options(), category);
+        const field = category === 'model' ? 'model' : 'effort';
+        if (!option || !acceptsProviderValue(option, value) || Object.hasOwn(entries, option.id))
+          throw new SelectionError(
+            `The provider does not offer the requested ${field}. No prompt was sent. Check emdash_capabilities.`
+          );
+        if (option.currentValue !== value) {
+          await guard();
+          const result = await acp.setOption({ conversationId, configId: option.id, value });
+          if (!result.success || result.data.reapplyFailures.length)
+            throw new SelectionError(`Could not apply the requested ${field}. No prompt was sent.`);
+        }
+        entries[option.id] = value;
+      }
+      if (!matchesAcpSelection(await options(), selection))
+        throw new SelectionError(
+          'The provider changed the requested selection. No prompt was sent.'
+        );
+      await guard();
+      // Only the new conversation owns these choices. Do not write user defaults
+      // or replace a selection made in the UI while the provider was starting.
+      const saved = await conversations.patchConfig({
+        conversationId,
+        patch: {},
+        mapPatch: {
+          field: 'options',
+          entries,
+          expected: Object.fromEntries(Object.keys(entries).map((id) => [id, undefined])),
+        },
+      });
+      if (!saved.success || saved.data.skippedKeys.length)
+        throw new SelectionError('Could not save the requested selection. No prompt was sent.');
+    },
     async snapshot(conversationId) {
       const acp = await local();
       const [{ data: state }, { data: config }] = await Promise.all([

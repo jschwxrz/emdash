@@ -55,7 +55,8 @@ The registry test covers the adapter declarations. It does not launch every thir
 | IBM Bob, Cursor, Droid, Goose, Grok, MiMo Code, Prime Agent, Qwen Code | HTTP or stdio | Config file support exists. A private launch override is unverified. |
 | Auggie, Cline, Devin, Hermes Agent, Junie, Kilocode, Kimi, Kiro, Mistral Vibe, Oh My Pi, Qoder CLI | HTTP or stdio | No launch adapter with both credential delivery and configuration collision checks |
 | Charm | No ACP adapter | Config file support only |
-| Antigravity, Autohand Code, Codebuff, Command Code, Continue, Freebuff, Jules, Letta, Muse Code, Pi, Rovo Dev, Zero | No ACP adapter | No verified temporary MCP configuration in the plugin |
+| [Antigravity](https://antigravity.google/docs/cli/acp/) | Native ACP with stdio MCP | No launch adapter |
+| Autohand Code, Codebuff, Command Code, Continue, Freebuff, Jules, Letta, Muse Code, Pi, Rovo Dev, Zero | No ACP adapter | No verified temporary MCP configuration in the plugin |
 
 ### Adding a provider
 
@@ -95,9 +96,13 @@ actions require an accepted activation in the same live workspace.
 | `create_task` | Create an independent top-level task in a new local worktree, optionally starting a conversation without a wake. |
 | `rename_task` | Set a task's visible title. The branch and filesystem path stay unchanged. |
 
-Terminal agents have read access only. The five actions require a foreground ACP turn,
-a unique `clientRequestId` and a one-time desktop confirmation. Use the same key and
-payload after a lost reply. The receipt includes resource IDs. An uncertain reservation
+Terminal agents have read access only. With orchestration enabled, the five actions
+run without a separate desktop dialog for a recognized foreground ACP turn. An initial
+prompt with no verified origin still requires a desktop grant. So do task changes from a
+provider without a verified permission mapping. Creating a worktree requires confirmation
+unless the caller already has full access, since setup scripts execute on the host.
+Provider permission checks and the handoffs below apply independently. Supply a unique `clientRequestId` and reuse
+the same key and payload after a lost reply. The receipt includes resource IDs. An uncertain reservation
 requires inspection before starting a different action. Worktree creation uses the
 normal project lifecycle, including configured setup scripts. Branches stay local.
 
@@ -116,13 +121,34 @@ normal project lifecycle, including configured setup scripts. Branches stay loca
   before provisioning. Match cancellation to the control turn and generation, and results
   to the transcript turn and prompt. A terminal watch awaiting notification is the outbox.
   An idle caller receives a fixed batch capped at 16 KiB including JSON escaping. Treat the
-  contents as untrusted. Canonical results remain accessible by prompt ID.
+  contents as untrusted. Send the batch as hidden ACP context so the user sees the
+  parent's answer. Canonical results remain accessible by prompt ID.
+- The desktop projects a single inline row per child from the caller's recorded operations.
+  Match by caller prompt ID, or by the recorded tool request ID on provider replay.
+  Keep Stop bound to the exact operation, turn and activation even after the parent settles.
+  Use the returned Markdown `link` verbatim when mentioning a conversation. Both the row
+  and the link resolve against current local project membership before opening the tab.
 - On restart, reconcile receiver claims against the recorded acceptance or matching ACP
   evidence. Report unknown outcomes when evidence is missing. Never replay an ambiguous
   submission. Human takeover suppresses pending wakes and leaves completed results readable.
 
 Exercise the coordinator and desktop boundary with the `main-db` project, and the worker
 guards with the ACP session manager suite in `packages/core`.
+
+### ACP model selection
+
+`emdash_capabilities` includes `modelIds`, labeled `models`, and `modelSource`. The caller's
+live ACP options take precedence over the same host's most recent provider catalog.
+Effort choices come from observations of that specific model. Missing choices can mean that
+the model has yet to be selected. Bundled model IDs are startup hints. Discovery does not
+launch additional providers or borrow catalogs from other hosts.
+
+Pass `model` and `effort` separately to `start_conversation` or to `create_task` with a
+prompt. The new session applies the model first, resolves the provider's current
+`thought_level` selector, then verifies each requested value before dispatch and again
+after a pending permission decision. Selections belong to the child conversation and leave
+personal defaults unchanged. An unsupported choice can leave a created conversation or
+worktree, but the provider receives no prompt.
 
 ### ACP permission inheritance
 

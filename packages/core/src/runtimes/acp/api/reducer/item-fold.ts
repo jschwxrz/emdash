@@ -258,6 +258,7 @@ function updateToolCallItem(
     if (reclassified.kind !== item.kind) {
       return {
         ...reclassified,
+        ...(item.clientRequestId ? { clientRequestId: item.clientRequestId } : {}),
         status: mapped ?? item.status,
         ...(item.children?.length ? { children: item.children } : {}),
       };
@@ -823,6 +824,7 @@ export function foldItem(
         ...(event.terminalId !== undefined ? { terminalId: event.terminalId } : {}),
         ...(event.locations.length > 0 ? { locations: event.locations } : {}),
       });
+      if (event.clientRequestId) tool.clientRequestId = event.clientRequestId;
       const next = upsertToolCallItem(base, tool);
       return buildTree(next, turnId);
     }

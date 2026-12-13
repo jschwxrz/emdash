@@ -340,7 +340,33 @@ export type ActivityGroupItem = {
 
 export type SyntheticItem = ActivityGroupItem | ThinkingGroupItem | WorkingItem | TurnOutcomeItem;
 
+export type ChatConversation = {
+  kind: 'conversation';
+  id: string;
+  operationId: string;
+  conversationId: string;
+  callerPromptId: string;
+  clientRequestId: string;
+  provider: string;
+  title: string;
+  createdAt: number;
+  finishedAt: number | null;
+  available: boolean;
+  status:
+    | 'waiting'
+    | 'provisioning'
+    | 'dispatching'
+    | 'queued'
+    | 'running'
+    | 'completed'
+    | 'cancelled'
+    | 'failed'
+    | 'superseded'
+    | 'unknown';
+};
+
 export type ChatItem =
+  | ChatConversation
   | TranscriptItem
   | ChatMessage
   | ChatToolCall

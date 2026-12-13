@@ -51,6 +51,7 @@ import type {
   TranscriptTurn,
 } from '@/model';
 import { groupTurnActivity } from './activity-groups';
+import { conversationItems } from './conversation-activity';
 import type { ToolHeaderState } from './tool-header-state';
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -132,8 +133,8 @@ export function flattenTier(
   };
 
   for (const turn of turns) {
-    const items = turn.items as readonly ChatItem[];
-    const displayItems = ctx.compactActivity ? groupTurnActivity(turn, ctx.active) : items;
+    const items = conversationItems(turn, ctx.conversationActivity);
+    const displayItems = ctx.compactActivity ? groupTurnActivity(turn, ctx.active, items) : items;
     let working = ctx.active && (ctx.compactActivity || shouldShowWorking(items));
     const showWorking = () =>
       processItem({ kind: 'working', id: `${turn.id}:working`, startedAt: turn.startedAt });

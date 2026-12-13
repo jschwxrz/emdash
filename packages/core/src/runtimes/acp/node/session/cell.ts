@@ -35,7 +35,11 @@ import {
   makeToolId,
   SESSION_PLAN_ID,
 } from '#runtimes/acp/api';
-import { acceptsProviderValue, acpModeKey } from '#runtimes/acp/api/models/config';
+import {
+  acceptsProviderValue,
+  acpModeKey,
+  matchesAcpSelection,
+} from '#runtimes/acp/api/models/config';
 import { wrapHiddenContext } from '#runtimes/acp/api/models/prompt';
 import { SubagentTranscripts } from '#runtimes/acp/api/reducer/subagent-transcripts';
 import {
@@ -801,7 +805,8 @@ export class SessionCell {
           state.backgroundAgentCount ||
           state.agentTurnActive ||
           Date.now() >= approval.until ||
-          acpModeKey(this.config.options) !== approval.mode
+          acpModeKey(this.config.options) !== approval.mode ||
+          !matchesAcpSelection(this.config.options, approval)
         ) {
           if (!this.disposed && state.lifecycle !== 'closed')
             this.settleTurn({ kind: 'cancelled', reason: 'cancelled' });

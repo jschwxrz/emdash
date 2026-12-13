@@ -67,20 +67,40 @@ export class ProviderSettingsService {
     );
   }
 
-  async read(scope: ProviderSettingsKey): Promise<ProviderSettingsSnapshot> {
-    const [acp, pty, catalogs] = await Promise.all([
-      this.readPreference(scope, 'acp'),
-      this.readPreference(scope, 'pty'),
-      this.catalogs.getAll(),
-    ]);
-    const available = Object.entries(catalogs)
+  private async observedCatalogs(filter: Partial<ProviderSettingsKey>) {
+    return Object.entries(await this.catalogs.getAll())
       .reverse()
       .flatMap(([key, value]) => {
         const [host, providerId, transport] = JSON.parse(key) as string[];
-        if (providerId !== scope.providerId || transport !== 'acp') return [];
+        if (
+          transport !== 'acp' ||
+          !providerId ||
+          (filter.providerId !== undefined && providerId !== filter.providerId) ||
+          (filter.host !== undefined && host !== filter.host)
+        )
+          return [];
         const parsed = providerOptionsCacheSchema.schema.safeParse(value);
-        return parsed.success ? [{ host, options: parsed.data.options }] : [];
+        return parsed.success ? [{ host, providerId, options: parsed.data.options }] : [];
       });
+  }
+
+  /** Automation must never borrow a different host's provider catalog. */
+  async catalogsForHost(host: ProviderSettingsKey['host']) {
+    const catalogs = new Map<string, ProviderSettingsSnapshot['catalogs']>();
+    for (const entry of await this.observedCatalogs({ host })) {
+      const variants = catalogs.get(entry.providerId) ?? [];
+      variants.push(entry.options);
+      catalogs.set(entry.providerId, variants);
+    }
+    return catalogs;
+  }
+
+  async read(scope: ProviderSettingsKey): Promise<ProviderSettingsSnapshot> {
+    const [acp, pty, available] = await Promise.all([
+      this.readPreference(scope, 'acp'),
+      this.readPreference(scope, 'pty'),
+      this.observedCatalogs({ providerId: scope.providerId }),
+    ]);
     const sourceHost = available.some(({ host }) => host === scope.host)
       ? scope.host
       : available[0]?.host;

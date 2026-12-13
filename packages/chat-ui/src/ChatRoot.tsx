@@ -70,6 +70,7 @@ import { unitReservedHeight } from './core/units';
 import { Virtualizer } from './core/virtualizer';
 import type { ChatItem, ChatMessage, TranscriptTurn } from './model';
 import type { ChatState, ScrollMode } from './state/chat-state';
+import { isDelivery, type ActivityIndex } from './state/conversation-activity';
 import { flattenTier, makeUnitsView, collectUserTurnUnits } from './state/flatten';
 import type { ItemNode, UnitsView } from './state/flatten';
 import type { LayoutSnapshot, PinSnapshot } from './state/geometry';
@@ -147,12 +148,16 @@ function resolveComposerPlacement(
   return value === undefined ? 'bottom' : typeof value === 'function' ? value() : value;
 }
 
-function findLastUserMessageId(turns: readonly TranscriptTurn[]): string | null {
+function findLastUserMessageId(
+  turns: readonly TranscriptTurn[],
+  activity?: ActivityIndex
+): string | null {
   for (let turnIndex = turns.length - 1; turnIndex >= 0; turnIndex--) {
     const turn = turns[turnIndex];
     for (let itemIndex = turn.items.length - 1; itemIndex >= 0; itemIndex--) {
       const item = turn.items[itemIndex];
-      if (item.kind === 'message' && item.role === 'user') return item.id;
+      if (item.kind === 'message' && item.role === 'user' && !isDelivery(item, activity))
+        return item.id;
     }
   }
   return null;
@@ -490,6 +495,7 @@ export function ChatRoot(props: ChatRootProps) {
     expanded: (_id: string) => false,
     active,
     compactActivity: props.compactActivity,
+    conversationActivity: state().conversationActivity(),
     providerId: state().providerId,
     plan: () => state().session.state.plan,
     pendingToolCallIds: () => state().session.state.pendingToolCallIds,
@@ -502,6 +508,7 @@ export function ChatRoot(props: ChatRootProps) {
   // items are handled by a small scan in firstUnitIndexOf since activeTurn is
   // always short (≤ a handful of items per streaming turn).
   const committedIndexById = new Map<string, number>();
+  let lastActivity: ActivityIndex | undefined;
   let lastCommitted: readonly TranscriptTurn[] = [];
   // Identity of the model this effect last built from. A change signals a
   // view.setModel swap and drives the snapshot + incremental-cache reset.
@@ -541,6 +548,7 @@ export function ChatRoot(props: ChatRootProps) {
     const ctx = segmentCtx(false);
 
     if (
+      ctx.conversationActivity === lastActivity &&
       next.length > prev.length &&
       (prev.length === 0 || next[prev.length - 1] === prev[prev.length - 1])
     ) {
@@ -571,6 +579,7 @@ export function ChatRoot(props: ChatRootProps) {
       }
     }
 
+    lastActivity = ctx.conversationActivity;
     lastCommitted = next;
     setCommittedUnitsVersion((v) => v + 1);
   });
@@ -794,8 +803,8 @@ export function ChatRoot(props: ChatRootProps) {
     const active = transcript.activeTurnSnapshot;
     const id =
       pending?.id ??
-      (active ? findLastUserMessageId([active]) : null) ??
-      findLastUserMessageId(transcript.displayTurns);
+      (active ? findLastUserMessageId([active], state().conversationActivity()) : null) ??
+      findLastUserMessageId(transcript.displayTurns, state().conversationActivity());
     // A pending prompt follows the active tier, whose length can change independently.
     if (pending) activeUnits();
     return id === null ? -1 : firstUnitIndexOf(id);
@@ -1795,7 +1804,10 @@ export function ChatRoot(props: ChatRootProps) {
   });
 
   const currentMessageId = createMemo<string | null>(() => {
-    return findLastUserMessageId(state().transcript.state.displayTurns);
+    return findLastUserMessageId(
+      state().transcript.state.displayTurns,
+      state().conversationActivity()
+    );
   });
 
   const turnStatus = () => state().transcript.state.turnStatus;

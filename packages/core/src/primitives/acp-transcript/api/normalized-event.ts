@@ -65,6 +65,7 @@ export type NormalizedEvent =
     }
   | {
       kind: 'tool_call';
+      clientRequestId?: string;
       toolCallId: string;
       title: string;
       toolKind: string | null;

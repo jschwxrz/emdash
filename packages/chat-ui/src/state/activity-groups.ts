@@ -49,8 +49,11 @@ function isAssistantReply(item: ChatItem): boolean {
 }
 
 /** Fold routine work in order and leave the final reply and live subagents in the transcript. */
-export function groupTurnActivity(turn: TranscriptTurn, active: boolean): ActivityItem[] {
-  const items = turn.items;
+export function groupTurnActivity(
+  turn: TranscriptTurn,
+  active: boolean,
+  items: readonly ChatItem[] = turn.items
+): ActivityItem[] {
   const result: ActivityItem[] = [];
   let work: ActivityItem[] = [];
   let hasTurnFold = false;

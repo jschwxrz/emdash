@@ -30,7 +30,11 @@ import type {
   TerminalState,
 } from '#runtimes/acp/api';
 import { ACP_UNAMBIGUOUS_START_ERROR_TYPES, acpErr } from '#runtimes/acp/api';
-import { acceptsProviderValue, acpModeKey } from '#runtimes/acp/api/models/config';
+import {
+  acceptsProviderValue,
+  acpModeKey,
+  matchesAcpSelection,
+} from '#runtimes/acp/api/models/config';
 import type { AcpSetOptionResult } from '#runtimes/acp/api/schemas';
 import type { FsPort } from '#runtimes/acp/node/agent-ports/fs-port';
 import type { AgentTerminalManager } from '#runtimes/acp/node/agent-ports/terminal-manager';
@@ -419,6 +423,8 @@ export class SessionManager {
             ? {
                 confirmation: {
                   mode: input.expectedIdle.mode,
+                  model: input.expectedIdle.model,
+                  effort: input.expectedIdle.effort,
                   until: input.expectedIdle.confirmUntil,
                   cwd: lease.value.input.cwd,
                 },
@@ -450,10 +456,11 @@ export class SessionManager {
           state.returnedPrompts?.length ||
           lease.value.input.providerId !== input.expectedIdle.providerId ||
           acpModeKey(cell.config.options) !== input.expectedIdle.mode ||
+          !matchesAcpSelection(cell.config.options, input.expectedIdle) ||
           (input.expectedIdle.confirmUntil !== undefined &&
             input.expectedIdle.confirmUntil <= Date.now())
         ) {
-          return acpErr.invalidState('The expected idle session or permission mode changed');
+          return acpErr.invalidState('The expected idle session or its configuration changed');
         }
       }
       this.lifecycle.recordInput(input.conversationId);

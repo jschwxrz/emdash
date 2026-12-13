@@ -11,9 +11,9 @@
 
 codex, claude, grok, devin, qwen, qoder, droid, antigravity, cursor, copilot, amp, commandcode, opencode, hermes, charm, auggie, goose, kimi, kilocode, kiro, rovo, cline, codebuddy, continue, codebuff, freebuff, mistral, muse, jules, junie, oh-my-pi, pi, prime-agent, autohand, letta, mimocode, zero, bob
 
-## Current ACP-Capable Providers (24)
+## Current ACP-Capable Providers (25)
 
-codex, claude, opencode, grok, devin, qwen, qoder, droid, cursor, copilot, hermes, auggie, goose, kimi, kilocode, kiro, cline, mistral, junie, mimocode, oh-my-pi, prime-agent, codebuddy, bob
+codex, claude, opencode, grok, devin, qwen, qoder, droid, antigravity, cursor, copilot, hermes, auggie, goose, kimi, kilocode, kiro, cline, mistral, junie, mimocode, oh-my-pi, prime-agent, codebuddy, bob
 
 ## Provider Metadata Includes
 
@@ -154,6 +154,10 @@ you select an OrcaRouter model from the OpenCode model picker.
   compatible with the provider's ACP catalog and terminal model flag. Preserve saved IDs that are
   absent from the static suggestions; only the live ACP catalog can determine whether a chat
   selection is unsupported on that host.
+- Codex checks the recorded model during `thread/resume`, before ACP can restore settings.
+  For a saved session, the plugin seeds the adapter's `CODEX_CONFIG` with its model.
+  The connection pool separates these defaults by environment. An explicit provider
+  `CODEX_CONFIG` wins. Normal ACP configuration still runs after loading.
 - Codex ACP exposes collaboration mode separately from permission mode. The ACP runtime maps the
   provider-owned `collaboration_mode` config category to the chat composer's Default/Plan selector
   and persists that selection with the conversation; filesystem and approval controls remain in
@@ -166,6 +170,10 @@ you select an OrcaRouter model from the OpenCode model picker.
   Errors remain errors and interruptions return to idle; subsequent `session.status` idle,
   `session.idle`, or execution completion events do not emit another completion notification.
 - Qwen Code hooks use the documented Qwen settings schema in `$QWEN_HOME/settings.json` (falling back to `~/.qwen/settings.json`). Emdash installs command hooks for permission requests and session end/stop events while preserving unrelated user hooks.
+- Antigravity Chat uses the [native ACP server](https://antigravity.google/docs/cli/acp/)
+  over stdio. Check `agy acp --help` and sign in with `agy` or `agy acp --login` before
+  starting Chat. ACP reports model and thinking level separately. Terminal passes the family ID
+  to `--model`. The adapter leaves permission decisions with the user.
 - Antigravity CLI installs lifecycle hooks in `~/.gemini/config/plugins/emdash/` to report
   working and completion status while preserving existing user hooks.
 - Muse Code installs managed hooks through `managed_hooks_path` in `settings.json`.

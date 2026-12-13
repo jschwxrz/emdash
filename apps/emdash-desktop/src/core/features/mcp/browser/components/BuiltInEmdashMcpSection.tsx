@@ -47,7 +47,7 @@ export const BuiltInEmdashMcpSection: React.FC<BuiltInEmdashMcpSectionProps> = (
               </span>
             </span>
           }
-          description="Let new local Chat sessions and supported Terminal agents read tasks, Chat history and Git changes in this project. Chat agents can also request one-time approval to manage tasks and conversations. Turning this off revokes access immediately."
+          description="Let new local Chat sessions and supported Terminal agents read tasks, Chat history and Git changes in this project. Chat agents can start conversations and manage tasks in this project without asking each time. New worktrees may run setup scripts. Turning this off revokes access immediately."
           control={
             <Switch
               aria-label="Enable built-in Emdash MCP server"

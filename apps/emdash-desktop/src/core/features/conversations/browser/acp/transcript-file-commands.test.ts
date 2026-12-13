@@ -6,6 +6,23 @@ vi.mock('@core/features/editor/api/browser/open-file-in-file-editor', () => ({
 }));
 
 describe('classifyTranscriptLink', () => {
+  it('keeps conversation targets and malformed variants inside the app', () => {
+    expect(classifyTranscriptLink('emdash-conversation://open/child%201')).toEqual({
+      kind: 'conversation',
+      conversationId: 'child 1',
+    });
+    for (const url of [
+      'emdash-conversation://other/id',
+      'emdash-conversation://open/%',
+      'emdash-conversation://open/id?x',
+      'emdash-conversation://open/',
+    ]) {
+      expect(classifyTranscriptLink(url)).toEqual({
+        kind: 'conversation',
+        conversationId: undefined,
+      });
+    }
+  });
   it.each([
     ['src/auth/jwt.ts', 'src/auth/jwt.ts'],
     ['./src/app.ts', './src/app.ts'],
