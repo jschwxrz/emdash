@@ -147,6 +147,7 @@ export async function buildCapabilitiesPayload(
       actions: caller.runtime === 'acp',
       requiresConfirmation: false,
       confirmationPolicy: 'unverified-origin-or-permissions',
+      worktreeConfirmation: 'unless-full-access',
       scope: 'local-project',
       delivery: 'async',
     },

@@ -212,9 +212,7 @@ export async function executeAction(context: ActionContext, action: Action) {
   ]
     .filter(Boolean)
     .join('\n');
-  const changesTask = isolated || action.name === 'rename_task';
-  const requiresTaskGrant =
-    changesTask && orchestrationSupport(caller.providerId).confirmEachPrompt;
+  const taskAction = isolated ? 'worktree' : action.name === 'rename_task' ? 'rename' : undefined;
   const turn = await coordinator.approve(
     callerId,
     async () => {
@@ -225,7 +223,7 @@ export async function executeAction(context: ActionContext, action: Action) {
       check();
       return accepted;
     },
-    requiresTaskGrant
+    taskAction
   );
   const checkWorkspace = () => {
     check();
@@ -237,7 +235,7 @@ export async function executeAction(context: ActionContext, action: Action) {
     await coordinator.verify(turn);
     checkWorkspace();
   };
-  if (changesTask) await guard();
+  if (taskAction) await guard();
   else checkWorkspace();
   const duplicate = existing();
   if (duplicate) return duplicate;

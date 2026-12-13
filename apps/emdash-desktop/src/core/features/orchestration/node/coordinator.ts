@@ -11,7 +11,13 @@ import {
 import { activityChanges, resolveConversation } from './activity';
 import { completionBatch } from './delivery';
 import { localScope } from './local-scope';
-import { checkMode, resolveMode, creationOptions, targetAllowed } from './permissions';
+import {
+  checkMode,
+  resolveMode,
+  creationOptions,
+  targetAllowed,
+  needsTaskGrant,
+} from './permissions';
 import {
   defaultLimits,
   requestDigest,
@@ -107,12 +113,10 @@ export class OrchestrationCoordinator {
     );
   }
 
-  // Child prompts have a worker-side handoff. Task changes can run setup
-  // scripts before that handoff, so check an unmapped caller here too.
   async approve(
     conversationId: string,
     confirm: () => Promise<boolean>,
-    requiresTaskGrant = false
+    taskAction?: 'worktree' | 'rename'
   ) {
     const state = await this.sessions.snapshot(conversationId);
     if (!state?.active || state.blocked || state.queued.length || this.disposed)
@@ -136,6 +140,12 @@ export class OrchestrationCoordinator {
         .from(deliveries)
         .where(eq(deliveries.id, turn.promptId))
         .get();
+    const requiresTaskGrant =
+      taskAction &&
+      needsTaskGrant(
+        { provider: this.scope(conversationId).providerId, mode: state.mode },
+        taskAction
+      );
     if ((unbound || requiresTaskGrant) && !(await confirm())) throw new Error('Action declined');
     const live = await this.foreground(turn);
     if (this.disposed || live.mode !== state.mode || this.humans.get(conversationId) !== human)

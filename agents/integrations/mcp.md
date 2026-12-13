@@ -99,8 +99,9 @@ actions require an accepted activation in the same live workspace.
 Terminal agents have read access only. With orchestration enabled, the five actions
 run without a separate desktop dialog for a recognized foreground ACP turn. An initial
 prompt with no verified origin still requires a desktop grant. So do task changes from a
-provider without a verified permission mapping. Provider permission checks
-and the handoffs below apply independently. Supply a unique `clientRequestId` and reuse
+provider without a verified permission mapping. Creating a worktree requires confirmation
+unless the caller already has full access, since setup scripts execute on the host.
+Provider permission checks and the handoffs below apply independently. Supply a unique `clientRequestId` and reuse
 the same key and payload after a lost reply. The receipt includes resource IDs. An uncertain reservation
 requires inspection before starting a different action. Worktree creation uses the
 normal project lifecycle, including configured setup scripts. Branches stay local.

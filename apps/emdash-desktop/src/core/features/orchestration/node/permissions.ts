@@ -39,6 +39,12 @@ function effective({ provider, mode }: Selection) {
   return { runtime, plan, rights: native.modes[runtime] };
 }
 
+// Provisioning can execute project scripts on the host before a child even exists.
+export function needsTaskGrant(selection: Selection, action: 'worktree' | 'rename') {
+  const { runtime, rights } = effective(selection);
+  return !rights || (action === 'worktree' && runtime !== 'full-access');
+}
+
 const rank = (mode: RuntimeMode) => orderedModes.indexOf(mode);
 const files = { ask: 0, workspace: 1, any: 2 };
 const commands = { ask: 0, sandbox: 1, any: 2 };

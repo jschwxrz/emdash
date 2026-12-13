@@ -200,6 +200,21 @@ describe('local conversation orchestration', () => {
     expect(sent).toHaveLength(0);
   });
 
+  it.each([
+    ['read-only', true],
+    ['workspace-write', true],
+    ['agent', true],
+    ['agent-full-access', false],
+  ] as const)(
+    'checks host setup permissions for %s before provisioning',
+    async (mode, required) => {
+      states.set('parent', { ...idle(), mode, active: active('human') });
+      const confirm = vi.fn(async () => true);
+      await coordinator.approve('parent', confirm, 'worktree');
+      expect(confirm).toHaveBeenCalledTimes(required ? 1 : 0);
+    }
+  );
+
   it('refuses a stale desktop approval when a different prompt takes over', async () => {
     restart();
     await expect(coordinator.approve('parent', async () => false)).rejects.toThrow('declined');
@@ -407,6 +422,12 @@ describe('local conversation orchestration', () => {
       await call('rename_task', rename);
       expect(renameTask).toHaveBeenCalledExactlyOnceWith('project', 'task', 'New name');
       const task = { clientRequestId: 'new', title: 'Top level' };
+      expect(confirm).not.toHaveBeenCalled();
+      confirm.mockResolvedValueOnce(false);
+      await expect(call('create_task', task)).rejects.toThrow('not approved');
+      expect(createTask).not.toHaveBeenCalled();
+      expect(confirm.mock.calls[0][0]).toContain('setup scripts');
+      confirm.mockClear();
       const created = await call('create_task', task);
       expect(await call('create_task', task)).toEqual(created);
       expect(createTask).toHaveBeenCalledTimes(1);
@@ -425,7 +446,8 @@ describe('local conversation orchestration', () => {
       });
       expect(createTask.mock.calls[1][1]?.parentTaskId).toBe('task');
       expect(provisionWorkspace).toHaveBeenCalledTimes(2);
-      expect(confirm).not.toHaveBeenCalled();
+      expect(confirm).toHaveBeenCalledTimes(2);
+      confirm.mockClear();
       states.set('parent', idle());
       await coordinator.reconcile();
       await coordinator.reconcile();
