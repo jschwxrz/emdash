@@ -1,4 +1,3 @@
-import { subagentPresentation } from '@emdash/core/runtimes/acp/api/client';
 import type { ActivityGroupItem, ChatItem, ToolNode, TranscriptTurn } from '@/model';
 
 type ActivityItem = ChatItem | ActivityGroupItem;
@@ -13,17 +12,6 @@ function isSubagent(item: ChatItem): boolean {
     item.kind === 'subagent-session' ||
     item.kind === 'spawn-subagent-tool-call' ||
     item.kind === 'subagent'
-  );
-}
-
-function hasActiveSubagent(item: ChatItem): boolean {
-  if (item.kind === 'conversation') return item.finishedAt === null;
-  if (item.kind === 'subagent-session') return subagentPresentation(item).working;
-  if (item.kind === 'subagent') return item.phase === 'spawning' || item.phase === 'running';
-  if (!isToolNode(item)) return false;
-  return (
-    (item.kind === 'spawn-subagent-tool-call' && item.status === 'running') ||
-    (item.children?.some(hasActiveSubagent) ?? false)
   );
 }
 
@@ -50,7 +38,7 @@ function isAssistantReply(item: ChatItem): boolean {
   );
 }
 
-/** Keep delegated conversations and live subagents visible alongside the final reply. */
+/** Keep delegated conversations and native subagents visible alongside the final reply. */
 export function groupTurnActivity(
   turn: TranscriptTurn,
   active: boolean,
@@ -106,14 +94,9 @@ export function groupTurnActivity(
       while (end < items.length && isSubagent(items[end])) end++;
       const batch = items.slice(i, end);
       const entry = batch.length === 1 ? item : group('subagents', batch);
-      const keepVisible = batch.some(
-        (child) => child.kind === 'conversation' || hasActiveSubagent(child)
-      );
-      if (foldTurn && beforeReply && keepVisible) {
-        // A delegation keeps its place when it finishes, without splitting the tool calls.
+      if (foldTurn && beforeReply) {
+        // Keep agent rows in place on completion without splitting the tool calls.
         visibleAgents.push(entry);
-      } else if (!active && beforeReply && !keepVisible) {
-        work.push(entry);
       } else {
         flushWork(beforeReply);
         result.push(entry);
@@ -122,8 +105,6 @@ export function groupTurnActivity(
       continue;
     }
 
-    const surfacedSubagent =
-      ((active || !beforeReply) && hasSubagent(item)) || hasActiveSubagent(item);
     const next = items[i + 1];
     const intermediateReply =
       foldTurn &&
@@ -132,7 +113,7 @@ export function groupTurnActivity(
       item.role === 'assistant' &&
       !item.attachments?.length &&
       !(next?.kind === 'message' && next.role === 'user');
-    if ((isRoutineActivity(item) && !surfacedSubagent) || intermediateReply) {
+    if ((isRoutineActivity(item) && !hasSubagent(item)) || intermediateReply) {
       work.push(item);
     } else {
       flushWork(i <= finalReply);

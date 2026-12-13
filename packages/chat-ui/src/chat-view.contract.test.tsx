@@ -1624,7 +1624,7 @@ describe('compact transcript activity', () => {
     }
   });
 
-  it('keeps a subagent batch visible while a child runs and folds it once all settle', async () => {
+  it('keeps a subagent batch visible and clickable after all children settle', async () => {
     const context = createChatContext({ theme: DEFAULT_THEME });
     const state = createChatState(context);
     const host = document.createElement('div');
@@ -1692,14 +1692,15 @@ describe('compact transcript activity', () => {
           items: [one, { ...two, state: 'idle', outcome: 'failed' }, assistantReply, late],
         },
       ]);
-      const settled = () =>
-        host.querySelector<HTMLElement>('[data-activity-group="turn"] > [data-collapse-id]');
-      await expect.poll(() => settled()?.textContent).toContain('Worked');
-      expect(settled()?.querySelector('[aria-label="error"]')).not.toBeNull();
-      expect(host.querySelector('[data-subagent-session="session-two"]')).toBeNull();
+      await expect.poll(() => batch()?.textContent).not.toContain('running');
+      expect(batch()?.textContent).toContain('2 subagents');
+      expect(batch()?.querySelector('[aria-label="error"]')).not.toBeNull();
+      expect(host.querySelector('[data-activity-group="turn"]')).toBeNull();
       expect(host.querySelector('[data-subagent-session="session-late"]')).not.toBeNull();
+      expect(
+        host.querySelector('[data-subagent-session="session-one"] [data-agent-status="done"]')
+      ).not.toBeNull();
 
-      settled()?.click();
       const completedChild = await waitFor(() =>
         host.querySelector<HTMLButtonElement>('[data-subagent-session="session-two"]')
       );
