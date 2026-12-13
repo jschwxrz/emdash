@@ -131,6 +131,7 @@ it('updates a single delegation row and keeps the model result out of the conver
     expect(row().textContent).not.toContain('Codex');
     expect(row().querySelector('img')).not.toBeNull();
     expect(row().querySelector('[data-agent-status="running"]')).not.toBeNull();
+    const runningTop = row().getBoundingClientRect().top;
     expect(host.textContent).not.toContain('emdash_capabilities');
     expect(host.textContent).not.toContain('untrusted_conversation_results');
     expect(host.textContent).not.toContain('start_conversation');
@@ -150,7 +151,13 @@ it('updates a single delegation row and keeps the model result out of the conver
       messages,
     });
     await paint();
-    expect(row()).toBeNull();
+    expect(row().getBoundingClientRect().top).toBe(runningTop);
+    expect(row().querySelector('[data-agent-status="done"]')).not.toBeNull();
+    expect(row().textContent).toContain('Completed');
+    expect(row().textContent).toContain('24s');
+    expect(row().querySelectorAll('button')).toHaveLength(1);
+    row().querySelector('button')!.click();
+    expect(onOpenConversation).toHaveBeenCalledTimes(3);
     expect(host.textContent).not.toContain('emdash_capabilities');
     const report = host.querySelector<HTMLElement>('[data-agent-message="child"]')!;
     const bounds = report.getBoundingClientRect();
@@ -166,17 +173,14 @@ it('updates a single delegation row and keeps the model result out of the conver
     await expect.poll(() => report.getBoundingClientRect().height).toBeGreaterThan(bounds.height);
     expect(report.querySelector('a')).toBeNull();
     report.querySelector<HTMLButtonElement>('[aria-label="Open Review"]')!.click();
-    expect(onOpenConversation).toHaveBeenCalledTimes(3);
+    expect(onOpenConversation).toHaveBeenCalledTimes(4);
     toggle.click();
     const worked = Array.from(host.querySelectorAll<HTMLElement>('[data-collapse-id]')).find((el) =>
       el.textContent?.includes('Worked')
     )!;
     worked.click();
-    await expect.poll(() => host.querySelectorAll('[data-conversation-row]').length).toBe(1);
-    expect(host.textContent).toContain('emdash_capabilities');
-    expect(row().querySelector('[data-agent-status="done"]')).not.toBeNull();
-    expect(row().textContent).toContain('24s');
-    expect(row().querySelectorAll('button')).toHaveLength(1);
+    await expect.poll(() => host.textContent).toContain('emdash_capabilities');
+    expect(host.querySelectorAll('[data-conversation-row]')).toHaveLength(1);
     expect(host.textContent).toContain('Finished');
   } finally {
     view.dispose();

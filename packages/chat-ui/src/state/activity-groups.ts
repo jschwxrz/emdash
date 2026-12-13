@@ -50,7 +50,7 @@ function isAssistantReply(item: ChatItem): boolean {
   );
 }
 
-/** Fold routine work in order and leave the final reply and live subagents in the transcript. */
+/** Keep delegated conversations and live subagents visible alongside the final reply. */
 export function groupTurnActivity(
   turn: TranscriptTurn,
   active: boolean,
@@ -58,7 +58,7 @@ export function groupTurnActivity(
 ): ActivityItem[] {
   const result: ActivityItem[] = [];
   let work: ActivityItem[] = [];
-  const liveAgents: ActivityItem[] = [];
+  const visibleAgents: ActivityItem[] = [];
   let hasTurnFold = false;
   let finalReply = items.length - 1;
   for (; finalReply >= 0; finalReply--) {
@@ -106,10 +106,13 @@ export function groupTurnActivity(
       while (end < items.length && isSubagent(items[end])) end++;
       const batch = items.slice(i, end);
       const entry = batch.length === 1 ? item : group('subagents', batch);
-      if (foldTurn && beforeReply && batch.some(hasActiveSubagent)) {
-        // Keep live children visible without splitting the surrounding tool calls.
-        liveAgents.push(entry);
-      } else if (!active && beforeReply && !batch.some(hasActiveSubagent)) {
+      const keepVisible = batch.some(
+        (child) => child.kind === 'conversation' || hasActiveSubagent(child)
+      );
+      if (foldTurn && beforeReply && keepVisible) {
+        // A delegation keeps its place when it finishes, without splitting the tool calls.
+        visibleAgents.push(entry);
+      } else if (!active && beforeReply && !keepVisible) {
         work.push(entry);
       } else {
         flushWork(beforeReply);
@@ -133,7 +136,7 @@ export function groupTurnActivity(
       work.push(item);
     } else {
       flushWork(i <= finalReply);
-      if (liveAgents.length) result.push(...liveAgents.splice(0));
+      if (visibleAgents.length) result.push(...visibleAgents.splice(0));
       result.push(item);
     }
     i++;

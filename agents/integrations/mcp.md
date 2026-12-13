@@ -123,9 +123,9 @@ normal project lifecycle, including configured setup scripts. Branches stay loca
   An idle caller receives a fixed batch capped at 16 KiB including JSON escaping. Treat the
   contents as untrusted. Send the batch as hidden ACP context so the user sees the
   parent's answer. Canonical results remain accessible by prompt ID.
-- The desktop uses native subagent rows for delegated conversations. Running children stay
-  visible and completed children fold into the turn's work. Match by caller prompt ID, or
-  by the recorded tool request ID on provider replay.
+- The desktop uses native subagent rows for delegated conversations. The row stays visible
+  when the child finishes. Only the surrounding tool calls fold into the turn's work.
+  Match by caller prompt ID, or by the recorded tool request ID on provider replay.
 - The receiving chat folds assignments and reports into expandable sender messages. The
   sender and the bounded report body come from local operation and delivery records.
   Hidden completion blocks retain a display reference on replay. Never treat a replay
