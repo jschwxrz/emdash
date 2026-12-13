@@ -62,6 +62,37 @@ export function acceptsProviderValue(
     : typeof value === 'string' && providerChoices(option).some((choice) => choice.value === value);
 }
 
+/** Resolve only unambiguous provider selectors. A launch choice cannot change permissions. */
+export function acpLaunchOption(
+  options: ProviderConfigOption[] | undefined,
+  category: 'model' | 'thought_level'
+) {
+  const matches = options?.filter((option) => option.category === category);
+  const option = matches?.[0];
+  if (
+    !option ||
+    matches?.length !== 1 ||
+    option.type !== 'select' ||
+    !option.id ||
+    ['mode', 'collaboration_mode', '__proto__', 'constructor', 'prototype'].includes(option.id) ||
+    options?.some((other) => other !== option && other.id === option.id)
+  )
+    return;
+  return option;
+}
+
+export function matchesAcpSelection(
+  options: ProviderConfigOption[] | undefined,
+  expected: { model?: string; effort?: string }
+) {
+  function matches(category: 'model' | 'thought_level', value?: string) {
+    if (value === undefined) return true;
+    const option = acpLaunchOption(options, category);
+    return option?.currentValue === value && acceptsProviderValue(option, value);
+  }
+  return matches('model', expected.model) && matches('thought_level', expected.effort);
+}
+
 export const sessionCommandSchema = z.object({
   name: z.string(),
   description: z.string(),

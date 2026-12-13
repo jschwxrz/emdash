@@ -8,13 +8,22 @@ import {
   orchestrationDeliveries as deliveries,
   orchestrationInbox as inbox,
 } from '@core/services/app-db/node/schema';
+import { activityChanges, resolveConversation } from './activity';
 import { completionBatch } from './delivery';
 import { localScope } from './local-scope';
-import { checkMode, resolveMode, creationOptions, targetAllowed } from './permissions';
+import {
+  checkMode,
+  resolveMode,
+  creationOptions,
+  targetAllowed,
+  needsTaskGrant,
+} from './permissions';
 import {
   defaultLimits,
   requestDigest,
   requestSchema,
+  SelectionError,
+  type LaunchSelection,
   type LocalSessions,
   type Turn,
   type OperationRequest,
@@ -104,10 +113,11 @@ export class OrchestrationCoordinator {
     );
   }
 
-  // The host binds a single explicit user decision to the worker's foreground
-  // prompt. Never accept a turn ID from the MCP client. Initial queued prompts
-  // do not pass through the renderer's sendPrompt handler.
-  async approve(conversationId: string, confirm: () => Promise<boolean>) {
+  async approve(
+    conversationId: string,
+    confirm: () => Promise<boolean>,
+    taskAction?: 'worktree' | 'rename'
+  ) {
     const state = await this.sessions.snapshot(conversationId);
     if (!state?.active || state.blocked || state.queued.length || this.disposed)
       throw new Error('No trusted foreground turn');
@@ -118,16 +128,29 @@ export class OrchestrationCoordinator {
       turnId: state.active.turnId,
     };
     const human = this.humans.get(conversationId);
-    if (!(await confirm())) throw new Error('Action declined');
+    const unbound =
+      !human &&
+      !this.db
+        .select({ id: watches.id })
+        .from(watches)
+        .where(eq(watches.promptId, turn.promptId))
+        .get() &&
+      !this.db
+        .select({ id: deliveries.id })
+        .from(deliveries)
+        .where(eq(deliveries.id, turn.promptId))
+        .get();
+    const requiresTaskGrant =
+      taskAction &&
+      needsTaskGrant(
+        { provider: this.scope(conversationId).providerId, mode: state.mode },
+        taskAction
+      );
+    if ((unbound || requiresTaskGrant) && !(await confirm())) throw new Error('Action declined');
     const live = await this.foreground(turn);
     if (this.disposed || live.mode !== state.mode || this.humans.get(conversationId) !== human)
       throw new Error('Action superseded');
-    if (
-      !human &&
-      !this.db.select().from(watches).where(eq(watches.promptId, turn.promptId)).get() &&
-      !this.db.select().from(deliveries).where(eq(deliveries.id, turn.promptId)).get()
-    )
-      this.humans.set(conversationId, turn.promptId);
+    if (unbound) this.humans.set(conversationId, turn.promptId);
     this.authority(turn, live);
     return turn;
   }
@@ -231,7 +254,11 @@ export class OrchestrationCoordinator {
         .update(watches)
         .set({ status: 'superseded', finishedAt: this.now(), notify: false })
         .where(and(eq(watches.targetId, conversationId), isNull(watches.finishedAt)))
-        .returning({ promptId: watches.promptId, generation: watches.targetGeneration })
+        .returning({
+          promptId: watches.promptId,
+          generation: watches.targetGeneration,
+          callerId: watches.callerId,
+        })
         .all();
       tx.update(watches)
         .set({ notify: false })
@@ -250,6 +277,7 @@ export class OrchestrationCoordinator {
         .all();
       return [...incoming, ...stale];
     });
+    for (const row of remove) if ('callerId' in row) activityChanges(this.db).poke(row.callerId);
     if (remove.length)
       void this.sessions
         .snapshot(conversationId)
@@ -357,6 +385,8 @@ export class OrchestrationCoordinator {
 
   async request(turn: Turn, input: OperationRequest, check?: () => void) {
     const req = requestSchema.parse(input);
+    if (req.targetId && (req.model || req.effort))
+      throw new SelectionError('Launch options require a new conversation.');
     const digest = requestDigest(req);
     const state = await this.foreground(turn);
     check?.();
@@ -459,6 +489,7 @@ export class OrchestrationCoordinator {
       { behavior: 'immediate' }
     );
     const { watch: w } = reserved;
+    if (!reserved.existing) activityChanges(this.db).poke(w.callerId);
     if (reserved.predecessor) {
       this.waiting.set(w.id, { after: reserved.predecessor.id, text: req.text, turn, check });
       this.schedule();
@@ -472,14 +503,17 @@ export class OrchestrationCoordinator {
           !req.targetId,
           req.mode === 'inherit',
           req.title,
-          req.model,
+          { model: req.model, effort: req.effort },
           check
         );
       } catch (error) {
         // The worker may have accepted the prompt while the acknowledgement
         // was in flight. Preserve the claim until the observer can reconcile it.
         const current = this.watch(w.id);
-        if (current.status === 'provisioning') this.finish(current, 'unknown');
+        if (current.status === 'provisioning') {
+          if (error instanceof SelectionError) this.finish(current, 'failed', error.message);
+          else this.finish(current, 'unknown');
+        }
         throw error;
       } finally {
         this.launching.delete(w.id);
@@ -496,7 +530,7 @@ export class OrchestrationCoordinator {
     create: boolean,
     inherit: boolean,
     title?: string,
-    model?: string,
+    requested?: LaunchSelection,
     check?: () => void
   ) {
     const authorize = async () => {
@@ -529,11 +563,14 @@ export class OrchestrationCoordinator {
         taskId: w.targetTaskId ?? root.taskId,
         title,
         provider: w.provider,
-        options: { ...creationOptions(w), ...(model ? { model } : {}) },
+        options: creationOptions(w),
       });
     }
     this.target(w, root);
-    if (create) await this.sessions.start(w.targetId, authorize);
+    if (create) {
+      activityChanges(this.db).poke(w.callerId);
+      await this.sessions.start(w.targetId, authorize);
+    }
     const target = await this.sessions.snapshot(w.targetId);
     // Follow-ups require an existing idle activation. Never start a dormant
     // session with a hidden initial queue or rewrite the user's mode.
@@ -568,6 +605,8 @@ export class OrchestrationCoordinator {
       )
         throw new Error('Target changed before dispatch');
     };
+    if (create && (requested?.model || requested?.effort))
+      await this.sessions.configure(w.targetId, requested, guard);
     await guard();
     if (this.watch(w.id).finishedAt !== null) throw new Error('Dispatch superseded');
     this.db
@@ -582,6 +621,7 @@ export class OrchestrationCoordinator {
       {
         generation,
         mode: selection.mode,
+        ...requested,
         providerId: w.provider,
         ...(confirm ? { confirmUntil: root.deadline } : {}),
       },
@@ -592,6 +632,7 @@ export class OrchestrationCoordinator {
       .set({ status: 'queued' })
       .where(and(eq(watches.id, w.id), isNull(watches.finishedAt)))
       .run();
+    activityChanges(this.db).poke(w.callerId);
     await this.observe(this.watch(w.id));
   }
 
@@ -602,7 +643,8 @@ export class OrchestrationCoordinator {
     promptId: string,
     text: string,
     expectedIdle: ExpectedIdle,
-    guard: () => Promise<void>
+    guard: () => Promise<void>,
+    delivery = false
   ) {
     const claimed = this.db
       .insert(inbox)
@@ -615,7 +657,7 @@ export class OrchestrationCoordinator {
       .onConflictDoNothing()
       .run();
     if (!claimed.changes) throw new Error('Prompt already claimed');
-    await this.sessions.send(conversationId, promptId, text, expectedIdle, guard);
+    await this.sessions.send(conversationId, promptId, text, expectedIdle, guard, delivery);
     this.accept(promptId);
   }
   private accept(id: string) {
@@ -638,6 +680,7 @@ export class OrchestrationCoordinator {
       .set({ status, result, transcriptTurnId, finishedAt: this.now() })
       .where(and(eq(watches.id, w.id), isNull(watches.finishedAt)))
       .run();
+    activityChanges(this.db).poke(w.callerId);
   }
 
   private async observe(w: Watch) {
@@ -664,6 +707,7 @@ export class OrchestrationCoordinator {
         })
         .where(and(eq(watches.id, w.id), isNull(watches.finishedAt)))
         .run();
+      activityChanges(this.db).poke(w.callerId);
       return;
     }
     if (!w.targetTurnId && state.queued.includes(w.promptId)) {
@@ -674,6 +718,7 @@ export class OrchestrationCoordinator {
         .set({ status: 'queued' })
         .where(and(eq(watches.id, w.id), isNull(watches.finishedAt)))
         .run();
+      activityChanges(this.db).poke(w.callerId);
       return;
     }
     const result = await this.sessions.completion(w.targetId, w.targetGeneration, w.promptId);
@@ -739,6 +784,28 @@ export class OrchestrationCoordinator {
       target?.generation !== w.targetGeneration
     )
       return false;
+    return this.stopOperation(w, root, target);
+  }
+
+  // The parent may have finished talking while its child is still working.
+  // The desktop can stop that operation without manufacturing a new caller turn.
+  async stopFromChat(callerId: string, id: string) {
+    const w = this.watch(id);
+    if (this.disposed || w.callerId !== callerId || w.finishedAt !== null || !w.targetGeneration)
+      return false;
+    const target = await this.sessions.snapshot(w.targetId);
+    if (
+      this.disposed ||
+      target?.generation !== w.targetGeneration ||
+      !resolveConversation(this.db, callerId, w.targetId)
+    )
+      return false;
+    return this.stopOperation(w, this.root(w.rootId), target);
+  }
+
+  private async stopOperation(w: Watch, root: Root, target: Snapshot) {
+    const id = w.id;
+    if (this.watch(id).finishedAt !== null || !w.targetGeneration) return false;
     this.target(w, root);
     if (w.status === 'waiting' && this.watch(id).status === 'waiting') {
       this.waiting.delete(w.id);
@@ -872,7 +939,8 @@ export class OrchestrationCoordinator {
       },
       async () => {
         if (!(await ready())) throw new Error('Caller no longer idle');
-      }
+      },
+      true
     );
     this.settleDelivery(d, 'accepted');
   }
@@ -950,6 +1018,7 @@ export class OrchestrationCoordinator {
         }
       }
       this.batch(w);
+      activityChanges(this.db).poke(w.callerId);
     }
     for (const d of this.undelivered()) {
       if (this.disposed) return;

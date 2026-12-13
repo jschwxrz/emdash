@@ -1,6 +1,7 @@
 import type { ChatCommands } from '@core/features/conversations/api/browser/chat/chat-transcript';
 // TODO(conversations-extraction): Inject task editor/file-opening behavior into ACP chat.
 import { openFileInAdjacentPane } from '@core/features/editor/api/browser/open-file-in-file-editor';
+import { conversationLinkTarget } from '@core/features/orchestration/api/conversation-link';
 
 const EXPLICIT_SCHEME_RE = /^[A-Za-z][A-Za-z\d+.-]*:/u;
 const EDITOR_LOCATION_SUFFIX_RE = /(?::(\d+)(?::\d+)?|#L(\d+)(?:C\d+)?)$/u;
@@ -37,6 +38,8 @@ export type TranscriptFileCommands = {
  */
 export function classifyTranscriptLink(href: string): TranscriptLinkClassification {
   const target = href.trim();
+  if (/^emdash-conversation:/i.test(target))
+    return { kind: 'conversation', conversationId: conversationLinkTarget(target) };
   if (!target || target.startsWith('#') || target.startsWith('?') || target.startsWith('//')) {
     return { kind: 'external' };
   }

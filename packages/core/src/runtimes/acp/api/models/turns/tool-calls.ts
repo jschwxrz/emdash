@@ -7,6 +7,7 @@ export interface BaseToolCallItem {
   id: string;
   seq: number;
   toolCallId: string;
+  clientRequestId?: string;
   title: string;
   status: ToolStatus;
   inputSummary?: string;
@@ -121,6 +122,7 @@ export const baseToolCallItemSchema = z.object({
   seq: z.number().int(),
   /** Provider tool call id, stable across tool_call and tool_call_update notifications. */
   toolCallId: z.string(),
+  clientRequestId: z.string().optional(),
   title: z.string(),
   status: toolStatusSchema,
   /** Provider/plugin-generated short input description for compact display. */

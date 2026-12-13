@@ -193,6 +193,10 @@ describe('provider settings persistence', () => {
         JSON.stringify([remoteScope.host, remoteScope.providerId, 'pty', 'configuration']),
         { version: '1', options: [model('tui-only')] }
       );
+      expect(await service.catalogsForHost(remoteScope.host)).toEqual(new Map());
+      expect((await service.catalogsForHost(local.host)).get('codex')).toEqual(
+        (await service.read(local)).catalogs
+      );
       const borrowed = await service.read(remoteScope);
       expect(borrowed.catalogs).toEqual([[model('c')], [model('b')]]);
       expect(borrowed.acp.options).toEqual({ effort: 'high' });

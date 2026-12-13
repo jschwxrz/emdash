@@ -19,6 +19,7 @@ import {
 } from '@emdash/ui/react/components';
 import { toast } from '@emdash/ui/react/primitives';
 import { WireError, type BlobSource } from '@emdash/wire/rpc';
+import { observe, remote } from '@emdash/wire/state';
 import { action, computed, makeObservable, observable, reaction, runInAction } from 'mobx';
 import { getAgentsClient, hostRefFromConnectionId } from '@core/features/agents/api/browser/client';
 import {
@@ -43,6 +44,8 @@ import {
   type AcpDraftState,
 } from '@core/features/conversations/contributions/mementos';
 import { conversationSubject } from '@core/features/conversations/contributions/subject';
+import { getOrchestrationClient } from '@core/features/orchestration/api/browser/client';
+import { orchestrationContract } from '@core/features/orchestration/api/contract';
 import type { ProjectHostAccess } from '@core/features/projects/api/browser/stores/project-context';
 import { getProjectSshConnectionId } from '@core/features/projects/api/browser/stores/project-selectors';
 import { getHostClient } from '@core/primitives/desktop-host/browser/host-client';
@@ -241,6 +244,10 @@ export class AcpChatStore {
         }
       )
     );
+    void this._watchConversationActivity().catch((error) => {
+      if (!this._scope.signal.aborted)
+        this._scope.log.warn('Conversation activity unavailable', { error });
+    });
     this._disposeComposerSubscription = this.composerModel.subscribe(() => {
       runInAction(() => this._draftText.set(this.composerModel.getText()));
     });
@@ -730,6 +737,20 @@ export class AcpChatStore {
       .dispose()
       .then(() => this._draftSpace.release())
       .catch((error: unknown) => getMementoClient().reportError(error));
+  }
+
+  private async _watchConversationActivity() {
+    const scope = this._scope;
+    const client = await getOrchestrationClient();
+    if (scope.signal.aborted) return;
+    const model = remote(orchestrationContract.activity, client.activity, { scope });
+    observe(
+      model({ conversationId: this.conversationId }).states.value,
+      (snapshot) => {
+        if (snapshot.value !== undefined) this.chatState.setConversationActivity(snapshot.value);
+      },
+      { scope }
+    );
   }
 
   private async _runBootstrap(mode?: AcpSessionStartMode): Promise<void> {

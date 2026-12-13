@@ -1,12 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { and, eq } from 'drizzle-orm';
 import { z } from 'zod';
-import { getPlugin } from '@core/features/agents/api/node/plugin-registry';
 import type { AppDb } from '@core/services/app-db/node/db';
 import {
   orchestrationActions as actions,
   orchestrationWatches as watches,
 } from '@core/services/app-db/node/schema';
+import { conversationLink } from '../../../api/conversation-link';
 import type { McpSessionScope } from '../../../api/node/mcp-server';
 import { localScope } from '../../local-scope';
 import { interactionModeSchema, runtimeModeSchema, orchestrationSupport } from '../../permissions';
@@ -31,7 +31,10 @@ const common = { clientRequestId: requestSchema.shape.clientRequestId };
 const branch = { baseRef: ref.optional(), branch: ref.optional() };
 const launch = {
   provider: id.optional(),
-  model: requestSchema.shape.model,
+  model: requestSchema.shape.model.describe('Exact ACP model ID from emdash_capabilities.'),
+  effort: requestSchema.shape.effort.describe(
+    'Exact thought level ID for this model, such as low or high.'
+  ),
   runtimeMode: runtimeModeSchema.default('inherit'),
   interactionMode: interactionModeSchema.default('inherit'),
 };
@@ -97,6 +100,10 @@ function receipt(db: AppDb, projectId: string, callerId: string, action: Action,
       workspacePath: task.workspacePath,
       taskId: row.taskId,
       ...coordinator.status(callerId, watch.id),
+      link: conversationLink(
+        watch.targetId,
+        'title' in action.args ? action.args.title : undefined
+      ),
       next: watch.notify
         ? 'Completion is delivered automatically. Do not poll.'
         : 'Use read_conversation with the promptId for the result.',
@@ -166,16 +173,6 @@ export async function executeAction(context: ActionContext, action: Action) {
   }
   if (action.name === 'start_conversation' || (action.name === 'create_task' && action.args.prompt))
     orchestrationSupport(provider);
-  if ('model' in action.args && action.args.model) {
-    const models = getPlugin(provider).capabilities.models;
-    if (
-      models.kind !== 'selectable' ||
-      !Object.hasOwn(models.modelOptions ?? {}, action.args.model)
-    )
-      throw new ActionError(
-        'Choose a modelId listed by emdash_capabilities, or omit model for the provider default.'
-      );
-  }
   const task = localTask(db, projectId, taskId);
   if (isolated) taskId = randomUUID();
   const baseRef =
@@ -208,21 +205,26 @@ export async function executeAction(context: ActionContext, action: Action) {
       ? 'Queue behind the running operation.'
       : null,
     prompt
-      ? `Run ${provider}${'model' in args && args.model ? ' (' + args.model + ')' : ''} with ${'runtimeMode' in args ? args.runtimeMode : 'existing'} permissions.`
+      ? `Run ${provider}${'model' in args && args.model ? ' (' + args.model + ')' : ''}${'effort' in args && args.effort ? ' at ' + args.effort + ' effort' : ''} with ${'runtimeMode' in args ? args.runtimeMode : 'existing'} permissions.`
       : null,
     prompt && !isolated ? 'The agent may edit files in the shared workspace.' : null,
     prompt ? '\nAgent prompt\n' + prompt : null,
   ]
     .filter(Boolean)
     .join('\n');
-  const turn = await coordinator.approve(callerId, async () => {
-    check();
-    const accepted = await confirm(detail);
-    if (!accepted)
-      throw new ActionError('Action was not approved. Do not retry without asking the user.');
-    check();
-    return accepted;
-  });
+  const taskAction = isolated ? 'worktree' : action.name === 'rename_task' ? 'rename' : undefined;
+  const turn = await coordinator.approve(
+    callerId,
+    async () => {
+      check();
+      const accepted = await confirm(detail);
+      if (!accepted)
+        throw new ActionError('Action was not approved. Do not retry without asking the user.');
+      check();
+      return accepted;
+    },
+    taskAction
+  );
   const checkWorkspace = () => {
     check();
     const live = localTask(db, projectId, task.taskId);
@@ -233,7 +235,7 @@ export async function executeAction(context: ActionContext, action: Action) {
     await coordinator.verify(turn);
     checkWorkspace();
   };
-  if (isolated || action.name === 'rename_task') await guard();
+  if (taskAction) await guard();
   else checkWorkspace();
   const duplicate = existing();
   if (duplicate) return duplicate;
@@ -319,7 +321,7 @@ export async function executeAction(context: ActionContext, action: Action) {
         break;
       case 'create_task':
       case 'start_conversation': {
-        const { prompt, title, model, runtimeMode, interactionMode } = action.args;
+        const { prompt, title, model, effort, runtimeMode, interactionMode } = action.args;
         if (prompt)
           operationId = (
             await coordinator.request(
@@ -330,6 +332,7 @@ export async function executeAction(context: ActionContext, action: Action) {
                 provider,
                 title,
                 model,
+                effort,
                 mode: runtimeMode,
                 interactionMode,
                 text: prompt,

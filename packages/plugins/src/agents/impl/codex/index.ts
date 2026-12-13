@@ -56,6 +56,11 @@ export const plugin = definePlugin(
     models: {
       kind: 'selectable',
       modelOptions: {
+        'gpt-6.3-astra': { name: '6.3 Astra' },
+        'gpt-6.2-sol': { name: '6.2 Sol' },
+        'gpt-6.2-astra': { name: '6.2 Astra' },
+        'gpt-6.1-terra': { name: '6.1 Terra' },
+        'gpt-6.1-sol': { name: '6.1 Sol' },
         'gpt-6-astra': {
           name: '6 Astra',
           description: 'Frontier intelligence for the most demanding work.',
@@ -71,25 +76,10 @@ export const plugin = definePlugin(
           description: 'Fast and affordable model for easier tasks.',
           modelFeatures: { intelligence: 4, speed: 5 },
         },
-        'gpt-5.6-sol': {
-          name: '5.6 Sol',
-          description: 'Older coding model for complex work.',
-          modelFeatures: { intelligence: 5, speed: 2 },
-        },
-        'gpt-5.6-terra': {
-          name: '5.6 Terra',
-          description: 'Older balanced model for straightforward work.',
-          modelFeatures: { intelligence: 5, speed: 4 },
-        },
         'gpt-5.6-luna': {
           name: '5.6 Luna',
           description: 'Older fast and efficient model.',
           modelFeatures: { intelligence: 4, speed: 5 },
-        },
-        'gpt-5.5': {
-          name: '5.5',
-          description: 'Legacy coding model.',
-          modelFeatures: { intelligence: 5, speed: 3 },
         },
       },
     },
@@ -182,6 +172,9 @@ export const provider = registerPluginBehavior(plugin, {
       plan: { id: 'collaboration_mode', value: 'plan' },
     },
     supportsPrivateMcpHeaders: true,
+    // Codex checks the recorded model during thread/resume, before ACP can
+    // restore the session's config options. Supply only the saved model here.
+    resumeModelEnv: (model) => ({ CODEX_CONFIG: JSON.stringify({ model }) }),
     buildSpawn: (ctx) => ({
       command: process.execPath,
       args: [resolveAdapterAsset(codexAdapter)],

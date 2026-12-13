@@ -46,6 +46,57 @@ async function startTurn(
 }
 
 describe('AcpRuntime session manager', () => {
+  it('isolates resume model defaults by process and preserves explicit provider settings', async () => {
+    const h = makeAcpHarness();
+    const behavior = h.deps.agentHost.resolveAcp('claude')!.behavior;
+    behavior.resumeModelEnv = vi.fn((model) => ({ RESUME_MODEL: model }));
+    const spawn = vi.spyOn(h.fakeHost, 'spawn');
+    const rt = new AcpRuntime(h.deps);
+    async function resume(id: string, model: string, env?: Record<string, string>) {
+      const input = makeStartInput({ conversationId: id, sessionId: id, options: { model }, env });
+      expect(await rt.startSession(input, 'resume')).toMatchObject({ success: true });
+      expect(input.env).toEqual(env);
+    }
+    try {
+      await resume('one', 'a');
+      await resume('two', 'b');
+      await resume('three', 'a');
+      await resume('four', 'b', { RESUME_MODEL: 'explicit' });
+      expect(h.agent.loadSession).toHaveBeenCalledTimes(4);
+      expect(spawn.mock.calls.map(([spec]) => spec.env.RESUME_MODEL)).toEqual([
+        'a',
+        'b',
+        'explicit',
+      ]);
+      expect(rt.getSessionState('one').lifecycle).toBe('ready');
+      expect(rt.getSessionState('two').lifecycle).toBe('ready');
+    } finally {
+      await rt.dispose();
+    }
+  });
+
+  it('leaves fresh sessions and resumes without a saved model on the default process', async () => {
+    const h = makeAcpHarness();
+    const behavior = h.deps.agentHost.resolveAcp('claude')!.behavior;
+    behavior.resumeModelEnv = vi.fn((model) => ({ RESUME_MODEL: model }));
+    const rt = new AcpRuntime(h.deps);
+    try {
+      expect(
+        await rt.startSession(makeStartInput({ options: { model: 'a' } }), 'fresh')
+      ).toMatchObject({ success: true });
+      expect(
+        await rt.startSession(
+          makeStartInput({ conversationId: 'two', sessionId: 'saved' }),
+          'resume'
+        )
+      ).toMatchObject({ success: true });
+      expect(behavior.resumeModelEnv).not.toHaveBeenCalled();
+      expect(h.children).toHaveLength(1);
+    } finally {
+      await rt.dispose();
+    }
+  });
+
   it('publishes adapter startup diagnostics through MCP live state without starting a turn', async () => {
     const agent = new FakeAcpAgent();
     const h = makeAcpHarness({
@@ -645,12 +696,54 @@ describe('AcpRuntime session manager', () => {
       }
     }
   );
+  it('does not send an approved prompt after the provider changes effort', async () => {
+    const { h, rt, client, sessionId, conversationId } = await launchHarness();
+    try {
+      const configure = (effort: string) =>
+        client.sessionUpdate({
+          sessionId,
+          update: {
+            sessionUpdate: 'config_option_update',
+            configOptions: [
+              { ...modelConfigOption('supported-model'), type: 'select' },
+              { ...effortConfigOption(effort), type: 'select' },
+            ],
+          },
+        });
+      await configure('low');
+      const generation = rt.getSessionState(conversationId).transcript!.generation;
+      const result = await rt.sendPrompt(
+        conversationId,
+        { text: 'agent request' },
+        'auto',
+        'delegated',
+        {
+          generation,
+          mode: '',
+          providerId: 'claude',
+          model: 'supported-model',
+          effort: 'low',
+          confirmUntil: Date.now() + 60_000,
+        }
+      );
+      expect(result).toEqual(ok({ queued: false }));
+      const approval = rt.getSessionState(conversationId).pendingPermissions[0];
+      await configure('high');
+      expect(rt.resolvePermission(conversationId, approval.requestId, 'run')).toEqual(ok());
+      await vi.waitFor(() => expect(rt.getSessionState(conversationId).lifecycle).toBe('ready'));
+      expect(h.agent.prompt).not.toHaveBeenCalled();
+    } finally {
+      await rt.dispose();
+    }
+  });
   it('guards automated work against session replacement and permission changes', async () => {
     const { h, rt, conversationId } = await launchHarness();
     const generation = rt.getSessionState(conversationId).transcript!.generation;
     for (const expectedIdle of [
       { generation: 'old', mode: 'read-only' },
       { generation, mode: 'missing' },
+      { generation, mode: '', model: 'missing' },
+      { generation, mode: '', effort: 'missing' },
     ]) {
       await expect(
         rt.sendPrompt(conversationId, { text: 'review' }, 'auto', undefined, {

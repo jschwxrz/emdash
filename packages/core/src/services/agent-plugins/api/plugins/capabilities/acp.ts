@@ -118,6 +118,10 @@ export interface IAcpBehavior {
    */
   buildSpawn(ctx: AcpSpawnContext): AcpSpawnResult;
 
+  /** Process defaults for adapters that select a model before session/load returns.
+   * These participate in connection pooling. Explicit provider env takes precedence. */
+  resumeModelEnv?(model: string): Record<string, string>;
+
   /**
    * Wrap an app-owned process's stdio into an ACP client connection.
    * The plugin owns adapter/SDK wiring; the app owns the process lifecycle.

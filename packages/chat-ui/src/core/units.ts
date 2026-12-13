@@ -30,6 +30,7 @@
 
 import type { Component } from 'solid-js';
 import type { ChatItem, PlanState, SyntheticItem, TerminalOutputSnapshot } from '@/model';
+import type { ActivityIndex } from '@/state/conversation-activity';
 import type { ChatCaches } from './caches';
 import type { MeasureCtx, RenderCtx } from './define';
 import type { Margin } from './spacing';
@@ -118,6 +119,7 @@ export type SegmentCtx = {
   expanded: (id: string) => boolean;
   active: boolean;
   compactActivity?: boolean;
+  conversationActivity?: ActivityIndex;
   providerId?: string;
   plan: () => PlanState | null;
   pendingToolCallIds: () => Set<string>;

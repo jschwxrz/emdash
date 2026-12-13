@@ -1,14 +1,23 @@
+import { formatHostRef } from '@emdash/core/primitives/host/api';
 import type { TranscriptTurn } from '@emdash/core/runtimes/acp/api/client';
 import type { Scope } from '@emdash/shared/concurrency';
+import type {
+  ProviderSettingsKey,
+  ProviderSettingsSnapshot,
+} from '@core/features/conversations/api/provider-settings';
 import type { ConversationsRuntimeBroker } from '@core/features/conversations/api/runtime-adapter';
 import type { TaskService } from '@core/features/tasks/api/node/task-service';
 import type { AppDb } from '@core/services/app-db/node/db';
+import type { McpSessionScope } from '../../api/node/mcp-server';
 import type { OrchestrationCoordinator } from '../coordinator';
 
 export type ToolBackend = {
   coordinator: OrchestrationCoordinator;
   runtimes: ConversationsRuntimeBroker;
   tasks: Pick<TaskService, 'createTask' | 'renameTask' | 'provisionWorkspace'>;
+  catalogs: (
+    host: ProviderSettingsKey['host']
+  ) => Promise<Map<string, ProviderSettingsSnapshot['catalogs']>>;
   cached: (
     id: string,
     sessionId: string | null
@@ -27,4 +36,26 @@ export function toolBackend(db: AppDb) {
   const backend = backends.get(db);
   if (!backend) throw new Error('Desktop coordinator unavailable');
   return backend;
+}
+
+// Read only the caller's existing session. Discovery must not start a provider.
+export async function launchCatalogs(db: AppDb, caller: McpSessionScope) {
+  const backend = backends.get(db);
+  if (!backend) return {};
+  const [observed, live] = await Promise.all([
+    backend.catalogs(formatHostRef(caller.hostRef)).catch(() => undefined),
+    caller.runtime === 'acp'
+      ? backend.runtimes
+          .client(caller.hostRef)
+          .then(async (runtime) => {
+            if (!runtime.success) return;
+            const config = await runtime.data.acp.session
+              .state({ conversationId: caller.conversationId }, 'config')
+              .snapshot();
+            return config.data.options;
+          })
+          .catch(() => undefined)
+      : undefined,
+  ]);
+  return { observed, live };
 }

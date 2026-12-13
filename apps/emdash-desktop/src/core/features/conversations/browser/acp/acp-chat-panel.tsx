@@ -34,6 +34,7 @@ import { useConnectedIssueProviders } from '@core/features/integrations/api/brow
 import { IntegrationIcon } from '@core/features/integrations/contributions/browser/integration-icon';
 import { getIssuesClient } from '@core/features/issues/api/browser/client';
 import { usePromptLibrary } from '@core/features/library/api/browser/prompts/use-prompt-library';
+import { getOrchestrationClient } from '@core/features/orchestration/api/browser/client';
 import {
   getProjectSshConnectionId,
   getProjectStore,
@@ -56,6 +57,7 @@ import { issueMentionToken, parseIssueMentionToken } from '@core/primitives/issu
 import { resolveIssueMentionSource } from '@core/primitives/issues/api/issue-context';
 import { linkedIssueMentionName, type LinkedIssue } from '@core/primitives/linked-issues/api';
 import { log } from '@core/primitives/logging/browser/logger';
+import { runNotificationOpenHandler } from '@core/primitives/notifications/browser/open-handlers';
 import { usePaneContext } from '@core/primitives/workbench-shell/browser/tabs/pane-context';
 import type { AcpChatStore, AcpPromptAttachment } from './acp-chat-store';
 import type { AcpChatTab } from './acp-chat-tab-provider';
@@ -801,6 +803,30 @@ export const AcpChatPanel = observer(function AcpChatPanel() {
       },
       classifyLink: fileCommands?.classifyLink,
       onOpenFile: fileCommands?.onOpenFile,
+      onOpenConversation: async (targetId) => {
+        if (!store) return;
+        try {
+          const client = await getOrchestrationClient();
+          const target = await client.resolve({ conversationId: store.conversationId, targetId });
+          if (!target || target.projectId !== store.projectId) {
+            toast.error('This conversation is unavailable');
+            return;
+          }
+          runNotificationOpenHandler({ kind: 'task', ...target }, targetId);
+        } catch {
+          toast.error('Could not open the conversation');
+        }
+      },
+      onStopConversation: async (operationId) => {
+        if (!store) return;
+        try {
+          const client = await getOrchestrationClient();
+          const stopped = await client.stop({ conversationId: store.conversationId, operationId });
+          if (!stopped) toast.error('This turn is no longer running');
+        } catch {
+          toast.error('Could not stop the conversation');
+        }
+      },
       onOpenSubagent: ({ sessionId, title }) => {
         if (!store) return;
         openSubagentTab(store.projectId, store.taskId, {

@@ -1,5 +1,6 @@
 import { activationMcpContract } from '@emdash/core/primitives/mcp/api';
 import { createScope } from '@emdash/shared/concurrency';
+import { remote, snapshot, whenReady } from '@emdash/wire/state';
 import { createTestWire } from '@emdash/wire/testing';
 import { openFixture } from '@tooling/utils/db';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -7,11 +8,22 @@ import { listPlugins } from '@core/features/agents/api/node/plugin-registry';
 import { createConversationRegistry } from '@core/features/conversations/api/node/registry';
 import type { CreateTaskParams } from '@core/primitives/tasks/api';
 import { orchestrationDeliveries, orchestrationWatches } from '@core/services/app-db/node/schema';
+import { orchestrationContract } from '../api/contract';
+import { conversationActivity, resolveConversation } from './activity';
 import { OrchestrationCoordinator } from './coordinator';
+import { localScope } from './local-scope';
 import { bindToolBackend } from './mcp/backend';
 import { EmdashMcpServer } from './mcp/http-server';
+import { executeAction, mutations } from './mcp/tools/actions';
 import { orchestrationSupport } from './permissions';
-import { defaultLimits, type Completion, type LocalSessions, type Snapshot } from './policy';
+import {
+  SelectionError,
+  defaultLimits,
+  type Completion,
+  type LocalSessions,
+  type Snapshot,
+} from './policy';
+import { createOrchestrationController } from './wire-controller';
 
 const caller = { conversationId: 'parent', promptId: 'human', generation: 'gen', turnId: 'turn' };
 const input = {
@@ -86,6 +98,7 @@ describe('local conversation orchestration', () => {
         seed(id, provider);
         states.set(id, { ...idle(), mode: options.mode ?? '' });
       },
+      configure: vi.fn(async (_id, _selection, guard) => guard()),
       start: async (_, guard) => guard(),
       snapshot: async (id) => states.get(id) ?? null,
       completion: async (_id, _gen, promptId) => completed.get(promptId) ?? null,
@@ -120,6 +133,9 @@ describe('local conversation orchestration', () => {
         placement: 'queue',
       });
       expect(follow.status).toBe('waiting');
+      expect(conversationActivity(fixture.db, 'parent').rows).toMatchObject([
+        { operationId: first.operationId, status: 'running' },
+      ]);
       expect(sent).toHaveLength(1);
       if (outcome === 'cancel')
         expect(await coordinator.cancel(caller, follow.operationId)).toBe(true);
@@ -128,6 +144,10 @@ describe('local conversation orchestration', () => {
       complete(first);
       await coordinator.reconcile();
       expect(sent).toHaveLength(outcome === 'finish' ? 2 : 1);
+      if (outcome === 'finish')
+        expect(conversationActivity(fixture.db, 'parent').rows).toMatchObject([
+          { operationId: follow.operationId, clientRequestId: 'key', status: 'running' },
+        ]);
       expect(coordinator.status('parent', follow.operationId).status).toBe(
         {
           finish: 'running',
@@ -154,6 +174,19 @@ describe('local conversation orchestration', () => {
     await expect(coordinator.reserveTask(caller, 'third', 'third')).rejects.toThrow('budget');
   });
 
+  it('fails unsupported selections without submitting a prompt or replaying the launch', async () => {
+    sessions.configure = vi.fn(async () => {
+      throw new SelectionError('Unsupported effort');
+    });
+    const request = { ...input, model: 'new', effort: 'low' };
+    await expect(coordinator.request(caller, request)).rejects.toThrow('Unsupported effort');
+    expect(watches()[0].status).toBe('failed');
+    await expect(coordinator.request(caller, request)).resolves.toMatchObject({ status: 'failed' });
+    await expect(coordinator.request(caller, { ...request, effort: 'high' })).rejects.toThrow();
+    expect(sessions.configure).toHaveBeenCalledTimes(1);
+    expect(sent).toHaveLength(0);
+  });
+
   it('stops a launch when activation access is revoked during provisioning', async () => {
     let valid = true;
     sessions.start = async () => {
@@ -167,7 +200,24 @@ describe('local conversation orchestration', () => {
     expect(sent).toHaveLength(0);
   });
 
+  it.each([
+    ['read-only', true],
+    ['workspace-write', true],
+    ['agent', true],
+    ['agent-full-access', false],
+  ] as const)(
+    'checks host setup permissions for %s before provisioning',
+    async (mode, required) => {
+      states.set('parent', { ...idle(), mode, active: active('human') });
+      const confirm = vi.fn(async () => true);
+      await coordinator.approve('parent', confirm, 'worktree');
+      expect(confirm).toHaveBeenCalledTimes(required ? 1 : 0);
+    }
+  );
+
   it('refuses a stale desktop approval when a different prompt takes over', async () => {
+    restart();
+    await expect(coordinator.approve('parent', async () => false)).rejects.toThrow('declined');
     await expect(
       coordinator.approve('parent', async () => {
         coordinator.humanInput('parent', 'new');
@@ -217,6 +267,34 @@ describe('local conversation orchestration', () => {
           ({
             success: true,
             data: {
+              acp: {
+                session: {
+                  state: () => ({
+                    snapshot: async () => ({
+                      data: {
+                        options: [
+                          {
+                            id: 'model',
+                            type: 'select',
+                            category: 'model',
+                            name: 'Model',
+                            currentValue: 'gpt-6.1-sol',
+                            options: [{ value: 'gpt-6.1-sol', name: '6.1 Sol' }],
+                          },
+                          {
+                            id: 'reasoning_effort',
+                            type: 'select',
+                            category: 'thought_level',
+                            name: 'Effort',
+                            currentValue: 'low',
+                            options: [{ value: 'low', name: 'Low' }],
+                          },
+                        ],
+                      },
+                    }),
+                  }),
+                },
+              },
               git: {
                 checkout: {
                   getChangedFiles: async () => ({
@@ -228,6 +306,7 @@ describe('local conversation orchestration', () => {
             },
           }) as never,
       },
+      catalogs: async () => new Map(),
       cached: () => null,
     });
     sessions.create = async ({ id, provider, taskId }) => {
@@ -273,7 +352,13 @@ describe('local conversation orchestration', () => {
         if (body.result.isError) throw new Error(text);
         return JSON.parse(text);
       }
-      const start = { clientRequestId: 'review', prompt: 'review', title: 'Review' };
+      const start = {
+        clientRequestId: 'review',
+        prompt: 'review',
+        title: 'Review',
+        model: 'gpt-6.1-sol',
+        effort: 'low',
+      };
       await expect(call('start_conversation', start)).rejects.toThrow();
       expect(confirm).not.toHaveBeenCalled();
       await wire.client.accept({ credentialId: reg.credentialId });
@@ -288,13 +373,32 @@ describe('local conversation orchestration', () => {
         baseRef: 'HEAD',
         changedFiles: [{ path: 'src/main.ts', additions: 3 }],
       });
+      expect((await call('emdash_capabilities')).providers).toContainEqual(
+        expect.objectContaining({
+          id: 'codex',
+          modelIds: [start.model],
+          modelSource: 'live',
+          models: [{ id: start.model, name: '6.1 Sol', efforts: ['low'] }],
+        })
+      );
+      const send = vi.spyOn(sessions, 'send');
       const op = await call('start_conversation', start);
+      expect(op.link).toBe('[Review](emdash-conversation://open/' + op.conversationId + ')');
+      expect(send.mock.calls[0][3]).toMatchObject({ model: start.model, effort: start.effort });
       expect(op.status).toBe('running');
+      expect(sessions.configure).toHaveBeenCalledExactlyOnceWith(
+        op.conversationId,
+        { model: start.model, effort: 'low' },
+        expect.any(Function)
+      );
+      await expect(call('start_conversation', { ...start, effort: 'high' })).rejects.toThrow(
+        /Conflicting/
+      );
       expect(await call('start_conversation', start)).toEqual(op);
       await expect(call('start_conversation', { ...start, prompt: 'different' })).rejects.toThrow(
         /Conflicting/
       );
-      expect(confirm).toHaveBeenCalledTimes(1);
+      expect(confirm).not.toHaveBeenCalled();
       const target = { conversationId: op.conversationId };
       expect((await call('get_conversation_status', target)).operation.promptId).toBe(op.promptId);
       complete(op);
@@ -313,14 +417,17 @@ describe('local conversation orchestration', () => {
       expect((await call('cancel_conversation', cancellation)).cancelled).toBe(true);
       await call('cancel_conversation', cancellation);
       expect(cancel).toHaveBeenCalledTimes(1);
-      confirm.mockResolvedValueOnce(false);
       const rename = { clientRequestId: 'name', title: 'New name' };
-      await expect(call('rename_task', rename)).rejects.toThrow();
-      expect(renameTask).not.toHaveBeenCalled();
       await call('rename_task', rename);
       await call('rename_task', rename);
       expect(renameTask).toHaveBeenCalledExactlyOnceWith('project', 'task', 'New name');
       const task = { clientRequestId: 'new', title: 'Top level' };
+      expect(confirm).not.toHaveBeenCalled();
+      confirm.mockResolvedValueOnce(false);
+      await expect(call('create_task', task)).rejects.toThrow('not approved');
+      expect(createTask).not.toHaveBeenCalled();
+      expect(confirm.mock.calls[0][0]).toContain('setup scripts');
+      confirm.mockClear();
       const created = await call('create_task', task);
       expect(await call('create_task', task)).toEqual(created);
       expect(createTask).toHaveBeenCalledTimes(1);
@@ -332,12 +439,35 @@ describe('local conversation orchestration', () => {
       });
       expect(isolated.status).toBe('running');
       expect(isolated.taskId).not.toBe('task');
+      expect(resolveConversation(db, 'parent', isolated.conversationId)).toEqual({
+        projectId: 'project',
+        taskId: isolated.taskId,
+        conversationId: isolated.conversationId,
+      });
       expect(createTask.mock.calls[1][1]?.parentTaskId).toBe('task');
       expect(provisionWorkspace).toHaveBeenCalledTimes(2);
+      expect(confirm).toHaveBeenCalledTimes(2);
+      confirm.mockClear();
       states.set('parent', idle());
       await coordinator.reconcile();
       await coordinator.reconcile();
       expect(sent.filter((s) => s.conversationId === 'parent')).toHaveLength(1);
+      expect(send.mock.calls.find(([id]) => id === 'parent')?.[5]).toBe(true);
+
+      seed('unmapped', 'opencode');
+      coordinator.humanInput('unmapped', 'manual');
+      states.set('unmapped', { ...idle(), mode: 'build', active: active('manual') });
+      const unmapped = localScope(db, 'unmapped', 'acp');
+      if (!unmapped) throw new Error('Missing caller');
+      confirm.mockResolvedValueOnce(false);
+      await expect(
+        executeAction(
+          { caller: unmapped, db, check: () => {}, confirm, signal: scope.signal },
+          { name: 'create_task', args: mutations.create_task.parse(task) }
+        )
+      ).rejects.toThrow('not approved');
+      expect(confirm).toHaveBeenCalledTimes(1);
+      expect(createTask).toHaveBeenCalledTimes(2);
     } finally {
       await wire.dispose();
       await server.dispose();
@@ -491,6 +621,67 @@ describe('local conversation orchestration', () => {
     await expect(
       coordinator.request(caller, { ...input, clientRequestId: 'another' })
     ).rejects.toThrow('Concurrent');
+  });
+
+  it('publishes the live row and resolves only available project conversations', async () => {
+    const scope = createScope();
+    const wire = createTestWire(
+      orchestrationContract,
+      createOrchestrationController(fixture.db, scope)
+    );
+    const key = { conversationId: 'parent' };
+    const activity = remote(orchestrationContract.activity, wire.client.activity, { scope })(key)
+      .states.value;
+    try {
+      await whenReady(activity, { scope });
+      expect(snapshot(activity).value?.rows).toEqual([]);
+      const op = await coordinator.request(caller, input);
+      const targetId = op.conversationId;
+      await vi.waitFor(() =>
+        expect(snapshot(activity).value?.rows).toEqual([
+          expect.objectContaining({
+            conversationId: targetId,
+            operationId: op.operationId,
+            status: 'running',
+            title: 'Review',
+            available: true,
+          }),
+        ])
+      );
+      expect(await wire.client.resolve({ ...key, targetId })).toEqual({
+        projectId: 'project',
+        taskId: 'task',
+        conversationId: targetId,
+      });
+      expect(await wire.client.resolve({ ...key, targetId: 'missing' })).toBeNull();
+      complete(op);
+      states.set('parent', idle());
+      await coordinator.reconcile();
+      await vi.waitFor(() =>
+        expect(snapshot(activity).value).toMatchObject({
+          rows: [{ status: 'completed', operationId: op.operationId }],
+          deliveryIds: [deliveries()[0].id],
+        })
+      );
+    } finally {
+      await wire.dispose();
+      await scope.dispose();
+    }
+  });
+
+  it('allows Stop after the parent settles, only for the same child operation', async () => {
+    const op = await coordinator.request(caller, input);
+    states.set('parent', idle());
+    expect(await coordinator.stopFromChat('other', op.operationId)).toBe(false);
+    const child = states.get(op.conversationId);
+    if (!child) throw new Error('Missing child');
+    states.set(op.conversationId, { ...child, generation: 'other' });
+    expect(await coordinator.stopFromChat('parent', op.operationId)).toBe(false);
+    states.set(op.conversationId, child);
+    expect(await coordinator.stopFromChat('parent', op.operationId)).toBe(true);
+    coordinator.humanInput(op.conversationId, 'next');
+    expect(await coordinator.stopFromChat('parent', op.operationId)).toBe(false);
+    expect(cancel).toHaveBeenCalledExactlyOnceWith(op.conversationId, 'turn', 'gen');
   });
 
   it('cancels only an owned operation with the bound control turn and generation', async () => {
