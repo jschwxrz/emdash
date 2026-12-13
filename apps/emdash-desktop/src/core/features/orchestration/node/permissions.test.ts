@@ -63,6 +63,23 @@ describe('ACP permission inheritance', () => {
     }
   });
 
+  it.each([
+    ['codex', 'agent-full-access', 'auto'],
+    ['claude', 'bypassPermissions', 'auto'],
+    ['codex', 'workspace-write', 'accept-edits'],
+    ['codex', 'agent', 'accept-edits'],
+    ['codex', 'read-only', 'default'],
+    ['antigravity', 'auto', 'auto'],
+    ['antigravity', 'plan', 'plan'],
+  ])('inherits %s %s into Antigravity as %s', (provider, mode, expected) => {
+    const target = { provider: 'antigravity', ...inherit };
+    const parent = { provider, mode };
+    const selection = { provider: target.provider, mode: resolveMode(target, parent) };
+    expect(creationOptions(selection)).toEqual({ mode: expected });
+    expect(checkMode(selection, parent)).toBe(false);
+    expect(() => resolveMode({ ...target, mode: 'full-access' }, parent)).toThrow();
+  });
+
   it('narrows inherited rights, refuses explicit elevation and checks both live and root limits', () => {
     const write = { provider: 'codex', mode: 'workspace-write' };
     const unrestricted = { provider: 'claude', mode: 'bypassPermissions' };

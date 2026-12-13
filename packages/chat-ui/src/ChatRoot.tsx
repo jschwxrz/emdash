@@ -101,7 +101,7 @@ import { vars } from './styles/theme.css';
 // Rows use the capped, centered canvas that matches the desktop composer width.
 const DEFAULT_CONTENT_CLASS = defaultContentClass;
 
-// Vertical breathing room added above the first row and below the last row.
+// Default breathing room around the transcript.
 const TRANSCRIPT_VERTICAL_PADDING = 32;
 
 // Symmetric overscan used when idle or velocity unknown
@@ -329,9 +329,12 @@ export function ChatRoot(props: ChatRootProps) {
   const effectiveComposerPlacement = () =>
     props.composer === 'slot' ? composerPlacement() : 'bottom';
 
+  const userTopGap = UNIT_REGISTRY.message?.margin?.top ?? 8;
   const padTop = () => {
     const v = props.padTop;
-    return (v === undefined ? 0 : typeof v === 'function' ? v() : v) + TRANSCRIPT_VERTICAL_PADDING;
+    // The first row has no preceding gap. Align it with a pinned prompt.
+    const inset = props.pinUserMessages ? userTopGap : TRANSCRIPT_VERTICAL_PADDING;
+    return (v === undefined ? 0 : typeof v === 'function' ? v() : v) + inset;
   };
 
   // padBottom signal: either driven by the composer slot ResizeObserver (when
@@ -621,8 +624,6 @@ export function ChatRoot(props: ChatRootProps) {
     committedUnitsVersion();
     return makeUnitsView(committedUnitsArr, activeUnits());
   });
-
-  const userTopGap = UNIT_REGISTRY.message?.margin?.top ?? 8;
 
   let activityJump: { itemId: string; groupId: string; state: ChatState } | undefined;
 

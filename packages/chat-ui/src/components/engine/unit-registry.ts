@@ -15,6 +15,7 @@
  *   3. Register the UnitDef in UNIT_REGISTRY.
  */
 
+import { agentMessageUnitDef } from '@components/rows/conversation/agent-message.def';
 import { conversationUnitDef } from '@components/rows/conversation/conversation.def';
 import { messageFromItem, messageUnitDef } from '@components/rows/message/message.def';
 import { notificationUnitDef } from '@components/rows/notification/notification.def';
@@ -186,11 +187,15 @@ function activityChild(item: ChatItem | ActivityGroupItem, ctx: SegmentCtx): Ite
     children: [],
     headerState: {
       active:
+        (item.kind === 'conversation' && item.finishedAt === null) ||
         subagent?.working ||
         (item.kind === 'thinking' && item.status === 'thinking') ||
         ('status' in item && item.status === 'running'),
       awaitingPermission: 'awaitingPermission' in item && !!item.awaitingPermission,
-      error: subagent?.tone === 'failed' || ('status' in item && item.status === 'error'),
+      error:
+        (item.kind === 'conversation' && item.status === 'failed') ||
+        subagent?.tone === 'failed' ||
+        ('status' in item && item.status === 'error'),
     },
   };
 }
@@ -224,6 +229,7 @@ function activityLabel(node: ItemNode): string {
       return [item.name, item.inputSummary].filter(Boolean).join(' · ');
     case 'subagent':
       return item.name;
+    case 'conversation':
     case 'subagent-session':
       return item.title ?? 'Subagent';
     default:
@@ -241,6 +247,7 @@ const activityAction: Partial<Record<ChatItem['kind'] | 'activity-group', string
   'delete-file-tool-call': 'file change',
   diff: 'file change',
   'spawn-subagent-tool-call': 'subagent',
+  conversation: 'subagent',
   'subagent-session': 'subagent',
   subagent: 'subagent',
   'activity-group': 'subagent',
@@ -357,6 +364,7 @@ export const SEGMENTERS: Record<string, ItemSegmenter> = {
   execute: nativePassthrough<ChatItem>('execute', (item) => item, COMPOSITE_CHROME),
   diff: nativePassthrough<ChatItem>('diff', (item) => item, COMPOSITE_CHROME),
   plan: nativePassthrough<ChatItem>('plan', (item) => item, COMPOSITE_CHROME),
+  'agent-message': nativePassthrough<ChatItem>('agent-message', (item) => item, COMPOSITE_CHROME),
   conversation: nativePassthrough<ChatItem>('conversation', (item) => item, COMPOSITE_CHROME),
   subagent: nativePassthrough<ChatItem>('subagent', (item) => item, COMPOSITE_CHROME),
   'subagent-session': nativePassthrough<ChatItem>(
@@ -403,6 +411,7 @@ export const UNIT_REGISTRY: Record<string, RegistryUnitDef> = {
   thinking: thinkingUnitDef as unknown as RegistryUnitDef,
   'thinking-group': thinkingGroupUnitDef as unknown as RegistryUnitDef,
   'file-op': fileOpUnitDef as unknown as RegistryUnitDef,
+  'agent-message': agentMessageUnitDef as unknown as RegistryUnitDef,
   conversation: conversationUnitDef as unknown as RegistryUnitDef,
   subagent: subagentUnitDef as unknown as RegistryUnitDef,
   'subagent-session': subagentSessionUnitDef as unknown as RegistryUnitDef,

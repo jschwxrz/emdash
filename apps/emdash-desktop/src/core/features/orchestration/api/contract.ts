@@ -7,6 +7,7 @@ const row = z.object({
   conversationId: z.string(),
   callerPromptId: z.string(),
   clientRequestId: z.string(),
+  providerId: z.string(),
   provider: z.string(),
   title: z.string(),
   status: z.enum([
@@ -25,6 +26,22 @@ const row = z.object({
   finishedAt: z.number().nullable(),
   available: z.boolean(),
 });
+const message = z.object({
+  promptId: z.string(),
+  conversationId: z.string(),
+  providerId: z.string(),
+  title: z.string(),
+  available: z.boolean(),
+  report: z
+    .object({
+      sourcePromptId: z.string(),
+      text: z.string(),
+      truncated: z.boolean(),
+      status: z.string(),
+    })
+    .optional(),
+});
+export type AgentMessage = z.infer<typeof message>;
 export type ConversationRow = z.infer<typeof row>;
 export const orchestrationDomain = 'orchestration' as const;
 export const orchestrationContract = defineContract({
@@ -32,7 +49,7 @@ export const orchestrationContract = defineContract({
     key: caller,
     states: {
       value: liveState({
-        data: z.object({ rows: z.array(row), deliveryIds: z.array(z.string()) }),
+        data: z.object({ rows: z.array(row), messages: z.array(message) }),
       }),
     },
   }),

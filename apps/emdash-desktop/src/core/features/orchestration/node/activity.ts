@@ -1,13 +1,15 @@
 import { pokeChannel } from '@emdash/wire/state';
 import { and, eq, isNull, asc, sql } from 'drizzle-orm';
+import { z } from 'zod';
 import { listPlugins } from '@core/features/agents/api/node/plugin-registry';
 import { conversationRegistryTable as conversations } from '@core/features/conversations/api/node/registry';
 import type { AppDb } from '@core/services/app-db/node/db';
 import {
   orchestrationWatches as watches,
+  orchestrationDeliveries as deliveries,
   orchestrationRoots as roots,
 } from '@core/services/app-db/node/schema';
-import type { ConversationRow } from '../api/contract';
+import type { AgentMessage, ConversationRow } from '../api/contract';
 import { localScope } from './local-scope';
 
 const channels = new WeakMap<AppDb, ReturnType<typeof pokeChannel<string>>>();
@@ -27,9 +29,51 @@ export function resolveConversation(db: AppDb, conversationId: string, targetId:
   return { projectId: target.projectId, taskId: target.taskId, conversationId: targetId };
 }
 
+const batch = z.object({
+  kind: z.literal('untrusted_conversation_results'),
+  results: z.array(z.object({ promptId: z.string(), text: z.string(), truncated: z.boolean() })),
+});
+
+function deliveredResults(body: string) {
+  try {
+    return batch.parse(JSON.parse(body)).results;
+  } catch {
+    return [];
+  }
+}
+
 export function conversationActivity(db: AppDb, conversationId: string) {
   const caller = localScope(db, conversationId, 'acp');
-  if (!caller) return { rows: [], deliveryIds: [] };
+  if (!caller) return { rows: [], messages: [] };
+  // The receiving chat gets the sender identity only. Its transcript already
+  // has the prompt, so the activity model never needs to copy the assignment.
+  const messages: AgentMessage[] = db
+    .select({
+      promptId: watches.promptId,
+      conversationId: watches.callerId,
+      providerId: watches.callerProvider,
+      title: conversations.title,
+      source: conversations.id,
+    })
+    .from(watches)
+    .innerJoin(roots, and(eq(roots.id, watches.rootId), eq(roots.projectId, caller.projectId)))
+    .leftJoin(
+      conversations,
+      and(
+        eq(conversations.id, watches.callerId),
+        eq(conversations.projectId, caller.projectId),
+        eq(conversations.type, 'acp'),
+        isNull(conversations.deletionTombstone),
+        isNull(conversations.untrackedAt)
+      )
+    )
+    .where(eq(watches.targetId, conversationId))
+    .all()
+    .map(({ title, source, ...entry }) => ({
+      ...entry,
+      title: title?.trim() || 'Conversation',
+      available: source !== null,
+    }));
   const records = db
     .select({
       operationId: watches.id,
@@ -43,6 +87,7 @@ export function conversationActivity(db: AppDb, conversationId: string) {
       createdAt: watches.createdAt,
       finishedAt: watches.finishedAt,
       deliveryId: watches.deliveryId,
+      sourcePromptId: watches.promptId,
     })
     .from(watches)
     .innerJoin(roots, and(eq(roots.id, watches.rootId), eq(roots.projectId, caller.projectId)))
@@ -61,12 +106,37 @@ export function conversationActivity(db: AppDb, conversationId: string) {
     // A queued follow-up can have the same timestamp as its predecessor.
     .orderBy(asc(watches.createdAt), sql`${watches}.rowid`)
     .all();
-  if (!records.length) return { rows: [], deliveryIds: [] };
+  if (!records.length) return { rows: [], messages };
   const providers = new Map(listPlugins().map((p) => [p.metadata.id, p.metadata.name]));
   const rows = new Map<string, ConversationRow>();
-  const deliveryIds = new Set<string>();
-  for (const { deliveryId, target, title, ...record } of records) {
-    if (deliveryId) deliveryIds.add(deliveryId);
+  const sources = new Map(records.map((record) => [record.sourcePromptId, record]));
+  // Use the exact bounded text the parent received. Never infer identity
+  // from chat text or fetch another conversation's transcript.
+  for (const delivery of db
+    .select({ id: deliveries.id, body: deliveries.body })
+    .from(deliveries)
+    .where(and(eq(deliveries.conversationId, conversationId), eq(deliveries.status, 'accepted')))
+    .all()) {
+    for (const result of deliveredResults(delivery.body)) {
+      const source = sources.get(result.promptId);
+      if (!source || source.deliveryId !== delivery.id) continue;
+      messages.push({
+        promptId: delivery.id,
+        conversationId: source.conversationId,
+        providerId: source.provider,
+        title: source.title?.trim() || 'Conversation',
+        available: source.target !== null,
+        report: {
+          sourcePromptId: result.promptId,
+          text: result.text,
+          truncated: result.truncated,
+          status: source.status,
+        },
+      });
+    }
+  }
+  for (const source of records) {
+    const { target, title, ...record } = source;
     const first = rows.get(record.conversationId);
     // Keep the original position, but let Stop address the current turn, not a queued follow-up.
     if (
@@ -76,7 +146,12 @@ export function conversationActivity(db: AppDb, conversationId: string) {
     )
       continue;
     rows.set(record.conversationId, {
-      ...record,
+      operationId: record.operationId,
+      conversationId: record.conversationId,
+      createdAt: record.createdAt,
+      finishedAt: record.finishedAt,
+      status: record.status,
+      providerId: record.provider,
       callerPromptId: first?.callerPromptId ?? record.callerPromptId,
       clientRequestId: first?.clientRequestId ?? record.clientRequestId,
       provider: providers.get(record.provider) ?? record.provider,
@@ -84,5 +159,5 @@ export function conversationActivity(db: AppDb, conversationId: string) {
       available: target !== null,
     });
   }
-  return { rows: [...rows.values()], deliveryIds: [...deliveryIds] };
+  return { rows: [...rows.values()], messages };
 }

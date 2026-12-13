@@ -1,14 +1,16 @@
 import { useCommands } from '@components/contexts/CommandsContext';
+import { IconStop } from '@components/primitives/icons/IconStop';
+import { SubagentRow } from '@components/rows/subagent-session/subagent-session.def';
 import { defineUnit } from '@core/units';
-import { formatElapsed } from '@emdash/core/runtimes/acp/api/client';
 import { Show, createSignal } from 'solid-js';
 import type { ChatConversation } from '@/model';
 import * as css from './conversation.css';
+import { SUBAGENT_SESSION_ROW_H } from '@components/rows/subagent-session/subagent-session.css';
 
 const labels = {
   provisioning: 'Starting…',
   dispatching: 'Starting…',
-  running: 'Running…',
+  running: 'Running',
   queued: 'Queued',
   waiting: 'Queued',
   completed: 'Completed',
@@ -34,36 +36,28 @@ function ConversationRow(props: { data: ChatConversation }) {
   };
   return (
     <div class={css.row} data-conversation-row={data().conversationId}>
-      <button
-        class={css.open}
-        type="button"
+      <SubagentRow
+        name={data().title}
+        label={label()}
+        provider={data().provider}
+        icon={commands().subagentIcon?.(data().providerId)}
+        working={data().finishedAt === null}
+        tone={
+          data().finishedAt === null
+            ? 'running'
+            : data().status === 'completed'
+              ? 'done'
+              : data().status === 'failed'
+                ? 'failed'
+                : 'stopped'
+        }
+        startedAt={data().createdAt}
+        endedAt={data().finishedAt}
         disabled={!data().available}
-        aria-label={`Open ${data().provider} conversation ${data().title}, ${label()}`}
-        title={data().available ? data().title : 'Conversation unavailable'}
-        onClick={() => commands().onOpenConversation?.(data().conversationId)}
-      >
-        <span aria-hidden="true" class={css.indicator} data-status={data().status}>
-          {data().status === 'completed'
-            ? '✓'
-            : data().status === 'failed'
-              ? '!'
-              : data().finishedAt === null
-                ? '●'
-                : '–'}
-        </span>
-        <span>{data().provider}</span>
-        <span aria-hidden="true">·</span>
-        <span class={css.title}>{data().title}</span>
-        <span aria-hidden="true">·</span>
-        <span class={css.status}>
-          {data().status === 'completed' && data().finishedAt !== null
-            ? formatElapsed(Math.max(0, (data().finishedAt ?? 0) - data().createdAt))
-            : label()}
-        </span>
-        <Show when={data().available}>
-          <span aria-hidden="true">›</span>
-        </Show>
-      </button>
+        onOpen={() => {
+          void commands().onOpenConversation?.(data().conversationId);
+        }}
+      />
       <Show
         when={
           data().available &&
@@ -79,9 +73,7 @@ function ConversationRow(props: { data: ChatConversation }) {
           disabled={stopping() === data().operationId}
           onClick={() => void stop()}
         >
-          <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true">
-            <rect x="2" y="2" width="10" height="10" rx="2" fill="currentColor" />
-          </svg>
+          <IconStop />
         </button>
       </Show>
     </div>
@@ -90,8 +82,8 @@ function ConversationRow(props: { data: ChatConversation }) {
 
 export const conversationUnitDef = defineUnit<ChatConversation>({
   kind: 'conversation',
-  margin: { top: 2, bottom: 2 },
-  estimate: () => css.height,
-  measure: () => css.height,
+  margin: { top: 4, bottom: 4 },
+  estimate: () => SUBAGENT_SESSION_ROW_H,
+  measure: () => SUBAGENT_SESSION_ROW_H,
   Render: ConversationRow,
 });

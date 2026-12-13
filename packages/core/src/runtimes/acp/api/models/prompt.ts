@@ -35,6 +35,26 @@ export function isHiddenContextBlock(text: string): boolean {
   return text.startsWith(HIDDEN_CONTEXT_OPEN) && text.endsWith(HIDDEN_CONTEXT_CLOSE);
 }
 
+const reportHeader = z.object({
+  kind: z.literal('untrusted_conversation_results'),
+  results: z.array(z.object({ promptId: z.uuid() })),
+});
+
+// Keep a turn boundary on replay for a completion-only prompt. The desktop
+// resolves this hint against its own delivery records. Never retain the body.
+export function replayReportRef(block: string): string | undefined {
+  if (!isHiddenContextBlock(block) || block.length > 17000) return;
+  const text = block.slice(HIDDEN_CONTEXT_OPEN.length, -HIDDEN_CONTEXT_CLOSE.length);
+  if (!text.startsWith('{"kind":"untrusted_conversation_results",')) return;
+  try {
+    const envelope: unknown = JSON.parse(text);
+    const parsed = reportHeader.safeParse(envelope);
+    return parsed.success ? parsed.data.results[0]?.promptId : undefined;
+  } catch {
+    return;
+  }
+}
+
 /**
  * Appends returned prompts (`SessionState.returnedPrompts`) after a composer draft, blank-line
  * separated, and lists their attachments the draft lacks (by id, whatever the text). After a

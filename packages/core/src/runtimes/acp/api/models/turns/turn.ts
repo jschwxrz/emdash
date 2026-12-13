@@ -60,6 +60,8 @@ export const transcriptTurnSchema = z.object({
   items: z.array(transcriptItemSchema),
   /** Epoch milliseconds when a live turn opened. Provider replay has no live clock. */
   startedAt: z.number().optional(),
+  /** Transient provider backoff, cleared on foreground progress or settlement. */
+  retryReason: z.enum(['overloaded', 'other']).optional(),
   /** Elapsed time at the runtime's explicit turn settlement. */
   durationMs: z.number().nonnegative().optional(),
   /** Durable settlement for the whole turn; absent for replayed history without an explicit end. */

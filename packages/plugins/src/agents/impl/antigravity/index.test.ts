@@ -22,7 +22,8 @@ describe('antigravity provider', () => {
       })
     ).toEqual({ command: '/path with spaces/agy', args: ['acp'] });
     expect(provider.behavior.acp?.supportsPrivateMcpHeaders).toBe(true);
-    expect(provider.behavior.acp?.orchestration).toBeUndefined();
+    expect(provider.behavior.acp?.orchestration?.modes.auto?.value).toBe('auto');
+    expect(provider.behavior.acp?.orchestration?.modes['full-access']).toBeUndefined();
   });
 
   it('passes the Neon family ID to the terminal without overriding effort', () => {

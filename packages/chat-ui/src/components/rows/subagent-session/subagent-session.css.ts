@@ -8,6 +8,7 @@ export const row = style({
   alignItems: 'center',
   gap: '12px',
   width: '100%',
+  minWidth: 0,
   height: `${SUBAGENT_SESSION_ROW_H}px`,
   padding: '0 8px',
   border: 'none',

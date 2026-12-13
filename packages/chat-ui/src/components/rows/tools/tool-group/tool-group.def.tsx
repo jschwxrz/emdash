@@ -21,6 +21,7 @@ import { HEADER_ROW_EXTRA_H, ROW_H } from '@components/engine/row-metrics';
 import { CollapseHeader } from '@components/primitives/CollapseHeader';
 import { IconPlanList } from '@components/primitives/icons/IconPlanList';
 import { IconTerminal } from '@components/primitives/icons/IconTerminal';
+import { conversationUnitDef } from '@components/rows/conversation/conversation.def';
 import { messageUnitDef } from '@components/rows/message/message.def';
 import { subagentSessionUnitDef } from '@components/rows/subagent-session/subagent-session.def';
 import { thinkingUnitDef } from '@components/rows/thinking/thinking.def';
@@ -79,6 +80,7 @@ const CHILD_DEFS: Record<string, UnitDef<any, any>> = {
   tool: toolUnitDef,
   message: messageUnitDef,
   thinking: thinkingUnitDef,
+  conversation: conversationUnitDef,
   'subagent-session': subagentSessionUnitDef,
   subagent: subagentUnitDef,
   execute: executeUnitDef,

@@ -44,6 +44,7 @@ type TranscriptConfigOption =
   | (Omit<SelectConfig, 'options'> & { options: SelectConfig['options'][number][] });
 
 export type NormalizedEvent =
+  | { kind: 'response_retry'; reason: 'overloaded' | 'other' }
   | { kind: 'mcp_startup_failure'; server: string; error: string }
   | {
       kind: 'notification';
@@ -53,6 +54,7 @@ export type NormalizedEvent =
   | {
       kind: 'message';
       promptId?: string;
+      replayReportRef?: string;
       role: 'user' | 'assistant';
       messageId: string | null;
       text: string;

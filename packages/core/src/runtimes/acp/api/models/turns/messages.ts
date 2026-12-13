@@ -10,6 +10,8 @@ export const transcriptMessageSchema = z.object({
   role: z.enum(['user', 'assistant']),
   /** Correlates an accepted prompt without matching message text. */
   promptId: z.string().optional(),
+  /** Display hint only. A replayed report never carries trusted prompt authority. */
+  replayReportRef: z.string().optional(),
   text: z.string(),
   /** Attachment metadata only; bytes are served separately by the runtime. */
   attachments: z.array(attachmentMetadataSchema).optional(),
