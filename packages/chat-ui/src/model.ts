@@ -321,6 +321,8 @@ export type WorkingItem = {
   kind: 'working';
   id: string;
   startedAt?: number;
+  retryReason?: TranscriptTurn['retryReason'];
+  awaitingResponse?: boolean;
 };
 
 export type TurnOutcomeItem = {

@@ -629,6 +629,8 @@ describe('scroll range at the fit boundary', () => {
       scroll.focus({ preventScroll: true });
       await userEvent.keyboard('{PageUp}');
       await expect.poll(() => scroll.scrollTop).toBeLessThan(bottom - 100);
+      expect(getComputedStyle(scroll).outlineStyle).toBe('solid');
+      expect(getComputedStyle(scroll).outlineOffset).toBe('-1px');
       expect(f.state.scroll.get().kind).toBe('anchor');
       await userEvent.keyboard('{End}');
       await expect.poll(() => scroll.scrollTop).toBe(bottom);
@@ -1199,6 +1201,40 @@ describe('compact transcript activity', () => {
     role: 'assistant',
     text: 'Here is the final answer',
   } as const;
+
+  it('distinguishes a quiet turn from confirmed retries and clears the status on progress', async () => {
+    const context = createChatContext({ theme: DEFAULT_THEME });
+    const state = createChatState(context);
+    const host = document.createElement('div');
+    host.style.cssText = 'position:fixed;top:0;left:0;width:440px;height:560px;';
+    document.body.append(host);
+    const view = createChatView({ context, state, parent: host, compactActivity: true });
+    const turn: TranscriptTurn = {
+      id: 'quiet',
+      seq: 0,
+      initiator: 'user',
+      startedAt: Date.now() - 230_000,
+      items: [{ kind: 'message', id: 'question', seq: 0, role: 'user', text: 'hi' }],
+    };
+    try {
+      const label = () => host.textContent;
+      state.transcript.activeTurn.set(turn, 'generating');
+      await expect.poll(label).toContain('Waiting for response · 3m');
+      state.transcript.activeTurn.set({ ...turn, retryReason: 'overloaded' });
+      await expect.poll(label).toContain('Server busy · Retrying · 3m');
+      state.transcript.activeTurn.set({ ...turn, retryReason: 'other' });
+      await expect.poll(label).not.toContain('Server busy');
+      expect(label()).toContain('Retrying · 3m');
+      state.transcript.activeTurn.set({ ...turn, items: [...turn.items, assistantReply] });
+      await expect.poll(label).toContain('Working for 3m');
+      expect(label()).not.toContain('Retrying');
+    } finally {
+      view.dispose();
+      state.dispose();
+      context.dispose();
+      host.remove();
+    }
+  });
 
   it('folds streaming reasoning and tools and keeps the disclosure open through completion', async () => {
     const context = createChatContext({ theme: DEFAULT_THEME });

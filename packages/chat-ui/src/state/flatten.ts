@@ -135,9 +135,16 @@ export function flattenTier(
   for (const turn of turns) {
     const items = conversationItems(turn, ctx.conversationActivity);
     const displayItems = ctx.compactActivity ? groupTurnActivity(turn, ctx.active, items) : items;
-    let working = ctx.active && (ctx.compactActivity || shouldShowWorking(items));
+    const awaitingResponse = ctx.active && shouldShowWorking(items);
+    let working = ctx.active && (ctx.compactActivity || awaitingResponse || !!turn.retryReason);
     const showWorking = () =>
-      processItem({ kind: 'working', id: `${turn.id}:working`, startedAt: turn.startedAt });
+      processItem({
+        kind: 'working',
+        id: `${turn.id}:working`,
+        startedAt: turn.startedAt,
+        retryReason: turn.retryReason,
+        awaitingResponse,
+      });
     for (let i = 0; i < displayItems.length;) {
       const item = displayItems[i];
       if (

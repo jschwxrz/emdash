@@ -155,6 +155,7 @@ export function closeActive(
     items: finalizeItems(t.active.items, at, outcome),
     ...(outcome !== undefined ? { outcome } : {}),
   };
+  delete committed.retryReason;
   return { committed: [...t.committed, committed], active: null };
 }
 
@@ -658,6 +659,14 @@ function reduceInput(s: ParserState, input: ReducerInput, deps: ReducerDeps): Pa
   }
 
   switch (event.kind) {
+    case 'response_retry': {
+      const { active } = s.transcript;
+      if (s.replaying || !active || active.retryReason === event.reason) return s;
+      return {
+        ...s,
+        transcript: { ...s.transcript, active: { ...active, retryReason: event.reason } },
+      };
+    }
     case 'notification': {
       const { active, committed } = s.transcript;
       const owner = active ??
@@ -841,7 +850,9 @@ function reduceInput(s: ParserState, input: ReducerInput, deps: ReducerDeps): Pa
       agents = updateAgentSlice(agents, operation, turnId, input.at);
     }
   }
-  const updated = items === owner.items ? owner : { ...owner, items };
+  const clearRetry = route.foreground && owner.retryReason !== undefined;
+  const updated = items === owner.items && !clearRetry ? owner : { ...owner, items };
+  if (clearRetry) delete updated.retryReason;
   const transcript = isActive
     ? { ...t, active: updated }
     : updated === owner

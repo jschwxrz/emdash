@@ -1,4 +1,13 @@
 import type { EnrichHook } from '@emdash/core/runtimes/acp/api';
+import { z } from 'zod';
+
+// codex-acp reports recoverable stream errors in session metadata. Only
+// forward the retry signal, never raw provider error messages or details.
+const retry = z.object({
+  codex: z.object({
+    error: z.object({ willRetry: z.literal(true), codexErrorInfo: z.unknown().optional() }),
+  }),
+});
 
 const STARTUP_ID_PREFIX = 'mcp_startup.';
 const STARTUP_TITLE = /^mcp__(.+)__startup$/s;
@@ -9,6 +18,16 @@ const STARTUP_TITLE = /^mcp__(.+)__startup$/s;
  * The server comes from the title; the id must name the same server.
  */
 export const enrichCodexUpdate: EnrichHook = (event, raw) => {
+  if (raw.sessionUpdate === 'session_info_update' && event.kind === 'ignored') {
+    const result = retry.safeParse(raw._meta);
+    if (result.success) {
+      return {
+        kind: 'response_retry',
+        reason:
+          result.data.codex.error.codexErrorInfo === 'serverOverloaded' ? 'overloaded' : 'other',
+      };
+    }
+  }
   if (
     event.kind !== 'tool_call' ||
     event.status !== 'failed' ||
