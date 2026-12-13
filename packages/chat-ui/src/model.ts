@@ -347,6 +347,7 @@ export type ChatConversation = {
   conversationId: string;
   callerPromptId: string;
   clientRequestId: string;
+  providerId: string;
   provider: string;
   title: string;
   createdAt: number;
@@ -365,7 +366,19 @@ export type ChatConversation = {
     | 'unknown';
 };
 
+export type ChatAgentMessage = {
+  kind: 'agent-message';
+  id: string;
+  conversationId: string;
+  providerId: string;
+  title: string;
+  available: boolean;
+  text: string;
+  outcome?: string;
+};
+
 export type ChatItem =
+  | ChatAgentMessage
   | ChatConversation
   | TranscriptItem
   | ChatMessage

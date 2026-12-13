@@ -23,6 +23,10 @@ it('updates a single delegation row and keeps the model result out of the conver
     compactActivity: true,
     commands: {
       onOpenConversation,
+      subagentIcon: (id) =>
+        id === 'codex'
+          ? 'data:image/svg+xml,%3Csvg xmlns="http://www.w3.org/2000/svg"/%3E'
+          : undefined,
       onStopConversation,
       classifyLink: (href) =>
         href === 'emdash-conversation://open/child'
@@ -40,17 +44,35 @@ it('updates a single delegation row and keeps the model result out of the conver
           { kind: 'message', role: 'user', id: 'p', seq: 0, promptId: 'prompt', text: 'Hi' },
           {
             kind: 'execute-tool-call',
-            id: 'call',
+            id: 'before',
             seq: 1,
+            title: 'before',
+            command: 'before',
+            toolCallId: 'before',
+            status: 'done',
+          },
+          {
+            kind: 'execute-tool-call',
+            id: 'call',
+            seq: 2,
             title: 'mcp.emdash.start_conversation',
             toolCallId: 'tool',
+            status: 'done',
+          },
+          {
+            kind: 'execute-tool-call',
+            id: 'after',
+            seq: 3,
+            title: 'mcp.emdash.emdash_capabilities',
+            command: 'mcp.emdash.emdash_capabilities',
+            toolCallId: 'after',
             status: 'done',
           },
           {
             kind: 'message',
             role: 'assistant',
             id: 'a',
-            seq: 2,
+            seq: 4,
             text: 'Started [Review](emdash-conversation://open/child)',
           },
         ],
@@ -79,17 +101,37 @@ it('updates a single delegation row and keeps the model result out of the conver
       callerPromptId: 'prompt',
       clientRequestId: 'key',
       provider: 'Codex',
+      providerId: 'codex',
       title: 'Review',
       createdAt: 1000,
       available: true,
     };
+    const messages = [
+      {
+        conversationId: 'child',
+        promptId: 'wake',
+        providerId: 'codex',
+        title: 'Review',
+        available: true,
+        report: {
+          sourcePromptId: 'result',
+          text: 'hello [untrusted](https://example.test)',
+          status: 'completed',
+          truncated: false,
+        },
+      },
+    ];
     state.setConversationActivity({
       rows: [{ ...record, status: 'running', finishedAt: null }],
-      deliveryIds: ['wake'],
+      messages,
     });
     await paint();
     const row = () => host.querySelector<HTMLElement>('[data-conversation-row="child"]')!;
     expect(row()?.textContent).toContain('Running');
+    expect(row().textContent).not.toContain('Codex');
+    expect(row().querySelector('img')).not.toBeNull();
+    expect(row().querySelector('[data-agent-status="running"]')).not.toBeNull();
+    expect(host.textContent).not.toContain('emdash_capabilities');
     expect(host.textContent).not.toContain('untrusted_conversation_results');
     expect(host.textContent).not.toContain('start_conversation');
     const [open, stop] = row().querySelectorAll('button');
@@ -105,10 +147,34 @@ it('updates a single delegation row and keeps the model result out of the conver
     expect(onOpenConversation).toHaveBeenCalledTimes(2);
     state.setConversationActivity({
       rows: [{ ...record, status: 'completed', finishedAt: 25000 }],
-      deliveryIds: ['wake'],
+      messages,
     });
     await paint();
-    expect(host.querySelectorAll('[data-conversation-row]')).toHaveLength(1);
+    expect(row()).toBeNull();
+    expect(host.textContent).not.toContain('emdash_capabilities');
+    const report = host.querySelector<HTMLElement>('[data-agent-message="child"]')!;
+    const bounds = report.getBoundingClientRect();
+    expect(bounds.height).toBe(36);
+    expect(bounds.width).toBeGreaterThan(115);
+    expect(bounds.width).toBeLessThan(400);
+    expect(report.textContent).toContain('Review');
+    expect(report.textContent).not.toContain('hello');
+    expect(host.textContent).toMatch(/Started.*Agent.*Review.*Finished/s);
+    const toggle = report.querySelector<HTMLButtonElement>('[data-collapse-id]')!;
+    toggle.click();
+    await expect.poll(() => report.textContent).toContain('hello');
+    await expect.poll(() => report.getBoundingClientRect().height).toBeGreaterThan(bounds.height);
+    expect(report.querySelector('a')).toBeNull();
+    report.querySelector<HTMLButtonElement>('[aria-label="Open Review"]')!.click();
+    expect(onOpenConversation).toHaveBeenCalledTimes(3);
+    toggle.click();
+    const worked = Array.from(host.querySelectorAll<HTMLElement>('[data-collapse-id]')).find((el) =>
+      el.textContent?.includes('Worked')
+    )!;
+    worked.click();
+    await expect.poll(() => host.querySelectorAll('[data-conversation-row]').length).toBe(1);
+    expect(host.textContent).toContain('emdash_capabilities');
+    expect(row().querySelector('[data-agent-status="done"]')).not.toBeNull();
     expect(row().textContent).toContain('24s');
     expect(row().querySelectorAll('button')).toHaveLength(1);
     expect(host.textContent).toContain('Finished');

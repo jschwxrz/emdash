@@ -53,6 +53,7 @@ export type NormalizedEvent =
   | {
       kind: 'message';
       promptId?: string;
+      replayReportRef?: string;
       role: 'user' | 'assistant';
       messageId: string | null;
       text: string;

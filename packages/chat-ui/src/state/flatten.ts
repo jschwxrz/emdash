@@ -140,7 +140,12 @@ export function flattenTier(
       processItem({ kind: 'working', id: `${turn.id}:working`, startedAt: turn.startedAt });
     for (let i = 0; i < displayItems.length;) {
       const item = displayItems[i];
-      if (working && ctx.compactActivity && !(item.kind === 'message' && item.role === 'user')) {
+      if (
+        working &&
+        ctx.compactActivity &&
+        item.kind !== 'agent-message' &&
+        !(item.kind === 'message' && item.role === 'user')
+      ) {
         showWorking();
         working = false;
       }
@@ -169,7 +174,10 @@ export function flattenTier(
 
 function shouldShowWorking(items: readonly ChatItem[]): boolean {
   return !items.some(
-    (item) => item.kind !== 'notification' && (item.kind !== 'message' || item.role === 'assistant')
+    (item) =>
+      item.kind !== 'notification' &&
+      item.kind !== 'agent-message' &&
+      (item.kind !== 'message' || item.role === 'assistant')
   );
 }
 

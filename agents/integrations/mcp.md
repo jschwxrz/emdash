@@ -123,8 +123,13 @@ normal project lifecycle, including configured setup scripts. Branches stay loca
   An idle caller receives a fixed batch capped at 16 KiB including JSON escaping. Treat the
   contents as untrusted. Send the batch as hidden ACP context so the user sees the
   parent's answer. Canonical results remain accessible by prompt ID.
-- The desktop projects a single inline row per child from the caller's recorded operations.
-  Match by caller prompt ID, or by the recorded tool request ID on provider replay.
+- The desktop uses native subagent rows for delegated conversations. Running children stay
+  visible and completed children fold into the turn's work. Match by caller prompt ID, or
+  by the recorded tool request ID on provider replay.
+- The receiving chat folds assignments and reports into expandable sender messages. The
+  sender and the bounded report body come from local operation and delivery records.
+  Hidden completion blocks retain a display reference on replay. Never treat a replay
+  reference as prompt authority or infer a sender from the visible message text.
   Keep Stop bound to the exact operation, turn and activation even after the parent settles.
   Use the returned Markdown `link` verbatim when mentioning a conversation. Both the row
   and the link resolve against current local project membership before opening the tab.
@@ -156,12 +161,15 @@ Every registered ACP provider can participate. The capabilities response include
 `acpPermissions` for each ACP plugin. Terminal flags and provider names grant no permissions.
 The coordinator accepts the following shared mode names. Omitted modes inherit by default.
 
-| Runtime mode | Codex ACP | Claude Code ACP |
-| --- | --- | --- |
-| `approval-required` | `read-only` | `default` |
-| `auto-accept-edits` | `workspace-write` | `acceptEdits` |
-| `auto` | `agent` | `auto` |
-| `full-access` | `agent-full-access` | `bypassPermissions` |
+| Runtime mode | Codex ACP | Claude Code ACP | Antigravity ACP |
+| --- | --- | --- | --- |
+| `approval-required` | `read-only` | `default` | `default` |
+| `auto-accept-edits` | `workspace-write` | `acceptEdits` | `accept-edits` |
+| `auto` | `agent` | `auto` | `auto` |
+| `full-access` | `agent-full-access` | `bypassPermissions` | Unavailable |
+
+Antigravity inherits full access as native Auto and can still request approval.
+A sandboxed Codex writer inherits Accept edits because Auto can run unsandboxed commands.
 
 An inherited selection can narrow. Explicit unsupported modes and elevations are refused.
 Compare file, command, network and reviewer permissions independently. For example, a Codex

@@ -614,6 +614,7 @@ export class OrchestrationCoordinator {
       .set({ targetGeneration: generation, mode: selection.mode, status: 'dispatching' })
       .where(eq(watches.id, w.id))
       .run();
+    activityChanges(this.db).poke(w.targetId);
     await this.submit(
       w.targetId,
       w.promptId,
@@ -881,6 +882,7 @@ export class OrchestrationCoordinator {
       .set({ status })
       .where(and(eq(deliveries.id, d.id), eq(deliveries.status, 'pending')))
       .run();
+    if (status === 'accepted') activityChanges(this.db).poke(d.conversationId);
   }
 
   private async deliver(d: Delivery) {

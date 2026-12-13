@@ -41,6 +41,7 @@ vi.mock('@core/features/conversations/api/browser/chat/shared-chat-context', () 
 }));
 vi.mock('@core/features/conversations/browser/acp/agent-icon-src', () => ({
   useAgentIconSrc: () => undefined,
+  useAgentIconLookup: () => () => undefined,
 }));
 
 const task: TranscriptTurn = {

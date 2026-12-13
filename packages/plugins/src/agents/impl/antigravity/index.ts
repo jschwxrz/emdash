@@ -79,7 +79,31 @@ export const plugin = definePlugin(
 );
 
 export const provider = registerPluginBehavior(plugin, {
-  acp: createNativeAcpBehavior(() => ({ args: ['acp'] })),
+  acp: {
+    ...createNativeAcpBehavior(() => ({ args: ['acp'] })),
+    orchestration: {
+      modes: {
+        'approval-required': {
+          value: 'default',
+          files: 'ask',
+          commands: 'ask',
+          network: false,
+          reviewer: 'human',
+        },
+        'auto-accept-edits': {
+          value: 'accept-edits',
+          files: 'workspace',
+          commands: 'ask',
+          network: false,
+          reviewer: 'human',
+        },
+        // Auto reviews commands itself, without a verified OS sandbox. Only
+        // inherit it when the parent already allows that level of access.
+        auto: { value: 'auto', files: 'any', commands: 'any', network: true, reviewer: 'agent' },
+      },
+      plan: { id: 'mode', value: 'plan' },
+    },
+  },
   hooks: buildAntigravityHookConfig(),
   prompt: {
     buildCommand: (ctx) =>

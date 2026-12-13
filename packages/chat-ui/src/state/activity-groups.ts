@@ -9,6 +9,7 @@ export function isToolNode(item: ChatItem): item is ToolNode {
 
 function isSubagent(item: ChatItem): boolean {
   return (
+    item.kind === 'conversation' ||
     item.kind === 'subagent-session' ||
     item.kind === 'spawn-subagent-tool-call' ||
     item.kind === 'subagent'
@@ -16,6 +17,7 @@ function isSubagent(item: ChatItem): boolean {
 }
 
 function hasActiveSubagent(item: ChatItem): boolean {
+  if (item.kind === 'conversation') return item.finishedAt === null;
   if (item.kind === 'subagent-session') return subagentPresentation(item).working;
   if (item.kind === 'subagent') return item.phase === 'spawning' || item.phase === 'running';
   if (!isToolNode(item)) return false;
@@ -56,6 +58,7 @@ export function groupTurnActivity(
 ): ActivityItem[] {
   const result: ActivityItem[] = [];
   let work: ActivityItem[] = [];
+  const liveAgents: ActivityItem[] = [];
   let hasTurnFold = false;
   let finalReply = items.length - 1;
   for (; finalReply >= 0; finalReply--) {
@@ -103,7 +106,10 @@ export function groupTurnActivity(
       while (end < items.length && isSubagent(items[end])) end++;
       const batch = items.slice(i, end);
       const entry = batch.length === 1 ? item : group('subagents', batch);
-      if (!active && beforeReply && !batch.some(hasActiveSubagent)) {
+      if (foldTurn && beforeReply && batch.some(hasActiveSubagent)) {
+        // Keep live children visible without splitting the surrounding tool calls.
+        liveAgents.push(entry);
+      } else if (!active && beforeReply && !batch.some(hasActiveSubagent)) {
         work.push(entry);
       } else {
         flushWork(beforeReply);
@@ -127,6 +133,7 @@ export function groupTurnActivity(
       work.push(item);
     } else {
       flushWork(i <= finalReply);
+      if (liveAgents.length) result.push(...liveAgents.splice(0));
       result.push(item);
     }
     i++;
