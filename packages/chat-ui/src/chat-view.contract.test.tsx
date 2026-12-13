@@ -359,6 +359,24 @@ describe('scroll range at the fit boundary', () => {
     f.canvas.querySelector(`[data-user-card="${id}"]`)!.getBoundingClientRect().top -
     f.scroll.getBoundingClientRect().top;
 
+  it('aligns the first prompt with the latest pinned prompt in another pane', async () => {
+    const short = await mount(['Hi!']);
+    const long = await mount(Array<string>(10).fill('Hi!'));
+    try {
+      await finishPinnedTurn(long);
+      expect(short.scroll.scrollTop).toBe(0);
+      const pinned = promptInset(long);
+      expect(pinned).toBe(8);
+      expect(promptInset(short, 'user-0')).toBe(pinned);
+      long.scroll.scrollTop = 0;
+      await nextPaint();
+      expect(promptInset(long, 'user-0')).toBe(pinned);
+    } finally {
+      short.dispose();
+      long.dispose();
+    }
+  });
+
   async function park(f: Fixture, up: number) {
     f.scroll.scrollTop -= up;
     // Let the real gesture settle before changing the layout underneath it.
@@ -422,8 +440,8 @@ describe('scroll range at the fit boundary', () => {
         f.view.setModel(f.state);
         await nextPaint();
         await nextPaint();
-        // main: no gap below the viewport; same-turn regeneration ends at 1386, not 1163.
-        expect(f.scroll.scrollTop).toBe(change === 'append' ? 1278 : 1386);
+        // Regeneration follows the new end of the reply.
+        expect(f.scroll.scrollTop).toBe(change === 'append' ? 1254 : 1362);
         expect(f.scroll.scrollHeight - f.scroll.clientHeight - f.scroll.scrollTop).toBe(0);
       } finally {
         f.dispose();
@@ -560,9 +578,9 @@ describe('scroll range at the fit boundary', () => {
             expect(scroll.scrollHeight).toBe(height);
           }
         };
-        // main: bottom=1164, height=1664; no unrequested movement on any nudge or return.
-        expect(bottom).toBe(1164);
-        expect(height).toBe(1664);
+        // No unrequested movement on any nudge or return.
+        expect(bottom).toBe(1140);
+        expect(height).toBe(1640);
         await checkScroll(bottom, () => view.scrollToBottom());
         view.setScrollMode(pinTopMode('outgoing'));
         for (const delta of [1, 47, 49]) {
@@ -644,7 +662,7 @@ describe('scroll range at the fit boundary', () => {
     const f = await mount([paragraphs(6), 'Hi!'], zoom);
     try {
       const natural = parseFloat(f.canvas.style.height);
-      expect(natural).toBe(496);
+      expect(natural).toBe(472);
       f.host.style.height = `${natural + 1}px`;
       await nextPaint();
       let peak = 0;
@@ -699,7 +717,7 @@ describe('scroll range at the fit boundary', () => {
         f.view.scrollToBottom();
         const initial = f.scroll.scrollTop;
         const grow = await movement(f.scroll, () => {
-          f.composer.style.height = '260px';
+          f.composer.style.height = '284px';
         });
         const grown = f.scroll.scrollTop;
         const gap =
@@ -708,10 +726,10 @@ describe('scroll range at the fit boundary', () => {
         const shrink = await movement(f.scroll, () => {
           f.composer.style.height = '80px';
         });
-        // main: the full pin is 268 / 952. Only the two-turn chat fits at 80px.
-        expect(initial).toBe(n === 2 ? 0 : 952);
-        expect(grown).toBe(n === 2 ? 268 : 952);
-        expect(gap).toBe(168);
+        // Only the two-turn chat fits at 80px. Both prompts are fully covered at 284px.
+        expect(initial).toBe(n === 2 ? 0 : 928);
+        expect(grown).toBe(n === 2 ? 244 : 928);
+        expect(gap).toBe(144);
         expect(f.scroll.scrollTop).toBe(initial);
         expect(Math.max(grow, shrink)).toBe(Math.abs(grown - initial));
       } finally {
@@ -747,8 +765,8 @@ describe('scroll range at the fit boundary', () => {
         expect(wide).toBe(0);
         expect(peak).toBeLessThanOrEqual(narrow);
         // Rewrapping the reply uses natural overflow. Rewrapping the earlier turn
-        // puts the last prompt fully behind the composer, granting main's full pin.
-        expect(narrow).toBe(wrap === 'reply' ? 186 : 508);
+        // puts the last prompt fully behind the composer, granting the full pin range.
+        expect(narrow).toBe(wrap === 'reply' ? 162 : 484);
         expect(gap).toBe(wrap === 'reply' ? 24 : 346);
         expect(f.scroll.scrollTop).toBe(0);
       } finally {
@@ -767,21 +785,21 @@ describe('scroll range at the fit boundary', () => {
       const card = f.canvas.querySelector<HTMLElement>('[data-user-card="pending"]')!;
       const inset = () => card.getBoundingClientRect().top - f.scroll.getBoundingClientRect().top;
       expect(f.scroll.scrollTop).toBe(0);
-      expect(inset()).toBe(276);
+      expect(inset()).toBe(252);
       let scrolls = 0;
       f.scroll.addEventListener('scroll', () => scrolls++);
-      await movement(f.scroll, () => f.view.setContentPadding({ bottom: 440 }));
+      await movement(f.scroll, () => f.view.setContentPadding({ bottom: 464 }));
       expect(inset()).toBe(8);
       expect(scrolls).toBe(1);
-      await movement(f.scroll, () => f.view.setContentPadding({ top: 12, bottom: 440 }));
+      await movement(f.scroll, () => f.view.setContentPadding({ top: 12, bottom: 464 }));
       expect(inset()).toBe(8);
       expect(scrolls).toBe(2);
       // When the prompt is only partly covered, the pin has an intermediate
       // position too. It must not switch from unpinned to fully pinned in one pixel.
       const full = f.scroll.scrollTop;
-      await movement(f.scroll, () => f.view.setContentPadding({ bottom: 405, top: 0 }));
+      await movement(f.scroll, () => f.view.setContentPadding({ bottom: 429, top: 0 }));
       const partial = f.scroll.scrollTop;
-      const step = await movement(f.scroll, () => f.view.setContentPadding({ bottom: 406 }));
+      const step = await movement(f.scroll, () => f.view.setContentPadding({ bottom: 430 }));
       expect(partial).toBeGreaterThan(0);
       expect(partial).toBeLessThan(full);
       expect(step).toBeLessThanOrEqual(4);
@@ -1007,7 +1025,7 @@ describe('ChatView.setModel', () => {
             overflow: scroll.scrollHeight - scroll.clientHeight,
           };
         };
-        const fittedLayout = { inset: 32, scrollTop: 0, overflow: 0 };
+        const fittedLayout = { inset: 8, scrollTop: 0, overflow: 0 };
 
         view.setModel(short);
         if (source === 'saved history') {
