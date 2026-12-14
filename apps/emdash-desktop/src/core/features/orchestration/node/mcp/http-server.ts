@@ -314,12 +314,28 @@ export class EmdashMcpServer {
     );
     const settings = await this.deps.getSettings();
     const canTarget = (host: HostRef, projectId: string) =>
-      !entry.pending &&
       !!settings.remote &&
       scope.runtime === 'acp' &&
       isAttachedDestination(this.deps.db, host, projectId) &&
       (host.type === 'local' || this.deps.getHostAvailability?.(host)?.kind === 'ready');
+    const check = () => {
+      request.signal.throwIfAborted();
+      const current = conversationScope(this.deps.db, scope.conversationId, scope.runtime);
+      if (
+        entry.pending ||
+        !this.registry.touch(credentialId) ||
+        !current ||
+        !hostRefEquals(current.hostRef, scope.hostRef) ||
+        current.workspaceId !== scope.workspaceId ||
+        current.workspacePath !== scope.workspacePath ||
+        current.taskId !== scope.taskId ||
+        current.projectId !== scope.projectId ||
+        current.providerId !== scope.providerId
+      )
+        throw new Error('Inactive conversation');
+    };
     registerCapabilitiesTool(mcpServer, entry.scope, {
+      check,
       canTarget,
       db: this.deps.db,
       getHostAvailability: this.deps.getHostAvailability,
@@ -332,22 +348,7 @@ export class EmdashMcpServer {
       caller: scope,
       signal: request.signal,
       confirm: (detail) => this.deps.confirm?.(detail, request.signal) ?? Promise.resolve(false),
-      check: () => {
-        request.signal.throwIfAborted();
-        const current = conversationScope(this.deps.db, scope.conversationId, scope.runtime);
-        if (
-          entry.pending ||
-          !this.registry.touch(credentialId) ||
-          !current ||
-          !hostRefEquals(current.hostRef, scope.hostRef) ||
-          current.workspaceId !== scope.workspaceId ||
-          current.workspacePath !== scope.workspacePath ||
-          current.taskId !== scope.taskId ||
-          current.projectId !== scope.projectId ||
-          current.providerId !== scope.providerId
-        )
-          throw new Error('Inactive conversation');
-      },
+      check,
     });
 
     const transport = new WebStandardStreamableHTTPServerTransport({

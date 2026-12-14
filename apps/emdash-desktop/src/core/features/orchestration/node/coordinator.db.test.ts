@@ -539,7 +539,7 @@ describe('conversation orchestration', () => {
         effort: 'low',
       };
       attached = true;
-      expect((await call('emdash_capabilities')).hosts).toHaveLength(1);
+      await expect(call('emdash_capabilities')).rejects.toThrow('Inactive conversation');
       attached = false;
       await expect(call('start_conversation', start)).rejects.toThrow();
       expect(confirm).not.toHaveBeenCalled();

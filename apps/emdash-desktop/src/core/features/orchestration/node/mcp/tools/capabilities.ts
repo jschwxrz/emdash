@@ -44,7 +44,7 @@ const capabilitiesInputSchema = {
 export function registerCapabilitiesTool(
   server: McpServer,
   caller: McpSessionScope,
-  deps: CapabilitiesToolDeps
+  deps: CapabilitiesToolDeps & { check: () => void }
 ): void {
   server.registerTool(
     'emdash_capabilities',
@@ -60,10 +60,12 @@ export function registerCapabilitiesTool(
       },
     },
     async ({ includeUnavailableProviders, projectId }) => {
+      deps.check();
       const payload = await buildCapabilitiesPayload(caller, deps, {
         projectId,
         includeUnavailableProviders: includeUnavailableProviders ?? false,
       });
+      deps.check();
       return {
         content: [
           {

@@ -160,6 +160,17 @@ describe('EmdashMcpServer', () => {
             params: { name: 'emdash_capabilities', arguments: {} },
           }),
         };
+        const discovery = await wire.client.request({
+          ...request,
+          body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
+        });
+        expect(JSON.parse(discovery.body).result.tools).toContainEqual(
+          expect.objectContaining({ name: 'emdash_capabilities' })
+        );
+        const pending = await wire.client.request(request);
+        expect(JSON.parse(pending.body).result.isError).toBe(true);
+        expect(pending.body).not.toContain(conversationId);
+        expect(probe).not.toHaveBeenCalled();
         await wire.client.lifecycle({ action: 'accept', credentialId: reg.credentialId });
         await other.client.lifecycle({ action: 'release', credentialId: reg.credentialId });
         expect((await other.client.request(request)).status).toBe(401);
