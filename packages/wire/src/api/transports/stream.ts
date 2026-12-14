@@ -41,7 +41,9 @@ export function streamTransport(input: ReadableLike, output: WritableLike): Wire
   const notifyDisconnect = (): void => {
     if (disconnected) return;
     disconnected = true;
-    for (const listener of disconnectListeners) listener();
+    // A session owner can close the transport and clear the set synchronously.
+    // Every peer installed at disconnect still needs to release its pending calls.
+    for (const listener of [...disconnectListeners]) listener();
   };
 
   input.on('data', (chunk) => {

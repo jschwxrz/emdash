@@ -47,6 +47,7 @@ const expectedEntryBundleNames = [
   'fs-watch-runtime.mjs',
   'git-runtime.mjs',
   'index.mjs',
+  'mcp-stdio.mjs',
   'terminals-runtime.mjs',
   'tui-agents-runtime.mjs',
 ] as const;

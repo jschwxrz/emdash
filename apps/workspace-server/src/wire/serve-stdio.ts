@@ -11,5 +11,5 @@ export function serveStdio(
   controller: Controller,
   streams: StdioStreams = { input: process.stdin, output: process.stdout }
 ): () => void {
-  return serve(streamTransport(streams.input, streams.output), controller);
+  return serve(streamTransport(streams.input, streams.output), controller, { exposePeer: true });
 }

@@ -6,6 +6,7 @@ type CheckoutImplementation = NonNullable<ContractImpl<GitContract>['checkout']>
 
 export function createCheckoutProcedures(runtime: GitCheckoutRuntime) {
   return {
+    getBoundedPatch: (input, meta) => runtime.getBoundedPatch(input, meta.signal),
     getChangedFiles: (input) => runtime.getChangedFiles(input),
     getFile: (input) => runtime.getFile(input),
     download: (input) => runtime.download(input),

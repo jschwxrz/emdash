@@ -1,4 +1,4 @@
-import { LOCAL_HOST_REF } from '@emdash/core/primitives/host/api';
+import type { HostRef } from '@emdash/core/primitives/host/api';
 import type { TranscriptTurn } from '@emdash/core/runtimes/acp/api/client';
 import type { ToolBackend } from '../backend';
 
@@ -42,11 +42,12 @@ export async function history(
   backend: ToolBackend,
   conversationId: string,
   sessionId: string | null,
-  input: { cursor?: number; limit: number; includeToolDetails: boolean }
+  input: { cursor?: number; limit: number; includeToolDetails: boolean },
+  host: HostRef
 ) {
   const { cursor, limit, includeToolDetails } = input;
   const live = await (async () => {
-    const runtime = await backend.runtimes.client(LOCAL_HOST_REF);
+    const runtime = await backend.runtimes.client(host);
     if (!runtime.success) return null;
     const result = await runtime.data.acp.loadHistory({ conversationId, before: cursor, limit });
     return result.success && result.data.kind === 'available' ? result.data : null;

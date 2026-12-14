@@ -140,6 +140,10 @@ export class HostRuntimeConnection {
     return this.transport.generation;
   }
 
+  callbackTransport(): WireTransport | undefined {
+    return this.connected ? this.transport.current : undefined;
+  }
+
   get currentHandshake(): WireInitializeResult | undefined {
     return this.connected ? this.handshake : undefined;
   }

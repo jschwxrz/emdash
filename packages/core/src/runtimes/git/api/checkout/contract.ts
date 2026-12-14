@@ -81,6 +81,18 @@ export const gitCheckoutContract = defineContract({
     mutations: {},
   }),
 
+  getBoundedPatch: fallible({
+    input: checkoutSelectorSchema.extend({
+      paths: z.array(z.string().min(1).max(1024)).max(64),
+      baseRef: z.string().min(1).max(256),
+      maxBytes: z
+        .int()
+        .min(1)
+        .max(128 * 1024),
+    }),
+    data: z.object({ diff: z.string(), truncated: z.boolean() }),
+    error: gitCommandErrorSchema,
+  }),
   getChangedFiles: fallible({
     input: checkoutSelectorSchema.extend({ target: normalizedDiffTargetSchema }),
     /** `mergeBase`: for a merge-base target, the commit the diff starts from. */

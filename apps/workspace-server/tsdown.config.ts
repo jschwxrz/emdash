@@ -4,6 +4,7 @@ import { workspaceWorkerBuildInputs } from './src/gateway/worker-manifest.js';
 export default defineConfig({
   entry: {
     index: 'src/index.ts',
+    'mcp-stdio': '../../packages/core/src/primitives/mcp/node/stdio.ts',
     ...workspaceWorkerBuildInputs(),
   },
   format: ['esm'],

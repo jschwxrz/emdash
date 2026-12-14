@@ -27,10 +27,10 @@
 
 ## Built-in Emdash server
 
-Settings → MCP enables project tools for new local Chat and supported Terminal agent sessions. It defaults
-to off. Disabling it invalidates credentials immediately. Restart a running agent to pick up
-a new registration. A plain terminal, a reattached tmux process and a remote workspace do
-not receive a new registration.
+Settings → MCP → Emdash enables project tools for new local Chat and supported Terminal
+agent sessions. Remote orchestration is a separate switch. Both default to off. Changing
+either switch invalidates existing credentials immediately. Restart an agent to pick up a
+new registration. Plain terminals and reattached tmux processes keep their existing environment.
 
 Electron main binds IPv4 loopback and checks the
 current project, task, workspace, conversation, provider and runtime. The ACP and TUI
@@ -77,7 +77,33 @@ The registry test covers the adapter declarations. It does not launch every thir
   configuration Emdash can read. A CLI may discover additional project or managed settings.
   Report configuration-file support separately from built-in registration support.
 
-## Local conversation coordinator
+## Remote orchestration
+
+Enable both switches and connect to a machine running workspace protocol 13.5 or later
+within major 13. Older servers continue to support ordinary workspaces. The desktop
+coordinates work over the existing SSH connection. No additional port forward is required.
+
+- Use `list_projects` to find destinations. With remote access enabled, Chat agents can
+  discover project names on other connected machines, including the desktop. Pass the
+  destination `projectId` to `emdash_capabilities` for its provider catalog and to
+  `list_tasks` for task names, IDs and branches. Terminal agents stay in their project.
+- Pass that `projectId` to `start_conversation` with an existing `taskId` or
+  `workspace: new_worktree`. A new worktree starts from the destination branch unless
+  `baseRef` is supplied. The destination runs its normal project setup scripts.
+  Cross-machine actions require desktop confirmation, including follow-ups and cancellation.
+  Only the originating conversation can use its operation IDs to retrieve delegated
+  results. General transcript and Git reads stay within the caller's project.
+- The workspace daemon hosts an IPv4 loopback endpoint. Its relay serves only the
+  activating desktop over the negotiated Wire peer. A private in-memory proof rebinds
+  the route after reconnecting to the same daemon. Machine replacement or a desktop
+  or daemon restart requires fresh agent credentials. Never use a client-supplied ID
+  as authorization or log the proof or bearer token.
+- An undispatched relay request can wait up to 2.5 seconds for a reconnect. A dispatched
+  request is never replayed. The desktop separately tracks completion in the operation
+  journal until the root deadline. Reconciliation resumes after a transient outage and
+  checks receiver claims before delivering a result to the original activation.
+
+## Conversation coordinator
 
 The desktop conversation backend owns a headless coordinator. The loopback server
 registers a small tool catalog. A pending activation can discover tools. Project data and
@@ -86,17 +112,17 @@ actions require an accepted activation in the same live workspace.
 | Tool | Behavior |
 | --- | --- |
 | `emdash_capabilities` | Inspect the caller, available providers, model IDs, permissions and limits. |
-| `list_projects`, `list_tasks` | Discover the caller's project, live local tasks and their conversations. |
+| `list_projects`, `list_tasks` | Discover the caller's project, its tasks and conversations, and permitted destinations. |
 | `get_task_diff` | Read tracked changes against the worktree base branch or HEAD. Use literal relative paths, `statOnly` and `maxBytes` to narrow the response. |
 | `read_conversation` | Read visible ACP messages from runtime history or the latest cached page without starting the provider. Check coverage, freshness and `nextCursor`. Supply a returned `promptId` for the durable result. |
 | `get_conversation_status` | Check the current conversation and the caller's operation without suppressing a completion. |
-| `start_conversation` | Start an ACP conversation here, on an existing local task, or in a child task using `workspace: new_worktree`. |
+| `start_conversation` | Start an ACP conversation here, on an existing task, or in a new task using `workspace: new_worktree`. |
 | `send_message` | Send a follow-up to an idle session. Use `placement: queue` to wait behind one of your running operations. |
 | `cancel_conversation` | Cancel only the specified conversation and operation pair. |
-| `create_task` | Create an independent top-level task in a new local worktree, optionally starting a conversation without a wake. |
+| `create_task` | Create an independent top-level task in a new worktree, optionally starting a conversation without a wake. |
 | `rename_task` | Set a task's visible title. The branch and filesystem path stay unchanged. |
 
-Terminal agents have read access only. With orchestration enabled, the five actions
+Terminal agents have read access only. Within the current project, the five actions can
 run without a separate desktop dialog for a recognized foreground ACP turn. An initial
 prompt with no verified origin still requires a desktop grant. So do task changes from a
 provider without a verified permission mapping. Creating a worktree requires confirmation
@@ -109,8 +135,8 @@ normal project lifecycle, including configured setup scripts. Branches stay loca
 - The desktop and coordinator share ACP start and send paths. Only main supplies turn
   identities from the worker. A human grant for an initial foreground prompt binds to that
   specific prompt and generation. A queued human prompt blocks previous authority.
-- All targets stay in the local project. The coordinator pins task, workspace, path and
-  provider, and checks permissions at dispatch. The worker independently checks target
+- The coordinator pins the project, host, task, workspace, path and provider. It checks
+  permissions at dispatch. The worker independently checks target
   generation, idle state and permission selection. A follow-up waiting for an operation
   requires its successful completion and the same activation. On restart an unsent
   follow-up becomes unknown. Its text is never replayed.
@@ -132,7 +158,7 @@ normal project lifecycle, including configured setup scripts. Branches stay loca
   reference as prompt authority or infer a sender from the visible message text.
   Keep Stop bound to the exact operation, turn and activation even after the parent settles.
   Use the returned Markdown `link` verbatim when mentioning a conversation. Both the row
-  and the link resolve against current local project membership before opening the tab.
+  and the link resolve against current project membership before opening the tab.
 - On restart, reconcile receiver claims against the recorded acceptance or matching ACP
   evidence. Report unknown outcomes when evidence is missing. Never replay an ambiguous
   submission. Human takeover suppresses pending wakes and leaves completed results readable.
@@ -142,8 +168,8 @@ guards with the ACP session manager suite in `packages/core`.
 
 ### ACP model selection
 
-`emdash_capabilities` includes `modelIds`, labeled `models`, and `modelSource`. The caller's
-live ACP options take precedence over the same host's most recent provider catalog.
+`emdash_capabilities` includes `modelIds`, labeled `models`, and `modelSource`. On the caller's
+host, live ACP options take precedence over that host's most recent provider catalog.
 Effort choices come from observations of that specific model. Missing choices can mean that
 the model has yet to be selected. Bundled model IDs are startup hints. Discovery does not
 launch additional providers or borrow catalogs from other hosts.

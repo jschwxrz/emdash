@@ -193,8 +193,8 @@ export function createConversationBackend(options: CreateConversationsWireContro
     if (!input) throw missingAcpInputError(runtimeTarget);
     return withConversationRuntime(options, Promise.resolve(runtimeTarget), async (client) => {
       if (guard) {
-        if (runtimeTarget.host.type !== 'local') throw new Error('Local conversation required');
         await guard();
+        coordinator?.assertHost(conversationId, runtimeTarget.host);
       }
       const result = await client.acp.startSession(
         { ...input, mode },
@@ -242,8 +242,8 @@ export function createConversationBackend(options: CreateConversationsWireContro
     }
     return run(input.conversationId, async (client, route) => {
       if (guard) {
-        if (route.host.type !== 'local') throw new Error('Local conversation required');
         await guard();
+        coordinator?.assertHost(input.conversationId, route.host);
       }
       return client.acp.sendPrompt(input, { ...callOptions(meta), timeoutMs: 0 });
     });

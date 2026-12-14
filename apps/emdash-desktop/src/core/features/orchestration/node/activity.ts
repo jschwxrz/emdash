@@ -1,5 +1,6 @@
+import { formatHostRef } from '@emdash/core/primitives/host/api';
 import { pokeChannel } from '@emdash/wire/state';
-import { and, eq, isNull, asc, sql } from 'drizzle-orm';
+import { and, eq, isNull, asc, sql, or } from 'drizzle-orm';
 import { z } from 'zod';
 import { listPlugins } from '@core/features/agents/api/node/plugin-registry';
 import { conversationRegistryTable as conversations } from '@core/features/conversations/api/node/registry';
@@ -10,7 +11,7 @@ import {
   orchestrationRoots as roots,
 } from '@core/services/app-db/node/schema';
 import type { AgentMessage, ConversationRow } from '../api/contract';
-import { localScope } from './local-scope';
+import { conversationScope } from './conversation-scope';
 
 const channels = new WeakMap<AppDb, ReturnType<typeof pokeChannel<string>>>();
 export function activityChanges(db: AppDb) {
@@ -23,9 +24,33 @@ export function activityChanges(db: AppDb) {
 }
 
 export function resolveConversation(db: AppDb, conversationId: string, targetId: string) {
-  const caller = localScope(db, conversationId, 'acp');
-  const target = localScope(db, targetId, 'acp');
-  if (!caller || !target || caller.projectId !== target.projectId) return null;
+  const caller = conversationScope(db, conversationId, 'acp');
+  const target = conversationScope(db, targetId, 'acp');
+  if (!caller || !target) return null;
+  if (caller.projectId !== target.projectId) {
+    const linked = (from: typeof caller, to: typeof target) =>
+      and(
+        eq(watches.callerId, from.conversationId),
+        eq(roots.projectId, from.projectId),
+        eq(roots.hostRef, formatHostRef(from.hostRef)),
+        eq(roots.workspaceId, from.workspaceId),
+        eq(roots.taskId, from.taskId),
+        eq(watches.targetId, to.conversationId),
+        eq(watches.targetProjectId, to.projectId),
+        eq(watches.targetTaskId, to.taskId),
+        eq(watches.targetWorkspaceId, to.workspaceId),
+        eq(watches.targetHostRef, formatHostRef(to.hostRef))
+      );
+    if (
+      !db
+        .select({ id: watches.id })
+        .from(watches)
+        .innerJoin(roots, eq(roots.id, watches.rootId))
+        .where(or(linked(caller, target), linked(target, caller)))
+        .get()
+    )
+      return null;
+  }
   return { projectId: target.projectId, taskId: target.taskId, conversationId: targetId };
 }
 
@@ -43,7 +68,7 @@ function deliveredResults(body: string) {
 }
 
 export function conversationActivity(db: AppDb, conversationId: string) {
-  const caller = localScope(db, conversationId, 'acp');
+  const caller = conversationScope(db, conversationId, 'acp');
   if (!caller) return { rows: [], messages: [] };
   // The receiving chat gets the sender identity only. Its transcript already
   // has the prompt, so the activity model never needs to copy the assignment.
@@ -56,12 +81,20 @@ export function conversationActivity(db: AppDb, conversationId: string) {
       source: conversations.id,
     })
     .from(watches)
-    .innerJoin(roots, and(eq(roots.id, watches.rootId), eq(roots.projectId, caller.projectId)))
+    .innerJoin(
+      roots,
+      and(
+        eq(roots.id, watches.rootId),
+        sql`coalesce(${watches.targetProjectId},${roots.projectId}) = ${caller.projectId}`,
+        eq(watches.targetHostRef, formatHostRef(caller.hostRef)),
+        eq(watches.targetWorkspaceId, caller.workspaceId)
+      )
+    )
     .leftJoin(
       conversations,
       and(
         eq(conversations.id, watches.callerId),
-        eq(conversations.projectId, caller.projectId),
+        eq(conversations.projectId, roots.projectId),
         eq(conversations.type, 'acp'),
         isNull(conversations.deletionTombstone),
         isNull(conversations.untrackedAt)
@@ -90,12 +123,19 @@ export function conversationActivity(db: AppDb, conversationId: string) {
       sourcePromptId: watches.promptId,
     })
     .from(watches)
-    .innerJoin(roots, and(eq(roots.id, watches.rootId), eq(roots.projectId, caller.projectId)))
+    .innerJoin(
+      roots,
+      and(
+        eq(roots.id, watches.rootId),
+        eq(roots.projectId, caller.projectId),
+        eq(roots.hostRef, formatHostRef(caller.hostRef))
+      )
+    )
     .leftJoin(
       conversations,
       and(
         eq(conversations.id, watches.targetId),
-        eq(conversations.projectId, caller.projectId),
+        sql`${conversations.projectId} = coalesce(${watches.targetProjectId},${roots.projectId})`,
         eq(conversations.taskId, watches.targetTaskId),
         eq(conversations.type, 'acp'),
         isNull(conversations.deletionTombstone),

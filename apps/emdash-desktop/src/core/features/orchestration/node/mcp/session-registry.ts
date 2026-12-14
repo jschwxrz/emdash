@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { formatHostRef, type HostRef } from '@emdash/core/primitives/host/api';
+import { formatHostRef, hostRefEquals, type HostRef } from '@emdash/core/primitives/host/api';
 import type { McpSessionScope } from '../../api/node/mcp-server';
 
 export const DEFAULT_MCP_CREDENTIAL_IDLE_TTL_MS = 24 * 60 * 60 * 1000;
@@ -163,9 +163,21 @@ export class McpSessionRegistry {
     return toRevoke.length;
   }
 
+  owns(id: string, host: HostRef) {
+    const entry = this.byCredentialId.get(id);
+    return !!entry && hostRefEquals(entry.scope.hostRef, host);
+  }
+
+  revokeHost(host: HostRef) {
+    for (const entry of this.byCredentialId.values()) {
+      if (hostRefEquals(entry.scope.hostRef, host)) this.revokeCredential(entry.credentialId);
+    }
+  }
+
   revokeRuntime(runtime: McpSessionScope['runtime']): void {
     for (const entry of this.byCredentialId.values()) {
-      if (entry.scope.runtime === runtime) this.revokeCredential(entry.credentialId);
+      if (entry.scope.runtime === runtime && entry.scope.hostRef.type === 'local')
+        this.revokeCredential(entry.credentialId);
     }
   }
 

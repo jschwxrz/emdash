@@ -1,7 +1,8 @@
 import http from 'node:http';
-import { LOCAL_HOST_REF, type HostRef } from '@emdash/core/primitives/host/api';
+import { hostRefEquals, LOCAL_HOST_REF, type HostRef } from '@emdash/core/primitives/host/api';
 import { activationMcpContract } from '@emdash/core/primitives/mcp/api';
 import type { HostDependencySnapshot } from '@emdash/core/services/host-dependencies/node';
+import { mcpRelayContract } from '@emdash/core/workspace-server';
 import type { Logger } from '@emdash/shared/logger';
 import { abortableWait } from '@emdash/shared/scheduling';
 import { createController } from '@emdash/wire/rpc';
@@ -16,7 +17,8 @@ import {
   type McpSessionScope,
 } from '../../api/node/mcp-server';
 import type { EmdashMcpSettings } from '../../api/settings';
-import { localScope } from '../local-scope';
+import { conversationScope } from '../conversation-scope';
+import { isAttachedDestination } from './backend';
 import { McpSessionRegistry, type McpCredentialEntry } from './session-registry';
 import { registerCapabilitiesTool } from './tools/capabilities';
 import { registerTools, instructions } from './tools/register';
@@ -132,8 +134,13 @@ export class EmdashMcpServer {
   ) {
     const generation = this.generations[runtime];
     if (this.disposed || !(await this.deps.getSettings()).enabled) return null;
-    const scope = localScope(this.deps.db, input.conversationId, runtime);
-    if (!scope || scope.providerId !== input.providerId || scope.workspacePath !== input.cwd)
+    const scope = conversationScope(this.deps.db, input.conversationId, runtime);
+    if (
+      !scope ||
+      !hostRefEquals(scope.hostRef, LOCAL_HOST_REF) ||
+      scope.providerId !== input.providerId ||
+      scope.workspacePath !== input.cwd
+    )
       return null;
     const url = await this.ensureStarted();
     if (this.disposed || generation !== this.generations[runtime]) return null;
@@ -144,6 +151,68 @@ export class EmdashMcpServer {
       authorization: 'Bearer ' + token,
       stdioBridge: this.deps.stdioBridge,
     };
+  }
+
+  revokeHost(host: HostRef) {
+    this.registry.revokeHost(host);
+  }
+
+  // This private controller is served only on a negotiated SSH channel. Never
+  // accept a host, arbitrary URL or general HTTP headers from a remote worker.
+  remoteController(host: HostRef) {
+    if (host.type !== 'remote') throw new Error('Remote host required');
+    return createController(mcpRelayContract, {
+      acquire: async (input, meta) => {
+        const generation = this.generations[input.runtime];
+        const settings = await this.deps.getSettings();
+        if (
+          this.disposed ||
+          meta.signal?.aborted ||
+          !settings.enabled ||
+          !settings.remote ||
+          generation !== this.generations[input.runtime]
+        )
+          return null;
+        const scope = conversationScope(this.deps.db, input.conversationId, input.runtime);
+        if (
+          !scope ||
+          !hostRefEquals(scope.hostRef, host) ||
+          scope.providerId !== input.providerId ||
+          scope.workspacePath !== input.cwd
+        )
+          return null;
+        const { credentialId, token } = this.registry.issue(scope);
+        return { credentialId, authorization: 'Bearer ' + token };
+      },
+      lifecycle: ({ action, credentialId }) => {
+        if (!this.registry.owns(credentialId, host)) return;
+        if (action === 'release') this.registry.revokeCredential(credentialId);
+        else if (action === 'accept') this.registry.accept(credentialId);
+        else this.registry.touch(credentialId);
+      },
+      request: async ({ method, authorization, body, protocolVersion }, meta) => {
+        if (this.inFlight >= 32) return { status: 429, body: '' };
+        this.inFlight++;
+        try {
+          const response = await this.handleMcpRequest(
+            new Request('http://127.0.0.1/mcp', {
+              method,
+              body: body || undefined,
+              signal: meta.signal,
+              headers: {
+                authorization,
+                'content-type': 'application/json',
+                ...(protocolVersion ? { 'mcp-protocol-version': protocolVersion } : {}),
+              },
+            }),
+            { sourceHostRef: host, signal: meta.signal }
+          );
+          return { status: response.status, body: await response.text() };
+        } finally {
+          this.inFlight--;
+        }
+      },
+    });
   }
 
   revokeRuntime(runtime: McpSessionScope['runtime']): void {
@@ -190,6 +259,10 @@ export class EmdashMcpServer {
       return jsonErrorResponse(503, -32000, 'Emdash MCP server is disabled');
     }
 
+    if (context.sourceHostRef.type === 'remote' && !settings.remote) {
+      this.registry.revokeHost(context.sourceHostRef);
+      return unauthorizedResponse('Remote orchestration disabled');
+    }
     const bearer = parseBearerToken(request.headers.get('authorization'));
     if (!bearer) {
       return unauthorizedResponse('Missing bearer token');
@@ -212,9 +285,10 @@ export class EmdashMcpServer {
   private async serve(request: Request, entry: McpCredentialEntry): Promise<Response> {
     request.signal.throwIfAborted();
     const { scope, credentialId } = entry;
-    const live = localScope(this.deps.db, scope.conversationId, scope.runtime);
+    const live = conversationScope(this.deps.db, scope.conversationId, scope.runtime);
     if (
       !live ||
+      !hostRefEquals(live.hostRef, scope.hostRef) ||
       live.taskId !== scope.taskId ||
       live.projectId !== scope.projectId ||
       live.workspaceId !== scope.workspaceId ||
@@ -238,24 +312,34 @@ export class EmdashMcpServer {
         },
       }
     );
+    const settings = await this.deps.getSettings();
+    const canTarget = (host: HostRef, projectId: string) =>
+      !entry.pending &&
+      !!settings.remote &&
+      scope.runtime === 'acp' &&
+      isAttachedDestination(this.deps.db, host, projectId) &&
+      (host.type === 'local' || this.deps.getHostAvailability?.(host)?.kind === 'ready');
     registerCapabilitiesTool(mcpServer, entry.scope, {
+      canTarget,
       db: this.deps.db,
       getHostAvailability: this.deps.getHostAvailability,
       getDependencySnapshot: this.deps.getDependencySnapshot,
     });
 
     registerTools(mcpServer, {
+      canTarget,
       db: this.deps.db,
       caller: scope,
       signal: request.signal,
       confirm: (detail) => this.deps.confirm?.(detail, request.signal) ?? Promise.resolve(false),
       check: () => {
         request.signal.throwIfAborted();
-        const current = localScope(this.deps.db, scope.conversationId, scope.runtime);
+        const current = conversationScope(this.deps.db, scope.conversationId, scope.runtime);
         if (
           entry.pending ||
           !this.registry.touch(credentialId) ||
           !current ||
+          !hostRefEquals(current.hostRef, scope.hostRef) ||
           current.workspaceId !== scope.workspaceId ||
           current.workspacePath !== scope.workspacePath ||
           current.taskId !== scope.taskId ||

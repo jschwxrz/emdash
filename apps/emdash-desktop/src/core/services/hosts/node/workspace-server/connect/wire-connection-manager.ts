@@ -12,6 +12,8 @@ export type WorkspaceServerConnection = {
   client: ContractClient<typeof workspaceWireContract>;
   connection: Connection;
   ready(): Promise<WireInitializeResult>;
+  /** Physical generation only. Callbacks must never migrate between channels. */
+  callbackTransport?(): WireTransport | undefined;
   currentHandshake(): WireInitializeResult | undefined;
 };
 
