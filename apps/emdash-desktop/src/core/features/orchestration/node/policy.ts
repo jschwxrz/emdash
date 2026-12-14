@@ -57,7 +57,13 @@ export function requestDigest({
     .digest('hex');
 }
 
-export type Turn = { conversationId: string; generation: string; turnId: string; promptId: string };
+export type Turn = {
+  destination?: { projectId: string; hostRef: string };
+  conversationId: string;
+  generation: string;
+  turnId: string;
+  promptId: string;
+};
 export type Snapshot = {
   generation: string;
   mode: string;
@@ -72,7 +78,7 @@ export type Completion = {
   status: 'completed' | 'cancelled' | 'failed' | 'unknown';
   text: string;
 };
-export interface LocalSessions {
+export interface CoordinatorSessions {
   create(input: {
     id: string;
     projectId: string;

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { formatHostRef, hostRefEquals, type HostRef } from '@emdash/core/primitives/host/api';
 import type { ExpectedIdle } from '@emdash/core/runtimes/acp/api/client';
 import { and, eq, isNotNull, isNull, or } from 'drizzle-orm';
 import type { AppDb } from '@core/services/app-db/node/db';
@@ -9,8 +10,8 @@ import {
   orchestrationInbox as inbox,
 } from '@core/services/app-db/node/schema';
 import { activityChanges, resolveConversation } from './activity';
+import { conversationScope } from './conversation-scope';
 import { completionBatch } from './delivery';
-import { localScope } from './local-scope';
 import {
   checkMode,
   resolveMode,
@@ -24,12 +25,12 @@ import {
   requestSchema,
   SelectionError,
   type LaunchSelection,
-  type LocalSessions,
+  type CoordinatorSessions,
   type Turn,
   type OperationRequest,
   type Snapshot,
 } from './policy';
-import { localTask } from './task-scope';
+import { scopedTask } from './task-scope';
 
 type Watch = typeof watches.$inferSelect;
 type Root = typeof roots.$inferSelect;
@@ -69,7 +70,7 @@ export class OrchestrationCoordinator {
 
   constructor(
     private readonly db: AppDb,
-    private readonly sessions: LocalSessions,
+    private readonly sessions: CoordinatorSessions,
     private readonly report: (error: unknown) => void,
     private readonly limits = defaultLimits,
     private readonly now = Date.now
@@ -83,18 +84,23 @@ export class OrchestrationCoordinator {
     this.provisioning.clear();
   }
 
+  assertHost(id: string, host: HostRef) {
+    if (!hostRefEquals(this.scope(id).hostRef, host)) throw new Error('Conversation host changed');
+  }
+
   private scope(id: string, root?: Root, provider?: string) {
-    const s = localScope(this.db, id, 'acp');
+    const s = conversationScope(this.db, id, 'acp');
     if (
       !s ||
       (root &&
-        (root.projectId !== s.projectId ||
+        (root.hostRef !== formatHostRef(s.hostRef) ||
+          root.projectId !== s.projectId ||
           root.taskId !== s.taskId ||
           root.workspaceId !== s.workspaceId ||
           root.workspacePath !== s.workspacePath)) ||
       (provider && provider !== s.providerId)
     )
-      throw new Error('Local conversation scope changed');
+      throw new Error('Conversation scope changed');
     return s;
   }
 
@@ -104,6 +110,8 @@ export class OrchestrationCoordinator {
       w.targetTaskId
         ? {
             ...root,
+            projectId: w.targetProjectId ?? root.projectId,
+            hostRef: w.targetHostRef,
             taskId: w.targetTaskId,
             workspaceId: w.targetWorkspaceId ?? '',
             workspacePath: w.targetWorkspacePath ?? '',
@@ -116,13 +124,15 @@ export class OrchestrationCoordinator {
   async approve(
     conversationId: string,
     confirm: () => Promise<boolean>,
-    taskAction?: 'worktree' | 'rename'
+    taskAction?: 'worktree' | 'rename',
+    destination?: { projectId: string; hostRef: string }
   ) {
     const state = await this.sessions.snapshot(conversationId);
     if (!state?.active || state.blocked || state.queued.length || this.disposed)
       throw new Error('No trusted foreground turn');
     const turn = {
       conversationId,
+      destination,
       generation: state.generation,
       promptId: state.active.promptId,
       turnId: state.active.turnId,
@@ -146,7 +156,8 @@ export class OrchestrationCoordinator {
         { provider: this.scope(conversationId).providerId, mode: state.mode },
         taskAction
       );
-    if ((unbound || requiresTaskGrant) && !(await confirm())) throw new Error('Action declined');
+    if ((destination || unbound || requiresTaskGrant) && !(await confirm()))
+      throw new Error('Action declined');
     const live = await this.foreground(turn);
     if (this.disposed || live.mode !== state.mode || this.humans.get(conversationId) !== human)
       throw new Error('Action superseded');
@@ -357,6 +368,7 @@ export class OrchestrationCoordinator {
           conversationId,
           generation,
           ...mode,
+          hostRef: formatHostRef(s.hostRef),
           projectId: s.projectId,
           taskId: s.taskId,
           workspaceId: s.workspaceId,
@@ -414,13 +426,21 @@ export class OrchestrationCoordinator {
           claim.clientRequestId === req.clientRequestId;
         if (depth > this.limits.depth || (!prepaid && root.launches >= this.limits.launches))
           throw new Error('Orchestration budget exhausted');
-        const task = req.taskId ? localTask(this.db, root.projectId, req.taskId) : root;
+        const projectId = turn.destination?.projectId ?? root.projectId;
+        const task = req.taskId ? scopedTask(this.db, projectId, req.taskId) : root;
+        if (
+          task.hostRef !== (turn.destination?.hostRef ?? root.hostRef) ||
+          (turn.destination && (parentId || !req.taskId))
+        )
+          throw new Error('Task host changed');
         if (req.targetId) {
           if (ancestors.has(req.targetId)) throw new Error('Conversation cycle');
           this.scope(
             req.targetId,
             {
               ...root,
+              hostRef: task.hostRef,
+              projectId,
               taskId: task.taskId,
               workspaceId: task.workspaceId,
               workspacePath: task.workspacePath,
@@ -470,6 +490,8 @@ export class OrchestrationCoordinator {
             callerProvider: mode.provider,
             callerMode: mode.mode,
             depth,
+            targetProjectId: projectId,
+            targetHostRef: task.hostRef,
             targetTaskId: task.taskId,
             targetWorkspaceId: task.workspaceId,
             targetWorkspacePath: task.workspacePath,
@@ -559,7 +581,7 @@ export class OrchestrationCoordinator {
     if (create) {
       await this.sessions.create({
         id: w.targetId,
-        projectId: root.projectId,
+        projectId: w.targetProjectId ?? root.projectId,
         taskId: w.targetTaskId ?? root.taskId,
         title,
         provider: w.provider,
@@ -569,7 +591,10 @@ export class OrchestrationCoordinator {
     this.target(w, root);
     if (create) {
       activityChanges(this.db).poke(w.callerId);
-      await this.sessions.start(w.targetId, authorize);
+      await this.sessions.start(w.targetId, async () => {
+        await authorize();
+        this.target(w, root);
+      });
     }
     const target = await this.sessions.snapshot(w.targetId);
     // Follow-ups require an existing idle activation. Never start a dormant
@@ -647,18 +672,23 @@ export class OrchestrationCoordinator {
     guard: () => Promise<void>,
     delivery = false
   ) {
-    const claimed = this.db
-      .insert(inbox)
-      .values({
-        conversationId,
-        generation: expectedIdle.generation,
-        promptId,
-        claimedAt: this.now(),
-      })
-      .onConflictDoNothing()
-      .run();
-    if (!claimed.changes) throw new Error('Prompt already claimed');
-    await this.sessions.send(conversationId, promptId, text, expectedIdle, guard, delivery);
+    const claim = async () => {
+      await guard();
+      const claimed = this.db
+        .insert(inbox)
+        .values({
+          conversationId,
+          generation: expectedIdle.generation,
+          promptId,
+          claimedAt: this.now(),
+        })
+        .onConflictDoNothing()
+        .run();
+      if (!claimed.changes) throw new Error('Prompt already claimed');
+    };
+    // Route resolution can fail before the final guard while a host reconnects.
+    // Only claim once the route exists, immediately before dispatch.
+    await this.sessions.send(conversationId, promptId, text, expectedIdle, claim, delivery);
     this.accept(promptId);
   }
   private accept(id: string) {
@@ -922,6 +952,7 @@ export class OrchestrationCoordinator {
           .where(and(eq(deliveries.id, d.id), eq(deliveries.status, 'pending')))
           .get()
       ) {
+        this.settleDelivery(d, 'unknown');
         throw new Error('Wake superseded');
       }
       return !state.active && !state.blocked && state.queued.length === 0;
@@ -1031,7 +1062,8 @@ export class OrchestrationCoordinator {
         // With an inbox claim, the next sweep must check for acceptance
         // before declaring the outcome unknown. It will never send again.
         const claimed = this.db.select().from(inbox).where(eq(inbox.promptId, d.id)).get();
-        if (!claimed || this.root(d.rootId).deadline <= this.now())
+        const root = this.root(d.rootId);
+        if ((!claimed && root.hostRef === 'local:local') || root.deadline <= this.now())
           this.settleDelivery(d, 'unknown');
       }
     }

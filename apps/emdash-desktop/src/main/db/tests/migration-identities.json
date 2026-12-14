@@ -292,5 +292,11 @@
     "tag": "0048_noisy_spot",
     "when": 1797089155337,
     "hash": "51fe0c094c6249d2365ebd3861a5bfc0cf70d54950b5b914c25ff1092c031884"
+  },
+  {
+    "idx": 49,
+    "tag": "0049_cuddly_nightmare",
+    "when": 1797235087452,
+    "hash": "5a463616dbf4083d451bd0fe3e57236cfc23095df652a89b5367e2ee517fde4a"
   }
 ]

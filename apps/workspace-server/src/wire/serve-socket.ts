@@ -22,7 +22,7 @@ export async function serveSocket(
 ): Promise<SocketServeHandle> {
   const socketPath = options.socketPath ?? DEFAULT_WORKSPACE_SERVER_SOCKET_PATH;
   const server = createServer();
-  const hub = createWireSessionHub(controller);
+  const hub = createWireSessionHub(controller, { exposePeer: true });
 
   await mkdir(dirname(socketPath), { recursive: true, mode: 0o700 });
   await unlinkStaleSocket(socketPath);

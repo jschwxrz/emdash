@@ -18,12 +18,14 @@ import type {
 } from './define';
 import { isEndpointDef } from './define';
 import type { LiveEndpointDef, LiveEndpointKinds, LiveTopicBinding } from './endpoint-kinds';
-import type { WireFileMeta } from './protocol';
+import type { WireFileMeta, WireTransport } from './protocol';
 import { WireError } from './protocol';
 import { splitTopic } from './topics';
 import { applyValidation, defaultValidatePolicy, type ValidatePolicy } from './validation';
 
 export type CallMeta = {
+  /** Physical peer for an explicitly duplex server. Never supplied by request input. */
+  peer?: WireTransport;
   signal?: AbortSignal;
   uploadFile?: WireFile;
 };

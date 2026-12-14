@@ -13,6 +13,7 @@ import { removePidFile, writePidFile } from './daemon/pid-file';
 import { startDaemon } from './daemon/start';
 import { statusDaemon } from './daemon/status';
 import { stopDaemon } from './daemon/stop';
+import { McpRelay } from './gateway/mcp-relay';
 import { createWorkspaceServerRuntimeHost } from './gateway/workspace-workers';
 import { errorText, writeStderrLine } from './stderr';
 import { serveSocket } from './wire/serve-socket';
@@ -56,13 +57,17 @@ async function serve(config: WorkspaceServerConfig, logger: Logger): Promise<Dis
     void shellEnv.refresh().catch((error: unknown) => {
       logger.warn('[shell-env] Unexpected initial capture failure', { error });
     });
+    const relay = new McpRelay();
+    scope.add(() => relay.dispose());
     const runtimeHost = await createWorkspaceServerRuntimeHost({
+      relay,
       scope,
       socketPath: config.serve.kind === 'socket' ? config.serve.path : undefined,
       shellEnv,
       logger,
     });
     const controller = createWorkspaceWireController({
+      relay,
       appVersion: config.appVersion,
       runtimes: runtimeHost.runtimes,
       hostDependencies: runtimeHost.hostDependencies,

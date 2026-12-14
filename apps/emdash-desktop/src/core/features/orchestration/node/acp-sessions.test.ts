@@ -1,6 +1,6 @@
 import type { ProviderConfigOption } from '@emdash/core/runtimes/acp/api/client';
 import { describe, expect, it, vi } from 'vitest';
-import { localAcpSessions } from './acp-sessions';
+import { acpSessions } from './acp-sessions';
 import { modelCatalog } from './mcp/tools/capabilities';
 
 function select(
@@ -70,11 +70,12 @@ function harness(target: string, effortId: string, ignoreEffort = false) {
     session: { state: () => ({ snapshot: async () => ({ data: { options } }) }) },
     setOption,
   };
-  const sessions = localAcpSessions(
+  const sessions = acpSessions(
     {
       client: async () => ({ success: true, data: { acp, conversations: { patchConfig } } }),
     } as never,
-    { create: vi.fn(), start: vi.fn(), send: vi.fn() }
+    { create: vi.fn(), start: vi.fn(), send: vi.fn() },
+    () => ({ type: 'remote', id: 'machine' })
   );
   return { sessions, setOption, patchConfig };
 }

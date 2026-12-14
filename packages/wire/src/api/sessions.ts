@@ -1,7 +1,7 @@
 import type { Unsubscribe } from '@emdash/shared';
 import type { Controller } from './controller';
 import type { WireTransport } from './protocol';
-import { serve } from './serve';
+import { serve, type ServeOptions } from './serve';
 
 export type WireSessionHub = {
   open(sessionId: string | number, transport: WireTransport): Unsubscribe;
@@ -15,7 +15,10 @@ type SessionRecord = {
   transport: WireTransport;
 };
 
-export function createWireSessionHub(controller: Controller): WireSessionHub {
+export function createWireSessionHub(
+  controller: Controller,
+  options?: ServeOptions
+): WireSessionHub {
   const sessions = new Map<string, SessionRecord>();
 
   function close(sessionId: string | number): void {
@@ -32,7 +35,7 @@ export function createWireSessionHub(controller: Controller): WireSessionHub {
     open(sessionId, transport) {
       const key = String(sessionId);
       close(key);
-      const dispose = serve(transport, controller);
+      const dispose = serve(transport, controller, options);
       const disconnect = transport.onDisconnect(() => close(key));
       sessions.set(key, { dispose, disconnect, transport });
       return () => close(key);

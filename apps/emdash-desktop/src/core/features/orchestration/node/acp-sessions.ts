@@ -1,4 +1,4 @@
-import { LOCAL_HOST_REF } from '@emdash/core/primitives/host/api';
+import type { HostRef } from '@emdash/core/primitives/host/api';
 import {
   acpModeKey,
   acpLaunchOption,
@@ -6,23 +6,23 @@ import {
   matchesAcpSelection,
 } from '@emdash/core/runtimes/acp/api/client';
 import type { ConversationsRuntimeBroker } from '@core/features/conversations/api/runtime-adapter';
-import { SelectionError, type LocalSessions } from './policy';
+import { SelectionError, type CoordinatorSessions } from './policy';
 
-export function localAcpSessions(
+export function acpSessions(
   runtimes: ConversationsRuntimeBroker,
-  commands: Pick<LocalSessions, 'create' | 'start' | 'send'>
-): LocalSessions {
-  async function local() {
-    const runtime = await runtimes.client(LOCAL_HOST_REF);
-    if (!runtime.success) throw new Error('Local runtime unavailable');
-    return runtime.data.acp;
+  commands: Pick<CoordinatorSessions, 'create' | 'start' | 'send'>,
+  resolveHost: (conversationId: string) => HostRef
+): CoordinatorSessions {
+  async function client(id: string) {
+    const runtime = await runtimes.client(resolveHost(id));
+    // An unreachable runtime is not an absent session. Leave its watch pending.
+    if (!runtime.success) throw new Error('Conversation host unavailable');
+    return runtime.data;
   }
   return {
     ...commands,
     async configure(conversationId, selection, guard) {
-      const runtime = await runtimes.client(LOCAL_HOST_REF);
-      if (!runtime.success) throw new Error('Local runtime unavailable');
-      const { acp, conversations } = runtime.data;
+      const { acp, conversations } = await client(conversationId);
       const options = async () =>
         (await acp.session.state({ conversationId }, 'config').snapshot()).data.options;
       const entries: Record<string, string> = {};
@@ -66,7 +66,7 @@ export function localAcpSessions(
         throw new SelectionError('Could not save the requested selection. No prompt was sent.');
     },
     async snapshot(conversationId) {
-      const acp = await local();
+      const { acp } = await client(conversationId);
       const [{ data: state }, { data: config }] = await Promise.all([
         acp.session.state({ conversationId }, 'state').snapshot(),
         acp.session.state({ conversationId }, 'config').snapshot(),
@@ -103,15 +103,12 @@ export function localAcpSessions(
       };
     },
     async completion(conversationId, generation, promptId) {
-      const acp = await local();
+      const { acp } = await client(conversationId);
       let before: number | undefined;
       for (let page = 0; page < 4; page++) {
         const history = await acp.loadHistory({ conversationId, before, limit: 64 });
-        if (
-          !history.success ||
-          history.data.kind !== 'available' ||
-          history.data.position.generation !== generation
-        )
+        if (!history.success) throw new Error('Conversation history temporarily unavailable');
+        if (history.data.kind !== 'available' || history.data.position.generation !== generation)
           return null;
         const turn = history.data.turns.find((t) =>
           t.items.some((i) => i.kind === 'message' && i.role === 'user' && i.promptId === promptId)
@@ -139,13 +136,15 @@ export function localAcpSessions(
       return null;
     },
     async dequeue(conversationId, id) {
-      const result = await (await local()).deleteQueuedPrompt({ conversationId, id });
+      const result = await (
+        await client(conversationId)
+      ).acp.deleteQueuedPrompt({ conversationId, id });
       if (!result.success) throw new Error('Queued prompt no longer available');
     },
     async cancel(conversationId, expectedTurnId, expectedGeneration) {
       const result = await (
-        await local()
-      ).cancelTurn({ conversationId, expectedTurnId, expectedGeneration });
+        await client(conversationId)
+      ).acp.cancelTurn({ conversationId, expectedTurnId, expectedGeneration });
       if (!result.success) throw new Error('Turn no longer available');
     },
   };

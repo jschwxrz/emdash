@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { formatHostRef, hostRef, LOCAL_HOST_REF } from '@emdash/core/primitives/host/api';
 import { activationMcpContract } from '@emdash/core/primitives/mcp/api';
 import type { HostDependencySnapshot } from '@emdash/core/services/host-dependencies/node';
+import { mcpRelayContract } from '@emdash/core/workspace-server';
 import { deferred } from '@emdash/shared/testing';
 import { createTestWire } from '@emdash/wire/testing';
 import { openFixture } from '@tooling/utils/db';
@@ -49,7 +50,7 @@ describe('EmdashMcpServer', () => {
         error: vi.fn(),
       } as never,
       appVersion: '1.2.19-test',
-      stdioBridge: resolve('src/entry/mcp-stdio.ts'),
+      stdioBridge: resolve('../../packages/core/src/primitives/mcp/node/stdio.ts'),
       getSettings: async () => settings,
       getHostAvailability: (host) =>
         host.type === 'local'
@@ -118,6 +119,77 @@ describe('EmdashMcpServer', () => {
       await wire.dispose();
     }
   }
+
+  it.each(['acp', 'pty'] as const)(
+    'pins remote %s discovery and credentials to the live SSH workspace',
+    async (runtime) => {
+      const { conversationId } = seedLiveConversation('remote', runtime);
+      fixture.sqlite.exec(`
+      INSERT INTO ssh_connections(id,name,host,username) VALUES ('ssh-1','Build','build.invalid','dev');
+      UPDATE workspaces SET type='project-ssh',location='remote',ssh_connection_id='ssh-1' WHERE id='ws-remote';
+      UPDATE projects SET repository_workspace_id='ws-remote' WHERE id='proj-remote';
+      UPDATE conversations SET location='remote',ssh_connection_id='ssh-1' WHERE id='conv-remote';
+    `);
+      const host = hostRef('remote', 'ssh-1');
+      const wire = createTestWire(mcpRelayContract, server.remoteController(host));
+      const other = createTestWire(
+        mcpRelayContract,
+        server.remoteController(hostRef('remote', 'ssh-2'))
+      );
+      const input = {
+        conversationId,
+        providerId: 'codex',
+        cwd: '/tmp/worktrees/task-remote',
+        runtime,
+      };
+      try {
+        expect(await wire.client.acquire(input)).toBeNull();
+        settings = { enabled: true, remote: true };
+        expect(await server.acquire(input, runtime)).toBeNull();
+        expect(await other.client.acquire(input)).toBeNull();
+        expect(await wire.client.acquire({ ...input, cwd: '/wrong' })).toBeNull();
+        const reg = await wire.client.acquire(input);
+        if (!reg) throw new Error('registration missing');
+        const request = {
+          method: 'POST' as const,
+          authorization: reg.authorization,
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'tools/call',
+            params: { name: 'emdash_capabilities', arguments: {} },
+          }),
+        };
+        const discovery = await wire.client.request({
+          ...request,
+          body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
+        });
+        expect(JSON.parse(discovery.body).result.tools).toContainEqual(
+          expect.objectContaining({ name: 'emdash_capabilities' })
+        );
+        const pending = await wire.client.request(request);
+        expect(JSON.parse(pending.body).result.isError).toBe(true);
+        expect(pending.body).not.toContain(conversationId);
+        expect(probe).not.toHaveBeenCalled();
+        await wire.client.lifecycle({ action: 'accept', credentialId: reg.credentialId });
+        await other.client.lifecycle({ action: 'release', credentialId: reg.credentialId });
+        expect((await other.client.request(request)).status).toBe(401);
+        server.revokeRuntime(runtime);
+        const response = await wire.client.request(request);
+        expect(response.status).toBe(200);
+        const data = JSON.parse(JSON.parse(response.body).result.content[0].text);
+        expect(data.caller).toMatchObject({ runtime, hostRef: 'remote:ssh-1', conversationId });
+        expect(probe).toHaveBeenCalledWith(host);
+        fixture.sqlite.exec(
+          "UPDATE conversations SET location='local',ssh_connection_id=NULL WHERE id='conv-remote'"
+        );
+        expect((await wire.client.request(request)).status).toBe(401);
+      } finally {
+        await wire.dispose();
+        await other.dispose();
+      }
+    }
+  );
 
   it('pins credentials to the requesting worker and only resets that runtime', async () => {
     const acp = await register();

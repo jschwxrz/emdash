@@ -1,4 +1,4 @@
-import { formatHostRef } from '@emdash/core/primitives/host/api';
+import { formatHostRef, hostRefEquals, type HostRef } from '@emdash/core/primitives/host/api';
 import type { TranscriptTurn } from '@emdash/core/runtimes/acp/api/client';
 import type { Scope } from '@emdash/shared/concurrency';
 import type {
@@ -13,6 +13,7 @@ import type { OrchestrationCoordinator } from '../coordinator';
 
 export type ToolBackend = {
   coordinator: OrchestrationCoordinator;
+  attachedHost: (projectId: string) => HostRef | undefined;
   runtimes: ConversationsRuntimeBroker;
   tasks: Pick<TaskService, 'createTask' | 'renameTask' | 'provisionWorkspace'>;
   catalogs: (
@@ -32,6 +33,11 @@ export function bindToolBackend(scope: Scope, db: AppDb, backend: ToolBackend) {
     if (backends.get(db) === backend) backends.delete(db);
   });
 }
+export function isAttachedDestination(db: AppDb, host: HostRef, projectId: string) {
+  const attached = backends.get(db)?.attachedHost(projectId);
+  return !!attached && hostRefEquals(attached, host);
+}
+
 export function toolBackend(db: AppDb) {
   const backend = backends.get(db);
   if (!backend) throw new Error('Desktop coordinator unavailable');
@@ -39,12 +45,12 @@ export function toolBackend(db: AppDb) {
 }
 
 // Read only the caller's existing session. Discovery must not start a provider.
-export async function launchCatalogs(db: AppDb, caller: McpSessionScope) {
+export async function launchCatalogs(db: AppDb, caller: McpSessionScope, host = caller.hostRef) {
   const backend = backends.get(db);
   if (!backend) return {};
   const [observed, live] = await Promise.all([
-    backend.catalogs(formatHostRef(caller.hostRef)).catch(() => undefined),
-    caller.runtime === 'acp'
+    backend.catalogs(formatHostRef(host)).catch(() => undefined),
+    hostRefEquals(host, caller.hostRef) && caller.runtime === 'acp'
       ? backend.runtimes
           .client(caller.hostRef)
           .then(async (runtime) => {

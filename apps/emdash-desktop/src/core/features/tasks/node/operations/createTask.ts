@@ -423,15 +423,13 @@ export async function createTask(
   runtimes: ConversationsRuntimeBroker,
   creations: WorkspaceCreations,
   params: CreateTaskParams,
-  orchestration?: { parentTaskId?: string; guard: () => Promise<void> }
+  orchestration?: { parentTaskId?: string; guard: (host: HostRef) => Promise<void> }
 ): Promise<Result<CreateTaskSuccess, CreateTaskError>> {
   const prepared = await prepareCreateTask(db, projects, placement, params);
   if (!prepared.success) return prepared;
 
   if (orchestration) {
-    if (prepared.data.host.type !== 'local')
-      return err({ type: 'provision-failed', message: 'Local worktree required' });
-    await orchestration.guard();
+    await orchestration.guard(prepared.data.host);
   }
 
   // Host-first ordering (spec §6.2): the index is authoritative for conversation

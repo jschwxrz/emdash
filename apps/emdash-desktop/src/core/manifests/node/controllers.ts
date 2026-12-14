@@ -451,6 +451,10 @@ export const desktopNodeControllers = {
       if (coordinator)
         bindToolBackend(scope, db, {
           coordinator,
+          attachedHost: (projectId) => {
+            const attached = projects.requireAttached(projectId);
+            return attached.success ? attached.data.host : undefined;
+          },
           runtimes,
           tasks: taskService,
           catalogs: (host) => getProviderSettingsService(db).catalogsForHost(host),
