@@ -55,6 +55,7 @@ import { createController, queuedClient, type ContractClient } from '@emdash/wir
 import { createWireWorkerHost } from '@emdash/wire/worker';
 import { childProcessSpawner } from '@emdash/wire/worker/node';
 import { workspaceServerRuntimePaths } from '../runtime/paths';
+import type { McpRelay } from './mcp-relay';
 import { workspaceWorkerPath } from './worker-paths';
 
 export type WorkspaceServerRuntimeClients = {
@@ -83,6 +84,7 @@ export type WorkspaceServerRuntimeHost = {
 export type CreateWorkspaceServerRuntimeHostOptions = {
   scope: Scope;
   socketPath?: string;
+  relay?: McpRelay;
   shellEnv: ShellEnvManager;
   logger?: Logger;
 };
@@ -174,9 +176,10 @@ export async function createWorkspaceServerRuntimeHost(
       userEnv: userShellEnv,
     })
   );
-  const acpPromise = conversationsPromise.then((conversations) =>
-    workerHost.spawn(
+  const acpPromise = conversationsPromise.then((conversations) => {
+    const worker = workerHost.create(
       ...acpWorkerSpec({
+        activationMcp: options.relay?.worker('acp'),
         pluginRegistry,
         executable: workspaceWorkerPath('acp'),
         env,
@@ -188,8 +191,15 @@ export async function createWorkspaceServerRuntimeHost(
         },
         intentsFilePath: paths.acpIntentsFile,
       })
-    )
-  );
+    );
+    if (options.relay)
+      options.scope.add(
+        worker.onStateChanged((state) => {
+          if (state.kind !== 'ready') options.relay?.revoke('acp');
+        })
+      );
+    return worker.ready();
+  });
   const agentConfigPromise = workerHost.spawn(
     ...agentConfigWorkerSpec({
       pluginRegistry,
@@ -212,9 +222,10 @@ export async function createWorkspaceServerRuntimeHost(
       },
     })
   );
-  const tuiAgentsPromise = conversationsPromise.then((conversations) =>
-    workerHost.spawn(
+  const tuiAgentsPromise = conversationsPromise.then((conversations) => {
+    const worker = workerHost.create(
       ...tuiAgentsWorkerSpec({
+        activationMcp: options.relay?.worker('pty'),
         pluginRegistry,
         executable: workspaceWorkerPath('tui-agents'),
         env,
@@ -226,8 +237,15 @@ export async function createWorkspaceServerRuntimeHost(
         },
         intentsFilePath: paths.tuiAgentsIntentsFile,
       })
-    )
-  );
+    );
+    if (options.relay)
+      options.scope.add(
+        worker.onStateChanged((state) => {
+          if (state.kind !== 'ready') options.relay?.revoke('pty');
+        })
+      );
+    return worker.ready();
+  });
 
   const [
     conversations,

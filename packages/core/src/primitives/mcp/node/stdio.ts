@@ -1,4 +1,4 @@
-// Spawned by a local ACP agent with Electron in Node mode. The agent speaks
+// Spawned by an ACP agent with Node or Electron in Node mode. The agent speaks
 // newline-delimited JSON-RPC. Main owns authentication, scope and tool execution.
 import { once } from 'node:events';
 import { request, type IncomingMessage } from 'node:http';
@@ -14,7 +14,7 @@ async function post(url: string, auth: string, body: string): Promise<string> {
   const req = request(url, {
     method: 'POST',
     agent: false,
-    signal: AbortSignal.timeout(30_000),
+    signal: AbortSignal.timeout(120_000),
     headers: {
       Authorization: auth,
       'Content-Type': 'application/json',
@@ -24,6 +24,22 @@ async function post(url: string, auth: string, body: string): Promise<string> {
   const reply = once(req, 'response');
   req.end(body);
   const [response] = (await reply) as [IncomingMessage];
+  // Keep the provider's bridge alive across temporary backpressure and SSH
+  // outages. A request may have run before the disconnect. Never resend it.
+  if (response.statusCode === 429 || response.statusCode === 503) {
+    response.destroy();
+    const { id } = JSON.parse(body);
+    if (typeof id !== 'string' && typeof id !== 'number') return '';
+    return JSON.stringify({
+      jsonrpc: '2.0',
+      id,
+      error: {
+        code: -32000,
+        message:
+          'Emdash is temporarily unavailable. Check the operation before retrying with the same request key.',
+      },
+    });
+  }
   if (!response.statusCode || response.statusCode < 200 || response.statusCode >= 300) {
     response.destroy();
     throw new Error('MCP request rejected');

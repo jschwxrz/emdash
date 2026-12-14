@@ -7,8 +7,10 @@ import {
   workspaceWireContract,
 } from '@emdash/core/workspace-server';
 import { err, ok } from '@emdash/shared';
+import type { CallMeta, WireTransport } from '@emdash/wire/rpc';
 import { createController, forwardContractImpl, type ContractImpl } from '@emdash/wire/rpc';
 import type { ContractClient } from '@emdash/wire/rpc';
+import type { McpRelay } from '../gateway/mcp-relay';
 import type { WorkspaceServerRuntimeClients } from '../gateway/workspace-workers';
 
 export type WorkspaceWireControllerDeps = {
@@ -16,6 +18,7 @@ export type WorkspaceWireControllerDeps = {
   hostDependencies: ContractClient<HostDependenciesContract>;
   appVersion?: string;
   daemonId?: string;
+  relay?: McpRelay;
   startedAt?: number;
 };
 
@@ -28,14 +31,20 @@ export function createWorkspaceWireController(deps: WorkspaceWireControllerDeps)
   const daemonId = deps.daemonId ?? defaultDaemonId;
   const startedAt = deps.startedAt ?? defaultStartedAt;
 
+  const relayPeers = new WeakSet<WireTransport>();
+  function launch<T>(meta: CallMeta, runtime: 'acp' | 'pty', id: string, run: () => Promise<T>) {
+    return deps.relay ? deps.relay.launch(meta.peer, runtime, id, run) : run();
+  }
   return createController(workspaceWireContract, {
+    bindMcpRelay: ({ proof }, meta) =>
+      !!meta.peer && relayPeers.has(meta.peer) && !!deps.relay?.bind(meta.peer, proof),
     health: () => ({
       status: 'ok' as const,
       version: appVersion,
       uptimeMs: Date.now() - startedAt,
       protocolVersion: PROTOCOL_VERSION,
     }),
-    initialize: ({ protocolVersion }) => {
+    initialize: ({ protocolVersion }, meta) => {
       const result = negotiateProtocol(protocolVersion, PROTOCOL_VERSION);
       if (!result.compatible) {
         return err({
@@ -45,6 +54,7 @@ export function createWorkspaceWireController(deps: WorkspaceWireControllerDeps)
           serverProtocolVersion: result.serverProtocolVersion,
         });
       }
+      if (meta.peer && result.agreedMinor >= 5) relayPeers.add(meta.peer);
       return ok({
         protocolVersion: PROTOCOL_VERSION,
         agreedVersion: result.agreedVersion,
@@ -59,12 +69,16 @@ export function createWorkspaceWireController(deps: WorkspaceWireControllerDeps)
     acp: {
       ...forwardContractImpl(workspaceWireContract.acp, deps.runtimes.acp),
       startSession: (input, meta) =>
-        deps.runtimes.acp.startSession(input, {
-          signal: meta.signal,
-          timeoutMs: ACP_START_SESSION_TIMEOUT_MS,
-        }),
+        launch(meta, 'acp', input.conversationId, () =>
+          deps.runtimes.acp.startSession(input, {
+            signal: meta.signal,
+            timeoutMs: ACP_START_SESSION_TIMEOUT_MS,
+          })
+        ),
       sendPrompt: (input, meta) =>
-        deps.runtimes.acp.sendPrompt(input, { signal: meta.signal, timeoutMs: 0 }),
+        launch(meta, 'acp', input.conversationId, () =>
+          deps.runtimes.acp.sendPrompt(input, { signal: meta.signal, timeoutMs: 0 })
+        ),
     },
     providerUsage: forwardContractImpl(
       workspaceWireContract.providerUsage,
@@ -90,7 +104,17 @@ export function createWorkspaceWireController(deps: WorkspaceWireControllerDeps)
       deps.runtimes.resourceUsage
     ),
     terminals: forwardContractImpl(workspaceWireContract.terminals, deps.runtimes.terminals),
-    tuiAgents: forwardContractImpl(workspaceWireContract.tuiAgents, deps.runtimes.tuiAgents),
+    tuiAgents: {
+      ...forwardContractImpl(workspaceWireContract.tuiAgents, deps.runtimes.tuiAgents),
+      startSession: (input, meta) =>
+        launch(meta, 'pty', input.conversationId, () =>
+          deps.runtimes.tuiAgents.startSession(input, { signal: meta.signal })
+        ),
+      resume: (input, meta) =>
+        launch(meta, 'pty', input.conversationId, () =>
+          deps.runtimes.tuiAgents.resume(input, { signal: meta.signal })
+        ),
+    },
     // Forwarded calls keep each registry verb's own call deadline: the long-running
     // ones (worktree creation, activation, removals, artifact cleaning) declare none in
     // the contract.

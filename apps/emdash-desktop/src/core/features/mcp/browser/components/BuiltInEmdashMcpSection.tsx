@@ -17,7 +17,7 @@ export const BuiltInEmdashMcpSection: React.FC<BuiltInEmdashMcpSectionProps> = (
   const query = search.trim().toLowerCase();
   if (
     query &&
-    !'emdash built-in orchestration local mcp server chat terminal acp codex claude codebuddy amp copilot opencode'.includes(
+    !'emdash built-in orchestration local remote ssh mcp server chat terminal acp codex claude codebuddy amp copilot opencode'.includes(
       query
     )
   )
@@ -47,13 +47,27 @@ export const BuiltInEmdashMcpSection: React.FC<BuiltInEmdashMcpSectionProps> = (
               </span>
             </span>
           }
-          description="Let new local Chat sessions and supported Terminal agents read tasks, Chat history and Git changes in this project. Chat agents can start conversations and manage tasks in this project without asking each time. New worktrees may run setup scripts. Turning this off revokes access immediately."
+          description="Let new Chat sessions and supported Terminal agents read tasks, Chat history and Git changes in this project. Chat agents can start conversations and manage tasks in this project without asking each time. New worktrees may run setup scripts. Turning this off revokes access immediately."
           control={
             <Switch
               aria-label="Enable built-in Emdash MCP server"
               checked={effective.enabled}
               disabled={disabled}
-              onCheckedChange={(checked) => update({ enabled: checked })}
+              onCheckedChange={(checked) =>
+                update({ ...effective, enabled: checked, ...(!checked ? { remote: false } : {}) })
+              }
+            />
+          }
+        />
+        <SettingsRow
+          label="Remote orchestration"
+          description="Enable Emdash MCP for new agents on connected SSH machines. Chat agents can see project names, task names and branches on other connected machines, including this computer. Emdash asks before sending work across machines. Requires an updated workspace server."
+          control={
+            <Switch
+              aria-label="Enable remote orchestration"
+              checked={effective.enabled && !!effective.remote}
+              disabled={disabled || !effective.enabled}
+              onCheckedChange={(remote) => update({ ...effective, remote })}
             />
           }
         />

@@ -192,6 +192,7 @@ export const tasks = sqliteTable(
 // Root budgets survive worker and desktop restarts. IDs here are historical references:
 // deleting a conversation must not erase a receipt or allow reusing its request key.
 export const orchestrationRoots = sqliteTable('orchestration_roots', {
+  hostRef: text('host_ref').notNull().default('local:local'),
   id: text('id').primaryKey(),
   conversationId: text('conversation_id').notNull(),
   generation: text('generation').notNull(),
@@ -243,6 +244,8 @@ export const orchestrationWatches = sqliteTable(
     depth: integer('depth').notNull(),
     targetId: text('target_id').notNull(),
     promptId: text('prompt_id').notNull().unique(),
+    targetProjectId: text('target_project_id'), // pre-remote watches use the root project
+    targetHostRef: text('target_host_ref').notNull().default('local:local'),
     targetTaskId: text('target_task_id'),
     targetWorkspaceId: text('target_workspace_id'),
     targetWorkspacePath: text('target_workspace_path'),

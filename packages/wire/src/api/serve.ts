@@ -28,6 +28,7 @@ import {
 import { formatStructuredCloneFailure, isStructuredCloneError } from './structured-clone';
 
 export type ServeOptions = {
+  exposePeer?: boolean;
   instrumentation?: WireInstrumentation;
   logger?: Logger;
   /** Limits for the outbound queue used over transports with backpressure (`outbound`). */
@@ -395,6 +396,7 @@ export function serve(
         try {
           return await runWithLogger(logger.child({ wireCallId: id, wirePath: path }), () =>
             controller.call(path, input, {
+              ...(options.exposePeer ? { peer: transport } : {}),
               signal,
               uploadFile: uploadConsumer
                 ? createWireFile(upload?.meta as never, uploadConsumer)

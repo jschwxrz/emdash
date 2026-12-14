@@ -229,6 +229,7 @@ export class HostConnectionSupervisor {
         return handshake;
       },
       currentHandshake: () => this.runtimeConnection.currentHandshake,
+      callbackTransport: () => this.runtimeConnection.callbackTransport(),
     };
     this.scope.signal.addEventListener(
       'abort',

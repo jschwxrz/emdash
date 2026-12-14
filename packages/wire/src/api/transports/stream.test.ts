@@ -21,6 +21,17 @@ class FakeWritable {
   }
 }
 
+it('notifies all peers even when the session owner closes the transport first', () => {
+  const input = new FakeReadable();
+  const stream = streamTransport(input, new FakeWritable());
+  let disconnected = 0;
+  stream.onDisconnect(() => stream.close?.());
+  stream.onDisconnect(() => disconnected++);
+  input.close();
+  input.close();
+  expect(disconnected).toBe(1);
+});
+
 describe('streamTransport invariant S1: every frame the encoder emits, the decoder accepts', () => {
   it('a > 16 MiB JSON message is refused by the sender and does not tear down the receiver', () => {
     const senderOut = new FakeWritable();

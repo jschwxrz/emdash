@@ -344,6 +344,13 @@
       "when": 1797089155337,
       "tag": "0048_noisy_spot",
       "breakpoints": true
+    },
+    {
+      "idx": 49,
+      "version": "6",
+      "when": 1797235087452,
+      "tag": "0049_cuddly_nightmare",
+      "breakpoints": true
     }
   ]
 }

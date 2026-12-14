@@ -1,4 +1,4 @@
-import { sshConnectionIdOf } from '@emdash/core/primitives/host/api';
+import { sshConnectionIdOf, type HostRef } from '@emdash/core/primitives/host/api';
 import {
   hostFileRef,
   parseNativeAbsolute,
@@ -119,7 +119,7 @@ export class TaskService implements Hookable<TaskLifecycleHooks> {
 
   async createTask(
     params: CreateTaskParams,
-    orchestration?: { parentTaskId?: string; guard: () => Promise<void> }
+    orchestration?: { parentTaskId?: string; guard: (host: HostRef) => Promise<void> }
   ): Promise<Result<CreateTaskSuccess, CreateTaskError>> {
     return this.taskCreations.runExclusive(params.id, async () => {
       // A retry may follow a lost response. Check before touching the Host or

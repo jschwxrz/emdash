@@ -8,10 +8,12 @@ describe('sourceControlContract', () => {
     expect(Object.keys(sourceControlContract.repository)).toEqual(
       Object.keys(gitContract.repository).filter((key) => key !== 'fetchPrForReview')
     );
-    // `content` is intentionally not relayed: git-ref file content is served
-    // through the files domain (OpenFileStore git facets), not source-control.
+    // The files domain serves git-ref content. Only the main-process MCP
+    // task diff tool calls getBoundedPatch after checking workspace access.
     expect(Object.keys(sourceControlContract.checkout)).toEqual(
-      Object.keys(gitContract.checkout).filter((key) => key !== 'content')
+      Object.keys(gitContract.checkout).filter(
+        (key) => key !== 'content' && key !== 'getBoundedPatch'
+      )
     );
     expect(Object.keys(sourceControlContract.repository.model.states)).toEqual(
       Object.keys(gitContract.repository.model.states)

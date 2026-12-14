@@ -1,3 +1,4 @@
+import { hostRef } from '@emdash/core/primitives/host/api';
 import { activationMcpContract } from '@emdash/core/primitives/mcp/api';
 import { createScope } from '@emdash/shared/concurrency';
 import { remote, snapshot, whenReady } from '@emdash/wire/state';
@@ -10,8 +11,8 @@ import type { CreateTaskParams } from '@core/primitives/tasks/api';
 import { orchestrationDeliveries, orchestrationWatches } from '@core/services/app-db/node/schema';
 import { orchestrationContract } from '../api/contract';
 import { conversationActivity, resolveConversation } from './activity';
+import { conversationScope } from './conversation-scope';
 import { OrchestrationCoordinator } from './coordinator';
-import { localScope } from './local-scope';
 import { bindToolBackend } from './mcp/backend';
 import { EmdashMcpServer } from './mcp/http-server';
 import { executeAction, mutations } from './mcp/tools/actions';
@@ -20,9 +21,10 @@ import {
   SelectionError,
   defaultLimits,
   type Completion,
-  type LocalSessions,
+  type CoordinatorSessions,
   type Snapshot,
 } from './policy';
+import { destinations } from './task-scope';
 import { createOrchestrationController } from './wire-controller';
 
 const caller = { conversationId: 'parent', promptId: 'human', generation: 'gen', turnId: 'turn' };
@@ -43,15 +45,15 @@ function active(promptId: string): Snapshot['active'] {
   return { promptId, turnId: 'turn', transcriptTurnId: 'transcript' };
 }
 
-describe('local conversation orchestration', () => {
+describe('conversation orchestration', () => {
   let fixture: Awaited<ReturnType<typeof openFixture>>;
   let coordinator: OrchestrationCoordinator;
-  let sessions: LocalSessions;
+  let sessions: CoordinatorSessions;
   let now: number;
   const states = new Map<string, Snapshot>();
   const completed = new Map<string, Completion>();
   const sent: { conversationId: string; promptId: string; text: string }[] = [];
-  const cancel = vi.fn<LocalSessions['cancel']>();
+  const cancel = vi.fn<CoordinatorSessions['cancel']>();
   const report = vi.fn();
   const watches = () => fixture.db.select().from(orchestrationWatches).all();
   const deliveries = () => fixture.db.select().from(orchestrationDeliveries).all();
@@ -119,6 +121,179 @@ describe('local conversation orchestration', () => {
   afterEach(() => {
     coordinator.dispose();
     fixture.close();
+  });
+
+  function seedRemote() {
+    fixture.sqlite.exec(`
+      INSERT INTO ssh_connections(id,name,host,username) VALUES ('ssh-1','Build','build.invalid','dev');
+      INSERT INTO workspaces(id,type,kind,location,ssh_connection_id,path)
+        VALUES ('remote-root','project-ssh','repository','remote','ssh-1','/remote');
+      INSERT INTO projects(id,name,repository_workspace_id,base_ref) VALUES ('remote','Build project','remote-root','main');
+      INSERT INTO tasks(id,project_id,name,status,workspace_id,task_branch) VALUES ('remote-task','remote','Remote task','running','remote-root','main');
+    `);
+  }
+
+  it.each([false, true])(
+    'requires a connected, approved destination and reconciles remote work once (isolated %s)',
+    async (isolated) => {
+      seedRemote();
+      const { sqlite, db } = fixture;
+      const owner = createScope();
+      const source = conversationScope(db, 'parent', 'acp');
+      if (!source) throw new Error('missing caller');
+      const remote = hostRef('remote', 'ssh-1');
+      const confirm = vi.fn(async () => true);
+      let connected = false;
+      const createTask = vi.fn(
+        async (
+          params: CreateTaskParams,
+          opts: { guard: (host: typeof remote) => Promise<void>; parentTaskId?: string }
+        ) => {
+          expect(params.projectId).toBe('remote');
+          expect(opts.parentTaskId).toBeUndefined();
+          await opts.guard(remote);
+          sqlite
+            .prepare(
+              "INSERT INTO workspaces(id,type,kind,location,ssh_connection_id,path) VALUES (?, 'project-ssh','worktree','remote','ssh-1','/remote/new')"
+            )
+            .run('ws-' + params.id);
+          sqlite
+            .prepare(
+              "INSERT INTO tasks(id,project_id,name,status,workspace_id) VALUES (?,'remote','New task','running',?)"
+            )
+            .run(params.id, 'ws-' + params.id);
+          return { success: true };
+        }
+      );
+      bindToolBackend(owner, db, {
+        coordinator,
+        attachedHost: () => remote,
+        tasks: {
+          createTask,
+          provisionWorkspace: async () => ({ success: true, data: { sshConnectionId: 'ssh-1' } }),
+        } as never,
+        catalogs: async () => new Map(),
+        cached: () => null,
+        runtimes: {} as never,
+      });
+      sessions.create = async ({ id, provider, taskId, projectId }) => {
+        expect(projectId).toBe('remote');
+        createConversationRegistry(db).register({
+          id,
+          projectId,
+          taskId,
+          title: 'Remote review',
+          provider,
+          type: 'acp',
+          location: 'remote',
+          sshConnectionId: 'ssh-1',
+        });
+        states.set(id, idle());
+      };
+      const ctx = {
+        db,
+        caller: source,
+        confirm,
+        signal: new AbortController().signal,
+        check: () => {},
+        canTarget: () => connected,
+      };
+      const args = mutations.start_conversation.parse({
+        clientRequestId: 'remote-launch',
+        projectId: 'remote',
+        prompt: 'check the build',
+        ...(isolated ? { workspace: 'new_worktree' } : { taskId: 'remote-task' }),
+      });
+      const run = () => executeAction(ctx, { name: 'start_conversation', args });
+      try {
+        expect(destinations(db, source.hostRef, ctx.canTarget)).toEqual([]);
+        await expect(run()).rejects.toThrow(/unavailable/);
+        expect(confirm).not.toHaveBeenCalled();
+        connected = true;
+        confirm.mockResolvedValueOnce(false);
+        await expect(run()).rejects.toThrow(/approved/);
+        expect(sent).toHaveLength(0);
+        expect(createTask).not.toHaveBeenCalled();
+        const op = await run();
+        if (!('conversationId' in op)) throw new Error('missing receipt');
+        expect(op).toMatchObject({ hostRef: 'remote:ssh-1', status: 'running' });
+        expect(await run()).toEqual(op);
+        expect(confirm).toHaveBeenCalledTimes(2);
+        expect(createTask).toHaveBeenCalledTimes(isolated ? 1 : 0);
+        expect(watches()[0]).toMatchObject({
+          targetHostRef: 'remote:ssh-1',
+          targetProjectId: 'remote',
+        });
+        expect(resolveConversation(db, 'parent', op.conversationId)?.projectId).toBe('remote');
+        expect(resolveConversation(db, op.conversationId, 'parent')?.projectId).toBe('project');
+        expect(conversationActivity(db, op.conversationId).messages[0]?.available).toBe(true);
+        expect(conversationActivity(db, 'parent').rows[0]?.available).toBe(true);
+        const snapshot = sessions.snapshot;
+        sessions.snapshot = async (id) => {
+          if (id === op.conversationId && !connected) throw new Error('disconnected');
+          return snapshot(id);
+        };
+        connected = false;
+        complete(op, 'remote done');
+        states.set('parent', idle());
+        await coordinator.reconcile();
+        expect(watches()[0].status).toBe('running');
+        expect(sent).toHaveLength(1);
+        connected = true;
+        restart();
+        await coordinator.reconcile();
+        await coordinator.reconcile();
+        expect(deliveries()[0]).toMatchObject({ status: 'accepted' });
+        expect(sent).toHaveLength(2);
+        expect(conversationActivity(db, 'parent').messages[0]?.report?.text).toBe('remote done');
+      } finally {
+        await owner.dispose();
+      }
+    }
+  );
+
+  it('keeps a remote wake pending if its route disappears before dispatch', async () => {
+    seedRemote();
+    createConversationRegistry(fixture.db).register({
+      id: 'remote-parent',
+      projectId: 'remote',
+      taskId: 'remote-task',
+      title: 'Remote parent',
+      provider: 'codex',
+      type: 'acp',
+      location: 'remote',
+      sshConnectionId: 'ssh-1',
+    });
+    const remoteTurn = { ...caller, conversationId: 'remote-parent' };
+    states.set('remote-parent', { ...idle(), active: active('human') });
+    coordinator.humanInput('remote-parent', 'human');
+    sessions.create = async ({ id, provider, projectId, taskId }) => {
+      createConversationRegistry(fixture.db).register({
+        id,
+        projectId,
+        taskId,
+        title: 'Worker',
+        provider,
+        type: 'acp',
+        location: 'remote',
+        sshConnectionId: 'ssh-1',
+      });
+      states.set(id, idle());
+    };
+    const op = await coordinator.request(remoteTurn, input);
+    complete(op);
+    states.set('remote-parent', idle());
+    const send = sessions.send;
+    sessions.send = async () => {
+      throw new Error('route unavailable');
+    };
+    await coordinator.reconcile();
+    expect(deliveries()[0].status).toBe('pending');
+    sessions.send = send;
+    await coordinator.reconcile();
+    await coordinator.reconcile();
+    expect(deliveries()[0].status).toBe('accepted');
+    expect(sent.filter((s) => s.conversationId === 'remote-parent')).toHaveLength(1);
   });
 
   it.each(['finish', 'cancel', 'takeover', 'restart'] as const)(
@@ -230,10 +405,13 @@ describe('local conversation orchestration', () => {
     const { db, sqlite } = fixture;
     const scope = createScope();
     const confirm = vi.fn(async (_detail: string) => true);
+    seedRemote();
+    let attached = false;
     const server = new EmdashMcpServer({
       db,
       appVersion: 'test',
-      getSettings: async () => ({ enabled: true }),
+      getHostAvailability: () => ({ kind: 'ready', generation: 1 }),
+      getSettings: async () => ({ enabled: true, remote: true }),
       logger: { info: vi.fn(), error: vi.fn(), warn: vi.fn() } as never,
       confirm,
     });
@@ -261,6 +439,7 @@ describe('local conversation orchestration', () => {
     const provisionWorkspace = vi.fn(async () => ({ success: true, data: {} }));
     bindToolBackend(scope, db, {
       coordinator,
+      attachedHost: () => (attached ? hostRef('remote', 'ssh-1') : undefined),
       tasks: { renameTask, createTask, provisionWorkspace } as never,
       runtimes: {
         client: async () =>
@@ -359,11 +538,32 @@ describe('local conversation orchestration', () => {
         model: 'gpt-6.1-sol',
         effort: 'low',
       };
+      attached = true;
+      await expect(call('emdash_capabilities')).rejects.toThrow('Inactive conversation');
+      attached = false;
       await expect(call('start_conversation', start)).rejects.toThrow();
       expect(confirm).not.toHaveBeenCalled();
       await wire.client.accept({ credentialId: reg.credentialId });
       sqlite.exec("INSERT INTO projects(id,name) VALUES ('private','other');");
       expect((await call('list_projects')).projects).toHaveLength(1);
+      attached = true;
+      const destinations = (await call('list_projects')).projects;
+      expect(destinations[1]).toMatchObject({
+        projectId: 'remote',
+        machine: 'Build',
+        hostRef: 'remote:ssh-1',
+      });
+      expect(JSON.stringify(destinations)).not.toContain('build.invalid');
+      const listed = await call('list_tasks', { projectId: 'remote' });
+      expect(listed.tasks).toEqual([
+        { taskId: 'remote-task', name: 'Remote task', branch: 'main' },
+      ]);
+      const catalog = await call('emdash_capabilities', { projectId: 'remote' });
+      expect(catalog.providerHost).toBe('remote:ssh-1');
+      expect(catalog.orchestration.requiresConfirmation).toBe(true);
+      expect(catalog.providers.find((p: { id: string }) => p.id === 'codex')?.modelSource).not.toBe(
+        'live'
+      );
       expect((await call('list_tasks')).tasks[0].conversations[0].conversationId).toBe('parent');
       await expect(call('list_tasks', { projectId: 'private' })).rejects.toThrow();
       await expect(
@@ -457,7 +657,7 @@ describe('local conversation orchestration', () => {
       seed('unmapped', 'opencode');
       coordinator.humanInput('unmapped', 'manual');
       states.set('unmapped', { ...idle(), mode: 'build', active: active('manual') });
-      const unmapped = localScope(db, 'unmapped', 'acp');
+      const unmapped = conversationScope(db, 'unmapped', 'acp');
       if (!unmapped) throw new Error('Missing caller');
       confirm.mockResolvedValueOnce(false);
       await expect(

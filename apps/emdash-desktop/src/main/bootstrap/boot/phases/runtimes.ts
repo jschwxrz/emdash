@@ -1,4 +1,5 @@
 import { join } from 'node:path';
+import { snapshot } from '@emdash/wire/state';
 import { sql } from 'drizzle-orm';
 import { app, dialog } from 'electron';
 import {
@@ -7,6 +8,7 @@ import {
 } from '@core/features/conversations/api/node/registry';
 import { conversationSubject } from '@core/features/conversations/contributions/subject';
 import { EmdashMcpServer } from '@core/features/orchestration/node/mcp/http-server';
+import { bindRemoteMcp } from '@core/features/orchestration/node/mcp/remote';
 import { projectSubject } from '@core/features/projects/contributions/subject';
 import { taskSubject } from '@core/features/tasks/contributions/subject';
 import { projects, tasks } from '@core/services/app-db/node/schema';
@@ -28,7 +30,7 @@ export async function bootRuntimes(
   let workers: DesktopWorkersHandle | undefined;
   try {
     let confirming = false;
-    const mcp = new EmdashMcpServer({
+    const mcp: EmdashMcpServer = new EmdashMcpServer({
       async confirm(detail, signal) {
         if (confirming) return false;
         confirming = true;
@@ -53,14 +55,25 @@ export async function bootRuntimes(
       appVersion: app.getVersion(),
       stdioBridge: join(app.getAppPath(), 'out', 'main', 'mcp-stdio.js'),
       getSettings: () => database.appSettings.get('emdashMcp'),
-      getDependencySnapshot: async () => {
-        const snapshot = await workers?.clients.hostDependencies.snapshot
-          .state(undefined, 'current')
-          .snapshot();
+      getHostAvailability: (host) =>
+        host.type === 'remote'
+          ? remoteMcp.isBound(host.id)
+            ? snapshot(infrastructure.hosts.availability(host.id)).value
+            : { kind: 'unavailable', recovery: 'eligible' }
+          : { kind: 'ready', generation: 1 },
+      getDependencySnapshot: async (host) => {
+        const dependencies =
+          host.type === 'local'
+            ? workers?.clients.hostDependencies
+            : (await infrastructure.hosts.get(host)?.runtime.client({ waitForReady: false }))
+                ?.client.hostDependencies;
+        const snapshot = await dependencies?.snapshot.state(undefined, 'current').snapshot();
         return snapshot?.data;
       },
     });
     scope.add(() => mcp.dispose());
+    const remoteMcp = bindRemoteMcp(infrastructure.hosts, mcp);
+    scope.add(remoteMcp.dispose);
     const onSettingsChange = (key: string) => {
       if (key === 'emdashMcp') mcp.revokeAll();
     };

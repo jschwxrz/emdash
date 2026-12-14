@@ -1,4 +1,4 @@
-import { formatHostRef, type HostRef } from '@emdash/core/primitives/host/api';
+import { parseHostRef, formatHostRef, type HostRef } from '@emdash/core/primitives/host/api';
 import {
   acpLaunchOption,
   providerChoices,
@@ -16,33 +16,42 @@ import type { HostAvailabilityState } from '@core/services/hosts/api/availabilit
 import type { McpSessionScope } from '../../../api/node/mcp-server';
 import { orchestrationSupport } from '../../permissions';
 import { defaultLimits } from '../../policy';
+import { destinations, type DestinationCheck } from '../../task-scope';
 import { launchCatalogs } from '../backend';
 
 export type CapabilitiesToolDeps = Readonly<{
   db: AppDb;
+  canTarget?: DestinationCheck;
 
   getHostAvailability?: (host: HostRef) => HostAvailabilityState;
   getDependencySnapshot?: (host: HostRef) => Promise<HostDependencySnapshot | undefined>;
 }>;
 
 const capabilitiesInputSchema = {
+  projectId: z
+    .string()
+    .max(256)
+    .optional()
+    .describe('Inspect provider choices on a destination from list_projects.'),
   includeUnavailableProviders: z
     .boolean()
     .optional()
-    .describe('When true, include providers that are not currently installed on the caller host.'),
+    .describe(
+      'When true, include providers that are not currently installed on the selected host.'
+    ),
 };
 
 export function registerCapabilitiesTool(
   server: McpServer,
   caller: McpSessionScope,
-  deps: CapabilitiesToolDeps
+  deps: CapabilitiesToolDeps & { check: () => void }
 ): void {
   server.registerTool(
     'emdash_capabilities',
     {
       title: 'Emdash Capabilities',
       description:
-        'Return the current caller context (project, task, conversation, host, branch, worktree), caller host, and available Chat and Terminal providers. Models include per-model effort IDs where observed. Bundled lists are hints only.',
+        'Return the current caller context and available providers on this host or the selected destination project’s host. Models include per-model effort IDs where observed. Bundled lists are hints only.',
       inputSchema: capabilitiesInputSchema,
       annotations: {
         readOnlyHint: true,
@@ -50,10 +59,13 @@ export function registerCapabilitiesTool(
         openWorldHint: false,
       },
     },
-    async ({ includeUnavailableProviders }) => {
+    async ({ includeUnavailableProviders, projectId }) => {
+      deps.check();
       const payload = await buildCapabilitiesPayload(caller, deps, {
+        projectId,
         includeUnavailableProviders: includeUnavailableProviders ?? false,
       });
+      deps.check();
       return {
         content: [
           {
@@ -69,12 +81,17 @@ export function registerCapabilitiesTool(
 export async function buildCapabilitiesPayload(
   caller: McpSessionScope,
   deps: CapabilitiesToolDeps,
-  options: { includeUnavailableProviders?: boolean } = {}
+  options: { includeUnavailableProviders?: boolean; projectId?: string } = {}
 ) {
+  const targets = destinations(deps.db, caller.hostRef, deps.canTarget);
+  const target = targets.find((p) => p.projectId === options.projectId);
+  if (options.projectId && options.projectId !== caller.projectId && !target)
+    throw new Error('Project unavailable');
+  const providerHost = target ? parseHostRef(target.hostRef) : caller.hostRef;
   const [callerDetails, catalogs, dependencySnapshot] = await Promise.all([
     loadCallerDetails(deps.db, caller),
-    launchCatalogs(deps.db, caller),
-    deps.getDependencySnapshot?.(caller.hostRef).catch(() => undefined),
+    launchCatalogs(deps.db, caller, providerHost),
+    deps.getDependencySnapshot?.(providerHost).catch(() => undefined),
   ]);
 
   const hosts = [
@@ -145,13 +162,26 @@ export async function buildCapabilitiesPayload(
     orchestration: {
       ...defaultLimits,
       actions: caller.runtime === 'acp',
-      requiresConfirmation: false,
-      confirmationPolicy: 'unverified-origin-or-permissions',
-      worktreeConfirmation: 'unless-full-access',
-      scope: 'local-project',
+      requiresConfirmation: !!target,
+      confirmationPolicy: target ? 'cross-machine' : 'unverified-origin-or-permissions',
+      worktreeConfirmation: target ? 'always' : 'unless-full-access',
+      scope: targets.length
+        ? 'connected-projects'
+        : caller.hostRef.type === 'local'
+          ? 'local-project'
+          : 'remote-project',
+      crossMachineConfirmation: 'always',
       delivery: 'async',
     },
-    hosts,
+    hosts: [
+      ...hosts,
+      ...[...new Set(targets.map((p) => p.hostRef))].map((hostRef) => ({
+        hostRef,
+        type: parseHostRef(hostRef).type,
+        availability: 'ready',
+      })),
+    ],
+    providerHost: formatHostRef(providerHost),
     providers,
   };
 }

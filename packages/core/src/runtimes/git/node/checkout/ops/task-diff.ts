@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { isAbsolute } from 'node:path';
 
-// Local workspaces only. No shell, external diff driver, textconv or pathspec
+// Run on the checkout host. No shell, external diff driver, textconv or pathspec
 // language. Stop reading as soon as the requested UTF-8 byte budget is reached.
 export async function taskDiff(
   cwd: string,
@@ -64,7 +64,7 @@ export async function taskDiff(
     git.on('error', reject);
     git.on('close', (code) => {
       if (signal.aborted || (code !== 0 && !truncated))
-        return reject(new Error('Local Git diff unavailable'));
+        return reject(new Error('Git diff unavailable'));
       const diff = new TextDecoder().decode(Buffer.concat(chunks), { stream: truncated });
       resolve({ diff, truncated });
     });

@@ -21,9 +21,11 @@ import {
   type PushJobInput,
 } from '#runtimes/git/api';
 import type { GitAllocationGraph } from '#runtimes/git/node/allocation/allocation-graph';
+import { toNativeAbsolutePath } from '#runtimes/git/node/allocation/paths';
 import { expectedGitCommandError } from '#runtimes/git/node/api/errors';
 import { credentialOperationEnv } from '#runtimes/git/node/exec/operation-context';
 import type { CheckoutResource } from './checkout-resource';
+import { taskDiff } from './ops/task-diff';
 
 type CheckoutModel = typeof gitCheckoutContract.model;
 type FileContentModel = typeof gitCheckoutContract.content;
@@ -80,6 +82,21 @@ export class GitCheckoutRuntime {
     });
     this.fileContentHosts.set(contract.id, host);
     return host;
+  }
+
+  getBoundedPatch(
+    input: CheckoutSelector & { paths: string[]; baseRef: string; maxBytes: number },
+    signal?: AbortSignal
+  ) {
+    return this.read(input, () =>
+      taskDiff(
+        toNativeAbsolutePath(input.checkout),
+        input.paths,
+        input.baseRef,
+        input.maxBytes,
+        signal ?? new AbortController().signal
+      )
+    );
   }
 
   getChangedFiles(input: CheckoutSelector & { target: NormalizedDiffTarget }) {

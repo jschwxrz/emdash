@@ -1,4 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
+import {
+  formatHostRef,
+  parseHostRef,
+  sshConnectionIdOf,
+  type HostRef,
+} from '@emdash/core/primitives/host/api';
 import { and, eq } from 'drizzle-orm';
 import { z } from 'zod';
 import type { AppDb } from '@core/services/app-db/node/db';
@@ -8,10 +14,10 @@ import {
 } from '@core/services/app-db/node/schema';
 import { conversationLink } from '../../../api/conversation-link';
 import type { McpSessionScope } from '../../../api/node/mcp-server';
-import { localScope } from '../../local-scope';
+import { conversationScope } from '../../conversation-scope';
 import { interactionModeSchema, runtimeModeSchema, orchestrationSupport } from '../../permissions';
 import { requestSchema } from '../../policy';
-import { localTask } from '../../task-scope';
+import { scopedTask, destinations, type DestinationCheck } from '../../task-scope';
 import { toolBackend } from '../backend';
 
 export const id = z.string().trim().min(1).max(256);
@@ -48,6 +54,7 @@ export const mutations = {
     title: title.optional(),
     prompt: requestSchema.shape.text,
     workspace: z.enum(['current', 'new_worktree']).optional(),
+    projectId: id.optional(),
     taskId: id.optional(),
   }),
   send_message: z.strictObject({
@@ -78,6 +85,7 @@ type Action = {
 }[keyof typeof mutations];
 export type ActionContext = {
   db: AppDb;
+  canTarget?: DestinationCheck;
   caller: McpSessionScope;
   check: () => void;
   confirm: (detail: string) => Promise<boolean>;
@@ -94,8 +102,16 @@ function receipt(db: AppDb, projectId: string, callerId: string, action: Action,
     .where(and(eq(watches.callerId, callerId), eq(watches.clientRequestId, row.clientRequestId)))
     .get();
   if (watch) {
-    const task = localTask(db, projectId, row.taskId);
+    const task = scopedTask(db, watch.targetProjectId ?? projectId, row.taskId);
+    if (
+      task.hostRef !== watch.targetHostRef ||
+      task.workspaceId !== watch.targetWorkspaceId ||
+      task.workspacePath !== watch.targetWorkspacePath
+    )
+      throw new ActionError('Destination changed.');
     return {
+      hostRef: task.hostRef,
+      projectId: watch.targetProjectId ?? projectId,
       branch: task.branch,
       workspacePath: task.workspacePath,
       taskId: row.taskId,
@@ -129,7 +145,8 @@ export async function executeAction(context: ActionContext, action: Action) {
   check();
   if (caller.runtime !== 'acp') throw new ActionError('A foreground ACP turn is required.');
   const { coordinator, tasks } = toolBackend(db);
-  const { projectId, conversationId: callerId } = caller;
+  const callerId = caller.conversationId;
+  let projectId = ('projectId' in action.args && action.args.projectId) || caller.projectId;
   const { clientRequestId } = action.args;
   const digest = createHash('sha256').update(JSON.stringify(action)).digest('hex');
   const key = and(eq(actions.callerId, callerId), eq(actions.clientRequestId, clientRequestId));
@@ -154,15 +171,31 @@ export async function executeAction(context: ActionContext, action: Action) {
       (!isolated && (action.args.branch || action.args.baseRef)))
   )
     throw new ActionError('Choose exactly one task target. Branch options require new_worktree.');
-  if (action.name === 'create_task' && action.args.projectId && action.args.projectId !== projectId)
-    throw new ActionError('Project unavailable.');
   let taskId = 'taskId' in action.args && action.args.taskId ? action.args.taskId : caller.taskId;
   let provider =
     'provider' in action.args && action.args.provider ? action.args.provider : caller.providerId;
   if ('conversationId' in action.args) {
-    const target = localScope(db, action.args.conversationId, 'acp');
-    if (!target || target.projectId !== projectId || target.conversationId === callerId)
-      throw new ActionError('Choose another local ACP conversation in this project.');
+    const target = conversationScope(db, action.args.conversationId, 'acp');
+    if (!target || target.conversationId === callerId)
+      throw new ActionError('Choose another available ACP conversation.');
+    if (target.projectId !== caller.projectId) {
+      const owned = db
+        .select({ id: watches.id })
+        .from(watches)
+        .where(
+          and(
+            eq(watches.callerId, callerId),
+            eq(watches.targetId, target.conversationId),
+            eq(watches.targetProjectId, target.projectId),
+            eq(watches.targetTaskId, target.taskId),
+            eq(watches.targetWorkspaceId, target.workspaceId),
+            eq(watches.targetHostRef, formatHostRef(target.hostRef))
+          )
+        )
+        .get();
+      if (!owned) throw new ActionError('Conversation unavailable.');
+      projectId = target.projectId;
+    }
     taskId = target.taskId;
     provider = target.providerId;
     if (
@@ -173,7 +206,20 @@ export async function executeAction(context: ActionContext, action: Action) {
   }
   if (action.name === 'start_conversation' || (action.name === 'create_task' && action.args.prompt))
     orchestrationSupport(provider);
-  const task = localTask(db, projectId, taskId);
+  const crossing = projectId !== caller.projectId;
+  const destination = () =>
+    destinations(db, caller.hostRef, context.canTarget).find((p) => p.projectId === projectId);
+  const remoteProject = crossing ? destination() : undefined;
+  if (crossing && !remoteProject)
+    throw new ActionError('Destination is unavailable. Check list_projects.');
+  if (crossing && !isolated && action.name === 'start_conversation' && !action.args.taskId)
+    throw new ActionError('Choose a destination taskId or workspace new_worktree.');
+  const task =
+    remoteProject && isolated
+      ? { ...remoteProject, taskId: undefined }
+      : scopedTask(db, projectId, taskId);
+  if (task.hostRef !== (remoteProject?.hostRef ?? formatHostRef(caller.hostRef)))
+    throw new ActionError('Unexpected workspace host.');
   if (isolated) taskId = randomUUID();
   const baseRef =
     'baseRef' in action.args && action.args.baseRef ? action.args.baseRef : task.branch;
@@ -192,6 +238,9 @@ export async function executeAction(context: ActionContext, action: Action) {
   const prompt = 'message' in args ? args.message : 'prompt' in args ? args.prompt : undefined;
   const detail = [
     labels[action.name],
+    remoteProject
+      ? `Send work from ${formatHostRef(caller.hostRef)} to project “${remoteProject.name}” on “${remoteProject.machine}” (${task.hostRef}). This action crosses machines.`
+      : null,
     `Requested by ${caller.providerId} in ${caller.workspacePath} (${callerId})`,
     `Target task “${task.name}” in ${task.workspacePath}`,
     isolated
@@ -223,15 +272,30 @@ export async function executeAction(context: ActionContext, action: Action) {
       check();
       return accepted;
     },
-    taskAction
+    taskAction,
+    remoteProject && { projectId, hostRef: task.hostRef }
   );
   const checkWorkspace = () => {
     check();
-    const live = localTask(db, projectId, task.taskId);
-    if (live.workspaceId !== task.workspaceId || live.workspacePath !== task.workspacePath)
+    const project = crossing ? destination() : undefined;
+    if (
+      crossing &&
+      (!project ||
+        project.hostRef !== task.hostRef ||
+        project.workspaceId !== remoteProject?.workspaceId)
+    )
+      throw new ActionError('Destination changed during confirmation.');
+    const live = task.taskId ? scopedTask(db, projectId, task.taskId) : project;
+    if (
+      !live ||
+      live.hostRef !== task.hostRef ||
+      live.workspaceId !== task.workspaceId ||
+      live.workspacePath !== task.workspacePath
+    )
       throw new ActionError('Workspace changed during confirmation.');
   };
-  const guard = async () => {
+  const guard = async (host?: HostRef) => {
+    if (host && formatHostRef(host) !== task.hostRef) throw new ActionError('Destination changed.');
     await coordinator.verify(turn);
     checkWorkspace();
   };
@@ -280,13 +344,19 @@ export async function executeAction(context: ActionContext, action: Action) {
             },
           },
         },
-        { guard, parentTaskId: action.name === 'create_task' ? undefined : caller.taskId }
+        {
+          guard,
+          parentTaskId: action.name === 'create_task' || crossing ? undefined : caller.taskId,
+        }
       );
       if (!created.success)
         throw new ActionError('Task creation failed. Check project and branch availability.');
       await guard();
       const ready = await tasks.provisionWorkspace(taskId, signal);
-      if (!ready.success || ready.data.sshConnectionId)
+      if (
+        !ready.success ||
+        (ready.data.sshConnectionId ?? undefined) !== sshConnectionIdOf(parseHostRef(task.hostRef))
+      )
         throw new ActionError(
           'Task created but workspace setup failed. Inspect the task in Emdash.'
         );
@@ -315,7 +385,7 @@ export async function executeAction(context: ActionContext, action: Action) {
               text: action.args.message,
               notify: action.args.notifyOnComplete,
             },
-            check
+            checkWorkspace
           )
         ).operationId;
         break;
@@ -338,7 +408,7 @@ export async function executeAction(context: ActionContext, action: Action) {
                 text: prompt,
                 notify: action.name === 'start_conversation' && action.args.notifyOnComplete,
               },
-              check
+              checkWorkspace
             )
           ).operationId;
         break;
