@@ -46,6 +46,23 @@ describe('workspace-server install.sh', () => {
     expect(result.stderr.toString()).toContain('--version is required');
   });
 
+  it('downloads the checksum from the matching GitHub tag by default', async (ctx) => {
+    if (process.platform === 'win32') ctx.skip();
+    const fixture = await createFixture({ os: 'Linux', machine: 'x86_64' });
+    try {
+      // The fixture only serves file URLs, so this stops after the first request.
+      const result = spawnSync('sh', [installScript, '--version', fixture.version], {
+        env: fixture.env,
+      });
+      expect(result.status).toBe(41);
+      expect(await readLog(fixture.logs.curl)).toEqual([
+        `https://github.com/jschwxrz/emdash/releases/download/v${fixture.version}/emdash-workspace-server-${fixture.version}-linux-x64.tar.gz.sha256`,
+      ]);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
   it('installs a pinned version atomically and skips the artifact on a repeated run', async (ctx) => {
     // POSIX-only: the installer atomically swaps a `current` symlink, which Windows cannot
     // create without extra privileges.

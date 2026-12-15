@@ -1,7 +1,5 @@
-# Fork release: stable channel, macOS arm64 only, GitHub Releases only (no R2, no
-# Windows/Linux). Reuses the upstream release scripts for prepare/build/notarize/upload
-# and replaces finalize-release.ts (which requires R2 and every platform) with a
-# GitHub-only publish step.
+# Fork release includes the macOS arm64 app and three workspace server targets.
+# All assets share one GitHub release. The fork uses no R2 credentials.
 #
 # Triggered by pushing the `release` branch. workflow_dispatch only works for
 # workflows on the default branch, and this file must stay off `main`. A push whose
@@ -123,10 +121,83 @@ jobs:
           node --experimental-strip-types scripts/release/upload-github-assets.ts
           --platform mac --release-id "${{ needs.prepare-release.outputs.release_id }}"
 
+  workspace-server:
+    needs: [prepare-release]
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: linux-x64, runner: ubuntu-latest }
+          - { target: linux-arm64, runner: ubuntu-24.04-arm }
+          - { target: darwin-arm64, runner: macos-latest }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.28.2
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - uses: docker/setup-buildx-action@v3
+        if: startsWith(matrix.target, 'linux-')
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Package and smoke-test the matching server
+        working-directory: apps/workspace-server
+        run: |
+          version=$(jq -er .version ../emdash-desktop/package.json)
+          pnpm run package --target "${{ matrix.target }}" --version "$version" --verify
+      - uses: actions/upload-artifact@v4
+        with:
+          name: workspace-server-${{ matrix.target }}
+          path: |
+            apps/workspace-server/dist-artifacts/*.tar.gz
+            apps/workspace-server/dist-artifacts/*.tar.gz.sha256
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
   publish-release:
-    needs: [prepare-release, release-mac]
+    needs: [prepare-release, release-mac, workspace-server]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: workspace-server-*
+          merge-multiple: true
+          path: apps/workspace-server/dist-artifacts
+      - name: Validate server archives and upload to the same draft
+        working-directory: apps/workspace-server/dist-artifacts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ needs.prepare-release.outputs.release_id }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          version=$(jq -er .version ../../emdash-desktop/package.json)
+          gh api "repos/$REPO/releases/$RELEASE_ID" |
+            jq -e --arg tag "v$version" '.draft and .tag_name == $tag' >/dev/null
+          cp ../install.sh .
+          files=(install.sh workspace-server.json)
+          for target in linux-x64 linux-arm64 darwin-arm64; do
+            archive="emdash-workspace-server-$version-$target.tar.gz"
+            sha256sum -c "$archive.sha256"
+            manifest=$(tar -xOzf "$archive" emdash-workspace-server/manifest.json)
+            jq -e --arg version "$version" --arg target "$target" \
+              '.version == $version and (.os + "-" + .arch) == $target' <<<"$manifest" >/dev/null
+            pointer=$(jq -ce '{artifactVersion: .version, protocolVersion: .protocolVersion} | select(.protocolVersion | type == "string")' <<<"$manifest")
+            if [[ "$target" == linux-x64 ]]; then
+              echo "$pointer" > workspace-server.json
+            else
+              test "$pointer" = "$(cat workspace-server.json)"
+            fi
+            files+=("$archive" "$archive.sha256")
+          done
+          gh release upload "v$version" --repo "$REPO" --clobber "${files[@]}"
       - name: Verify assets and publish the draft
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -135,8 +206,14 @@ jobs:
         run: |
           set -euo pipefail
           assets=$(gh api "repos/$REPO/releases/$RELEASE_ID/assets" --paginate --jq '.[].name')
-          for required in emdash-arm64.dmg emdash-arm64.zip latest-mac.yml; do
-            if ! grep -qx "$required" <<<"$assets"; then
+          version=$(jq -er .version apps/emdash-desktop/package.json)
+          required_assets=(emdash-arm64.dmg emdash-arm64.zip latest-mac.yml install.sh workspace-server.json)
+          for target in linux-x64 linux-arm64 darwin-arm64; do
+            archive="emdash-workspace-server-$version-$target.tar.gz"
+            required_assets+=("$archive" "$archive.sha256")
+          done
+          for required in "${required_assets[@]}"; do
+            if ! grep -Fqx "$required" <<<"$assets"; then
               echo "::error::Missing release asset: $required"
               exit 1
             fi

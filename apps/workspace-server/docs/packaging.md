@@ -1,5 +1,14 @@
 # Workspace Server Packaging
 
+## Fork releases
+
+The fork's release branch packages each target with the desktop version. The GitHub
+release includes the three archives, their SHA-256 files, `install.sh` and
+`workspace-server.json`. The desktop resolves the latest published pointer, validates
+its protocol major and downloads the installer and archive from that exact version tag.
+Custom mirrors still use the channel layout below. The fork workflow does not use R2.
+A published desktop version is immutable. Bump it before shipping changed server bits.
+
 The workspace server is distributed as a self-contained archive for each supported operating
 system and architecture. A remote machine does not need Node.js, npm, pnpm, or the Emdash
 monorepo installed.

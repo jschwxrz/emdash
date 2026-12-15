@@ -6,11 +6,11 @@ import {
   type ReleaseChannel,
 } from '@emdash/core/workspace-server';
 import type { SshClientProxy } from '@core/primitives/ssh/api/node/ssh-client-proxy';
+import { forkReleases } from '../artifact-source';
 import { validateWorkspaceServerVersion, type WorkspaceServerLayout } from '../layout';
 import type { WorkspaceServerSshPort } from '../ports';
 
-export const DEFAULT_WORKSPACE_SERVER_INSTALL_BASE_URL =
-  'https://releases.emdash.sh/workspace-server';
+export const DEFAULT_WORKSPACE_SERVER_INSTALL_BASE_URL = forkReleases;
 
 const MANIFEST_MAX_BYTES = 16 * 1_024;
 /**
@@ -281,9 +281,17 @@ export function buildWorkspaceServerChannelPointerCommand(
   expectedProtocolMajor: number
 ): { script: string; args: string[]; command: string; what: string } {
   const base = ensureTrailingSlash(validateInstallBaseUrl(baseUrl));
-  const pointerUrl = new URL(channelPointerPath(channel, expectedProtocolMajor), base).href;
+  // GitHub's latest release redirects to a versioned asset. Its protocol major
+  // is checked by parseChannelPointer just like a custom mirror's pointer.
+  const fork = base === forkReleases + '/';
+  const pointerUrl = new URL(
+    fork
+      ? 'latest/download/workspace-server.json'
+      : channelPointerPath(channel, expectedProtocolMajor),
+    base
+  ).href;
   const fallbackUrl =
-    channel === 'canary'
+    !fork && channel === 'canary'
       ? new URL(channelPointerPath('stable', expectedProtocolMajor), base).href
       : '';
   return {
@@ -307,8 +315,9 @@ export function buildWorkspaceServerInstallCommand(
 ): { command: string; args: string[] } {
   const normalizedBaseUrl = validateInstallBaseUrl(baseUrl);
   const selectedVersion = validateWorkspaceServerVersion(version);
-  const scriptUrl = new URL(`${selectedVersion}/install.sh`, ensureTrailingSlash(normalizedBaseUrl))
-    .href;
+  const directory =
+    normalizedBaseUrl === forkReleases ? `download/v${selectedVersion}` : selectedVersion;
+  const scriptUrl = new URL(`${directory}/install.sh`, ensureTrailingSlash(normalizedBaseUrl)).href;
   return {
     command: 'sh',
     args: ['-c', INSTALL_SCRIPT, 'sh', scriptUrl, normalizedBaseUrl, selectedVersion],

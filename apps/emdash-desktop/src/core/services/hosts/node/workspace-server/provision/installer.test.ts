@@ -6,6 +6,7 @@ import path from 'node:path';
 import { formatCommandLine } from '@emdash/core/primitives/exec/api';
 import { protocolMajor, PROTOCOL_VERSION } from '@emdash/core/workspace-server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { forkReleases } from '../artifact-source';
 import { workspaceServerLayout } from '../layout';
 import {
   CONTROL_READ_FRAME,
@@ -18,6 +19,19 @@ import { createNoisyShellRemote } from './testing/noisy-shell-remote';
 const installBaseUrl = 'http://minio:9000/emdash-releases/workspace-server';
 
 describe('workspace-server installer command', () => {
+  it('reads the fork release metadata and pins the installer to its exact tag', () => {
+    expect(
+      buildWorkspaceServerChannelPointerCommand(forkReleases, 'stable', protocolMajor()).args
+    ).toEqual([
+      'https://github.com/jschwxrz/emdash/releases/latest/download/workspace-server.json',
+      '',
+    ]);
+    expect(buildWorkspaceServerInstallCommand(forkReleases, '1.2.30').args.slice(-3)).toEqual([
+      'https://github.com/jschwxrz/emdash/releases/download/v1.2.30/install.sh',
+      forkReleases,
+      '1.2.30',
+    ]);
+  });
   it('passes the install script URL, base URL and version as arguments, never in the script', () => {
     const baseUrl = "http://minio:9000/emdash artifact's/$(printf injected)`x`;y";
     const command = buildWorkspaceServerInstallCommand(baseUrl, '1.2.3-canary.4');
