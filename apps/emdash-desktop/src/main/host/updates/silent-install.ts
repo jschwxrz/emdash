@@ -9,7 +9,7 @@ const REG_TIMEOUT_MS = 3_000;
 
 /** electron-builder's NSIS GUIDs: UUID v5 of the app id. The installer registers under them. */
 export const NSIS_GUIDS: Record<typeof APP_ID, string> = {
-  'com.emdash.stable': '08411f99-9cb4-5850-8e23-4ddce9cac7dd',
+  'com.jschwxrz.emdash': 'e21880c3-937f-5332-a671-c605a4bbe400',
   'com.emdash.canary': '67747cfa-8ccb-5fcb-9278-432fe286b0d2',
 };
 
