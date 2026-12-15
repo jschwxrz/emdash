@@ -41,6 +41,9 @@ const launch = {
   effort: requestSchema.shape.effort.describe(
     'Exact thought level ID for this model, such as low or high.'
   ),
+  fastMode: requestSchema.shape.fastMode.describe(
+    'Set Fast mode on or off. May increase usage. Omit to keep the provider setting. Unsupported requests fail before the prompt is sent.'
+  ),
   runtimeMode: runtimeModeSchema.default('inherit'),
   interactionMode: interactionModeSchema.default('inherit'),
 };
@@ -256,6 +259,11 @@ export async function executeAction(context: ActionContext, action: Action) {
     prompt
       ? `Run ${provider}${'model' in args && args.model ? ' (' + args.model + ')' : ''}${'effort' in args && args.effort ? ' at ' + args.effort + ' effort' : ''} with ${'runtimeMode' in args ? args.runtimeMode : 'existing'} permissions.`
       : null,
+    prompt && 'fastMode' in args && args.fastMode !== undefined
+      ? args.fastMode
+        ? 'Fast mode on. This may increase usage.'
+        : 'Fast mode off.'
+      : null,
     prompt && !isolated ? 'The agent may edit files in the shared workspace.' : null,
     prompt ? '\nAgent prompt\n' + prompt : null,
   ]
@@ -391,7 +399,8 @@ export async function executeAction(context: ActionContext, action: Action) {
         break;
       case 'create_task':
       case 'start_conversation': {
-        const { prompt, title, model, effort, runtimeMode, interactionMode } = action.args;
+        const { prompt, title, model, effort, fastMode, runtimeMode, interactionMode } =
+          action.args;
         if (prompt)
           operationId = (
             await coordinator.request(
@@ -403,6 +412,7 @@ export async function executeAction(context: ActionContext, action: Action) {
                 title,
                 model,
                 effort,
+                fastMode,
                 mode: runtimeMode,
                 interactionMode,
                 text: prompt,

@@ -170,16 +170,18 @@ guards with the ACP session manager suite in `packages/core`.
 
 `emdash_capabilities` includes `modelIds`, labeled `models`, and `modelSource`. On the caller's
 host, live ACP options take precedence over that host's most recent provider catalog.
-Effort choices come from observations of that specific model. Missing choices can mean that
-the model has yet to be selected. Bundled model IDs are startup hints. Discovery does not
-launch additional providers or borrow catalogs from other hosts.
+Effort choices and Fast mode support come from observations of that specific model.
+A missing `fastMode` field means the model has yet to be observed. A boolean indicates
+whether that model exposes the control, regardless of its current setting. Bundled model
+IDs are startup hints. Discovery does not launch providers or borrow other hosts' catalogs.
 
-Pass `model` and `effort` separately to `start_conversation` or to `create_task` with a
-prompt. The new session applies the model first, resolves the provider's current
-`thought_level` selector, then verifies each requested value before dispatch and again
-after a pending permission decision. Selections belong to the child conversation and leave
-personal defaults unchanged. An unsupported choice can leave a created conversation or
-worktree, but the provider receives no prompt.
+Pass `model`, `effort` and `fastMode` separately to `start_conversation` or to `create_task`
+with a prompt. Set `fastMode` to true or false only when requested. Omission preserves the
+provider setting. The new session applies the model first, resolves the provider's current
+`thought_level` selector and boolean `speed` control, then verifies each requested value
+before dispatch and again after a pending permission decision. Selections belong to the child
+conversation and leave personal defaults unchanged. An unsupported choice can leave a
+created conversation or worktree, but the provider receives no prompt.
 
 ### ACP permission inheritance
 

@@ -397,7 +397,7 @@ export class OrchestrationCoordinator {
 
   async request(turn: Turn, input: OperationRequest, check?: () => void) {
     const req = requestSchema.parse(input);
-    if (req.targetId && (req.model || req.effort))
+    if (req.targetId && (req.model || req.effort || req.fastMode !== undefined))
       throw new SelectionError('Launch options require a new conversation.');
     const digest = requestDigest(req);
     const state = await this.foreground(turn);
@@ -525,7 +525,7 @@ export class OrchestrationCoordinator {
           !req.targetId,
           req.mode === 'inherit',
           req.title,
-          { model: req.model, effort: req.effort },
+          { model: req.model, effort: req.effort, fastMode: req.fastMode },
           check
         );
       } catch (error) {
@@ -630,7 +630,7 @@ export class OrchestrationCoordinator {
       )
         throw new Error('Target changed before dispatch');
     };
-    if (create && (requested?.model || requested?.effort))
+    if (create && (requested?.model || requested?.effort || requested?.fastMode !== undefined))
       await this.sessions.configure(w.targetId, requested, guard);
     await guard();
     if (this.watch(w.id).finishedAt !== null) throw new Error('Dispatch superseded');

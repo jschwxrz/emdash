@@ -25,15 +25,15 @@ export function acpSessions(
       const { acp, conversations } = await client(conversationId);
       const options = async () =>
         (await acp.session.state({ conversationId }, 'config').snapshot()).data.options;
-      const entries: Record<string, string> = {};
-      // Selecting a model can replace the effort selector, including its id.
-      for (const [category, value] of [
-        ['model', selection.model],
-        ['thought_level', selection.effort],
+      const entries: Record<string, string | boolean> = {};
+      // A model switch can replace the provider's effort and speed controls.
+      for (const [category, value, field] of [
+        ['model', selection.model, 'model'],
+        ['thought_level', selection.effort, 'effort'],
+        ['speed', selection.fastMode, 'Fast mode'],
       ] as const) {
         if (value === undefined) continue;
         const option = acpLaunchOption(await options(), category);
-        const field = category === 'model' ? 'model' : 'effort';
         if (!option || !acceptsProviderValue(option, value) || Object.hasOwn(entries, option.id))
           throw new SelectionError(
             `The provider does not offer the requested ${field}. No prompt was sent. Check emdash_capabilities.`

@@ -358,8 +358,26 @@ describe('conversation orchestration', () => {
     expect(watches()[0].status).toBe('failed');
     await expect(coordinator.request(caller, request)).resolves.toMatchObject({ status: 'failed' });
     await expect(coordinator.request(caller, { ...request, effort: 'high' })).rejects.toThrow();
+    await expect(coordinator.request(caller, { ...request, fastMode: false })).rejects.toThrow();
     expect(sessions.configure).toHaveBeenCalledTimes(1);
     expect(sent).toHaveLength(0);
+  });
+
+  it('applies an explicit Fast mode opt-out even when no other option is requested', async () => {
+    const op = await coordinator.request(caller, { ...input, fastMode: false });
+    expect(sessions.configure).toHaveBeenCalledExactlyOnceWith(
+      op.conversationId,
+      { fastMode: false },
+      expect.any(Function)
+    );
+    await expect(
+      coordinator.request(caller, {
+        ...input,
+        targetId: op.conversationId,
+        clientRequestId: 'follow',
+        fastMode: true,
+      })
+    ).rejects.toThrow('Launch options require a new conversation');
   });
 
   it('stops a launch when activation access is revoked during provisioning', async () => {
@@ -468,6 +486,13 @@ describe('conversation orchestration', () => {
                             currentValue: 'low',
                             options: [{ value: 'low', name: 'Low' }],
                           },
+                          {
+                            id: 'fast-mode',
+                            type: 'boolean',
+                            category: 'speed',
+                            name: 'Fast mode',
+                            currentValue: false,
+                          },
                         ],
                       },
                     }),
@@ -537,6 +562,7 @@ describe('conversation orchestration', () => {
         title: 'Review',
         model: 'gpt-6.1-sol',
         effort: 'low',
+        fastMode: true,
       };
       attached = true;
       await expect(call('emdash_capabilities')).rejects.toThrow('Inactive conversation');
@@ -578,18 +604,25 @@ describe('conversation orchestration', () => {
           id: 'codex',
           modelIds: [start.model],
           modelSource: 'live',
-          models: [{ id: start.model, name: '6.1 Sol', efforts: ['low'] }],
+          models: [{ id: start.model, name: '6.1 Sol', efforts: ['low'], fastMode: true }],
         })
       );
       const send = vi.spyOn(sessions, 'send');
       const op = await call('start_conversation', start);
       expect(op.link).toBe('[Review](emdash-conversation://open/' + op.conversationId + ')');
-      expect(send.mock.calls[0][3]).toMatchObject({ model: start.model, effort: start.effort });
+      expect(send.mock.calls[0][3]).toMatchObject({
+        model: start.model,
+        effort: start.effort,
+        fastMode: true,
+      });
       expect(op.status).toBe('running');
       expect(sessions.configure).toHaveBeenCalledExactlyOnceWith(
         op.conversationId,
-        { model: start.model, effort: 'low' },
+        { model: start.model, effort: 'low', fastMode: true },
         expect.any(Function)
+      );
+      await expect(call('start_conversation', { ...start, fastMode: false })).rejects.toThrow(
+        /Conflicting/
       );
       await expect(call('start_conversation', { ...start, effort: 'high' })).rejects.toThrow(
         /Conflicting/
@@ -647,6 +680,15 @@ describe('conversation orchestration', () => {
       expect(createTask.mock.calls[1][1]?.parentTaskId).toBe('task');
       expect(provisionWorkspace).toHaveBeenCalledTimes(2);
       expect(confirm).toHaveBeenCalledTimes(2);
+      const launchedTask = await call('create_task', {
+        ...task,
+        clientRequestId: 'task-launch',
+        prompt: 'review',
+        fastMode: false,
+      });
+      expect(launchedTask.status).toBe('running');
+      expect(confirm.mock.calls.at(-1)?.[0]).toContain('Fast mode off');
+      expect(send.mock.calls.at(-1)?.[3].fastMode).toBe(false);
       confirm.mockClear();
       states.set('parent', idle());
       await coordinator.reconcile();
@@ -667,7 +709,7 @@ describe('conversation orchestration', () => {
         )
       ).rejects.toThrow('not approved');
       expect(confirm).toHaveBeenCalledTimes(1);
-      expect(createTask).toHaveBeenCalledTimes(2);
+      expect(createTask).toHaveBeenCalledTimes(3);
     } finally {
       await wire.dispose();
       await server.dispose();

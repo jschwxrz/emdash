@@ -51,7 +51,7 @@ export function registerCapabilitiesTool(
     {
       title: 'Emdash Capabilities',
       description:
-        'Return the current caller context and available providers on this host or the selected destination project’s host. Models include per-model effort IDs where observed. Bundled lists are hints only.',
+        'Return the current caller context and available providers on this host or the selected destination project’s host. Models include observed effort IDs and fastMode support. Missing choices are unknown. Bundled lists are hints only.',
       inputSchema: capabilitiesInputSchema,
       annotations: {
         readOnlyHint: true,
@@ -131,6 +131,11 @@ export async function buildCapabilitiesPayload(
           effort: catalog.models.some((model) => model.efforts?.length)
             ? true
             : catalog.models.length && catalog.models.every((model) => model.efforts !== undefined)
+              ? false
+              : null,
+          fastMode: catalog.models.some((model) => model.fastMode)
+            ? true
+            : catalog.models.length && catalog.models.every((model) => model.fastMode !== undefined)
               ? false
               : null,
           autoApprove: plugin.capabilities.autoApprove.kind === 'supported',
@@ -221,7 +226,7 @@ async function loadCallerDetails(db: AppDb, caller: McpSessionScope) {
   };
 }
 
-// A provider may expose different effort choices after a model switch. Match
+// A provider may expose different effort and speed choices after a model switch. Match
 // each observation to its selected model, keeping the newest observation.
 export function modelCatalog(
   live: ProviderConfigOption[] | undefined,
@@ -230,21 +235,22 @@ export function modelCatalog(
 ) {
   const variants = live ? [live, ...observed] : observed;
   const selector = acpLaunchOption(variants[0], 'model');
-  const efforts = new Map<string, string[]>();
+  type Controls = { efforts: string[]; fastMode: boolean };
+  const controls = new Map<string, Controls>();
   for (const variant of variants) {
     const model = acpLaunchOption(variant, 'model');
-    if (!model || efforts.has(model.currentValue)) continue;
+    if (!model || controls.has(model.currentValue)) continue;
     const effort = acpLaunchOption(variant, 'thought_level');
-    efforts.set(
-      model.currentValue,
-      effort ? providerChoices(effort).map((item) => item.value) : []
-    );
+    controls.set(model.currentValue, {
+      efforts: effort ? providerChoices(effort).map((item) => item.value) : [],
+      fastMode: !!acpLaunchOption(variant, 'speed'),
+    });
   }
-  const models: { id: string; name: string; efforts?: string[] }[] = selector
+  const models: ({ id: string; name: string } & Partial<Controls>)[] = selector
     ? providerChoices(selector).map(({ value: id, name }) => ({
         id,
         name,
-        efforts: efforts.get(id),
+        ...controls.get(id),
       }))
     : variants.length
       ? []
