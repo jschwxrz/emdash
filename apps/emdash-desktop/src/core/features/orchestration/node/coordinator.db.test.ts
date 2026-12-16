@@ -228,6 +228,9 @@ describe('conversation orchestration', () => {
         expect(resolveConversation(db, op.conversationId, 'parent')?.projectId).toBe('project');
         expect(conversationActivity(db, op.conversationId).messages[0]?.available).toBe(true);
         expect(conversationActivity(db, 'parent').rows[0]?.available).toBe(true);
+        seed('unrelated');
+        expect(resolveConversation(db, 'unrelated', op.conversationId)).toBeNull();
+        expect(resolveConversation(db, op.conversationId, 'unrelated')).toBeNull();
         const snapshot = sessions.snapshot;
         sessions.snapshot = async (id) => {
           if (id === op.conversationId && !connected) throw new Error('disconnected');
