@@ -30,4 +30,15 @@ describe('opening delegated chats', () => {
     expect(open).toHaveBeenCalledWith({ kind: 'task', ...target }, target.conversationId);
     expect(error).not.toHaveBeenCalled();
   });
+
+  it('keeps unavailable links closed and replaces repeated errors in place', async () => {
+    resolve.mockResolvedValue(null);
+    await openLinkedConversation(parent.conversationId, 'missing');
+    await openLinkedConversation(parent.conversationId, 'missing');
+    expect(open).not.toHaveBeenCalled();
+    expect(error).toHaveBeenCalledWith('This conversation is unavailable', {
+      id: expect.any(String),
+    });
+    expect(error.mock.calls[0]).toEqual(error.mock.calls[1]);
+  });
 });
