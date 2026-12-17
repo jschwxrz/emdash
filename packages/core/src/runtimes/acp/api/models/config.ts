@@ -151,7 +151,9 @@ export type SessionUsage = z.infer<typeof sessionUsageSchema>;
 // Compare the same live selection in desktop main and at the worker boundary.
 // An empty key means the adapter has no mode selector. It grants no rights.
 // Keep a separate planning selection bound to its underlying permission value.
-export function acpModeKey(options: SessionConfigState['options']): string {
+export function acpModeKey(
+  options: readonly Pick<ProviderConfigOption, 'id' | 'category' | 'currentValue'>[] | undefined
+): string {
   const selectors =
     options?.filter(
       (o) =>
