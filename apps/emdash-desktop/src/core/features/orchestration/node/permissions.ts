@@ -1,3 +1,4 @@
+import { acpModeKey } from '@emdash/core/runtimes/acp/api/client';
 import { z } from 'zod';
 import { getPlugin } from '@core/features/agents/api/node/plugin-registry';
 
@@ -7,15 +8,15 @@ export const runtimeModeSchema = z.enum(['inherit', ...orderedModes]);
 export const interactionModeSchema = z.enum(['inherit', 'default', 'plan']);
 type Selection = { provider: string; mode: string };
 
-function adapter(id: string) {
+function acp(id: string) {
   const plugin = getPlugin(id);
   if (plugin.capabilities.acp.kind !== 'supported' || !plugin.behavior.acp)
     throw new Error('ACP provider required');
-  return plugin.behavior.acp.orchestration;
+  return plugin.behavior.acp;
 }
 
 export function orchestrationSupport(id: string) {
-  const native = adapter(id);
+  const native = acp(id).orchestration;
   return {
     runtimeModes: orderedModes.filter((mode) =>
       native ? !!native.modes[mode] : mode === 'approval-required'
@@ -26,7 +27,7 @@ export function orchestrationSupport(id: string) {
 }
 
 function effective({ provider, mode }: Selection) {
-  const native = adapter(provider);
+  const native = acp(provider).orchestration;
   const plan = mode === 'plan' || mode.startsWith('plan:');
   if (!native) return { runtime: 'approval-required' as const, plan, rights: undefined };
   const permission = mode.startsWith('plan:') ? mode.slice(5) : mode;
@@ -37,6 +38,22 @@ function effective({ provider, mode }: Selection) {
   if (!runtime || (mode.startsWith('plan:') && native.plan?.id !== 'collaboration_mode'))
     throw new Error('Unrecognized provider permission mode');
   return { runtime, plan, rights: native.modes[runtime] };
+}
+
+function hasFullAccess(selection: Selection) {
+  const { runtime, plan } = effective(selection);
+  return !plan && runtime === 'full-access';
+}
+
+// Edit-only selectors never grant caller authority. Match the entire mode key
+// so a missing or additional selector keeps the prompt confirmation.
+export function inheritedEdits(provider: string, root: Selection, caller: Selection) {
+  const policy = acp(provider).inheritedEditPolicy;
+  if (!policy || !hasFullAccess(root) || !hasFullAccess(caller)) return;
+  return {
+    options: { [policy.id]: policy.value },
+    mode: acpModeKey([{ id: policy.id, category: 'mode', currentValue: policy.value }]),
+  };
 }
 
 // Provisioning can execute project scripts on the host before a child even exists.
@@ -86,7 +103,7 @@ type Requested = {
 // Persist the exact provider selection. An inherited request may narrow, while
 // an explicit choice must be respected or rejected before provisioning.
 export function resolveMode(req: Requested, ...ceilings: Selection[]) {
-  const native = adapter(req.provider);
+  const native = acp(req.provider).orchestration;
   const limits = ceilings.map(effective);
   const plan =
     req.interactionMode === 'plan' ||
@@ -111,14 +128,14 @@ export function resolveMode(req: Requested, ...ceilings: Selection[]) {
 }
 
 export function creationOptions(selection: Selection): Record<string, string> {
-  if (!adapter(selection.provider)) return {};
+  if (!acp(selection.provider).orchestration) return {};
   return selection.mode.startsWith('plan:')
     ? { mode: selection.mode.slice(5), collaboration_mode: 'plan' }
     : { mode: selection.mode };
 }
 
 export function targetAllowed(target: Selection, requested: Selection, inherit: boolean) {
-  if (!adapter(target.provider)) return true; // Host confirmation, no native override.
+  if (!acp(target.provider).orchestration) return true; // Host confirmation, no native override.
   if (target.mode === requested.mode) return true;
   if (!inherit) return false;
   const live = effective(target);
