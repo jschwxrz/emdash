@@ -14,6 +14,7 @@ import { conversationScope } from './conversation-scope';
 import { completionBatch } from './delivery';
 import {
   checkMode,
+  inheritedEdits,
   resolveMode,
   creationOptions,
   targetAllowed,
@@ -578,6 +579,8 @@ export class OrchestrationCoordinator {
     };
     const root = this.root(w.rootId);
     await authorize();
+    const caller = { provider: w.callerProvider, mode: w.callerMode };
+    const edits = inherit ? inheritedEdits(w.provider, root, caller) : undefined;
     if (create) {
       await this.sessions.create({
         id: w.targetId,
@@ -585,7 +588,7 @@ export class OrchestrationCoordinator {
         taskId: w.targetTaskId ?? root.taskId,
         title,
         provider: w.provider,
-        options: creationOptions(w),
+        options: edits?.options ?? creationOptions(w),
       });
     }
     this.target(w, root);
@@ -611,7 +614,7 @@ export class OrchestrationCoordinator {
       return;
     }
     const selection = { provider: w.provider, mode: target.mode };
-    const confirm = checkMode(selection, root, { provider: w.callerProvider, mode: w.callerMode });
+    const confirm = checkMode(selection, root, caller) && selection.mode !== edits?.mode;
     const generation = target.generation;
     const guard = async () => {
       // A slow target lookup can outlast the caller's turn. Recheck the caller
