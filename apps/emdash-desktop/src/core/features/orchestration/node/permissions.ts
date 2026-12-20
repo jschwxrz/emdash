@@ -16,13 +16,23 @@ function acp(id: string) {
 }
 
 export function orchestrationSupport(id: string) {
-  const native = acp(id).orchestration;
+  const { orchestration: native, inheritedEditPolicy } = acp(id);
   return {
     runtimeModes: orderedModes.filter((mode) =>
       native ? !!native.modes[mode] : mode === 'approval-required'
     ),
     plan: !!native?.plan,
     confirmEachPrompt: !native,
+    ...(inheritedEditPolicy
+      ? {
+          inheritedFullAccess: {
+            edits: 'session',
+            commands: 'provider',
+            confirmEachPrompt: false,
+            requiresVerifiedEditPolicy: true,
+          },
+        }
+      : {}),
   };
 }
 
