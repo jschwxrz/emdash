@@ -29,9 +29,17 @@ const neon = 'gemini-4-neon';
 const model = (value: string) => select('model', 'model', value, ['default', value]);
 const level = (id: string) => select('thought_level', id, 'high', ['low', 'high']);
 
+const fast = (id: string, currentValue: boolean): ProviderConfigOption => ({
+  id,
+  currentValue,
+  type: 'boolean',
+  category: 'speed',
+  name: 'Fast mode',
+});
+
 describe('ACP model discovery', () => {
   it('uses the live model list and only matching, newest effort observations', () => {
-    const live = [model(sol), level('reasoning_effort')];
+    const live = [model(sol), level('reasoning_effort'), fast('fast-mode', false)];
     const cached = [
       [model(neon), level('thought_level')],
       [model('default'), select('thought_level', 'level', 'auto', ['auto'])],
@@ -41,8 +49,8 @@ describe('ACP model discovery', () => {
       modelSource: 'live',
       modelIds: ['default', sol],
       models: [
-        { id: 'default', name: 'default', efforts: ['auto'] },
-        { id: sol, name: sol, efforts: ['low', 'high'] },
+        { id: 'default', name: 'default', efforts: ['auto'], fastMode: false },
+        { id: sol, name: sol, efforts: ['low', 'high'], fastMode: true },
       ],
     });
     expect(modelCatalog(undefined, cached, hints)).toMatchObject({
@@ -57,14 +65,29 @@ describe('ACP model discovery', () => {
   });
 });
 
-function harness(target: string, effortId: string, ignoreEffort = false) {
-  let options = [{ ...model(target), currentValue: 'default' } as ProviderConfigOption];
-  const setOption = vi.fn(async ({ configId, value }: { configId: string; value: string }) => {
-    if (configId === 'model') options = [model(value), level(effortId)];
-    else if (!ignoreEffort)
-      options = [model(target), select('thought_level', effortId, value, ['low', 'high'])];
-    return { success: true, data: { reapplyFailures: [] } };
-  });
+function harness(
+  target: string,
+  effortId: string,
+  ignoreEffort = false,
+  speed: ProviderConfigOption[] = []
+) {
+  let options = [{ ...model(target), currentValue: 'default' } as ProviderConfigOption, ...speed];
+  const setOption = vi.fn(
+    async ({ configId, value }: { configId: string; value: string | boolean }) => {
+      if (typeof value === 'boolean') {
+        options = options.map((option) =>
+          option.id === configId ? fast(configId, value) : option
+        );
+      } else if (configId === 'model') options = [model(value), level(effortId), ...speed];
+      else if (!ignoreEffort)
+        options = [
+          model(target),
+          select('thought_level', effortId, value, ['low', 'high']),
+          ...speed,
+        ];
+      return { success: true, data: { reapplyFailures: [] } };
+    }
+  );
   const patchConfig = vi.fn(async () => ({ success: true, data: { skippedKeys: [] } }));
   const acp = {
     session: { state: () => ({ snapshot: async () => ({ data: { options } }) }) },
@@ -98,6 +121,38 @@ describe('ACP launch configuration', () => {
       })
     );
     expect(guard).toHaveBeenCalledTimes(3);
+  });
+  it.each([
+    ['fast-mode', true],
+    ['fast', false],
+  ] as const)('sets and persists %s without changing defaults', async (id, value) => {
+    const { sessions, setOption, patchConfig } = harness(sol, 'reasoning_effort', false, [
+      fast(id, !value),
+    ]);
+    await sessions.configure('child', { fastMode: value }, async () => {});
+    expect(setOption).toHaveBeenCalledExactlyOnceWith({
+      conversationId: 'child',
+      configId: id,
+      value,
+    });
+    expect(patchConfig).toHaveBeenCalledWith(
+      expect.objectContaining({
+        mapPatch: expect.objectContaining({ entries: { [id]: value } }),
+      })
+    );
+  });
+  it.each([
+    { speed: [] },
+    { speed: [fast('mode', false)] },
+    { speed: [fast('fast', false), fast('fast-mode', true)] },
+    { speed: [select('speed', 'fast', 'off', ['on', 'off'])] },
+  ])('refuses unavailable or ambiguous speed controls', async ({ speed }) => {
+    const { sessions, setOption, patchConfig } = harness(sol, 'reasoning_effort', false, speed);
+    await expect(sessions.configure('child', { fastMode: true }, async () => {})).rejects.toThrow(
+      /Fast mode/
+    );
+    expect(setOption).not.toHaveBeenCalled();
+    expect(patchConfig).not.toHaveBeenCalled();
   });
   it.each(['missing', 'mode', 'ignored'])(
     'rejects a %s choice without persisting it',

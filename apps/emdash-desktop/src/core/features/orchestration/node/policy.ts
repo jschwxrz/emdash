@@ -18,7 +18,7 @@ const selectionId = z
   .max(256)
   .regex(/^[^\p{Cc}\p{Cf}]+$/u);
 export class SelectionError extends Error {}
-export type LaunchSelection = Pick<ExpectedIdle, 'model' | 'effort'>;
+export type LaunchSelection = Pick<ExpectedIdle, 'model' | 'effort' | 'fastMode'>;
 
 export const requestSchema = z.strictObject({
   clientRequestId: z.string().trim().min(1).max(128),
@@ -26,6 +26,7 @@ export const requestSchema = z.strictObject({
   title: z.string().trim().min(1).max(160).optional(),
   model: selectionId.optional(),
   effort: selectionId.optional(),
+  fastMode: z.boolean().optional(),
   targetId: z.string().min(1).optional(),
   provider: z.string().min(1),
   mode: runtimeModeSchema.default('inherit'),
@@ -41,6 +42,7 @@ export function requestDigest({
   title,
   model,
   effort,
+  fastMode,
   targetId,
   provider,
   mode,
@@ -53,6 +55,7 @@ export function requestDigest({
     .update(JSON.stringify([targetId ?? null, provider, mode, interactionMode, text, notify]))
     .update(taskId || title || model ? JSON.stringify([taskId, title, model]) : '')
     .update(effort ? JSON.stringify([effort]) : '')
+    .update(fastMode === undefined ? '' : JSON.stringify({ fastMode }))
     .update(placement === 'queue' ? 'queue' : '')
     .digest('hex');
 }

@@ -62,17 +62,27 @@ export function acceptsProviderValue(
     : typeof value === 'string' && providerChoices(option).some((choice) => choice.value === value);
 }
 
+type LaunchCategory = 'model' | 'thought_level' | 'speed';
+
 /** Resolve only unambiguous provider selectors. A launch choice cannot change permissions. */
 export function acpLaunchOption(
   options: ProviderConfigOption[] | undefined,
   category: 'model' | 'thought_level'
+): Extract<ProviderConfigOption, { type: 'select' }> | undefined;
+export function acpLaunchOption(
+  options: ProviderConfigOption[] | undefined,
+  category: LaunchCategory
+): ProviderConfigOption | undefined;
+export function acpLaunchOption(
+  options: ProviderConfigOption[] | undefined,
+  category: LaunchCategory
 ) {
   const matches = options?.filter((option) => option.category === category);
   const option = matches?.[0];
   if (
     !option ||
     matches?.length !== 1 ||
-    option.type !== 'select' ||
+    (category === 'speed' ? option.type !== 'boolean' : option.type !== 'select') ||
     !option.id ||
     ['mode', 'collaboration_mode', '__proto__', 'constructor', 'prototype'].includes(option.id) ||
     options?.some((other) => other !== option && other.id === option.id)
@@ -83,14 +93,18 @@ export function acpLaunchOption(
 
 export function matchesAcpSelection(
   options: ProviderConfigOption[] | undefined,
-  expected: { model?: string; effort?: string }
+  expected: { model?: string; effort?: string; fastMode?: boolean }
 ) {
-  function matches(category: 'model' | 'thought_level', value?: string) {
+  function matches(category: LaunchCategory, value?: string | boolean) {
     if (value === undefined) return true;
     const option = acpLaunchOption(options, category);
     return option?.currentValue === value && acceptsProviderValue(option, value);
   }
-  return matches('model', expected.model) && matches('thought_level', expected.effort);
+  return (
+    matches('model', expected.model) &&
+    matches('thought_level', expected.effort) &&
+    matches('speed', expected.fastMode)
+  );
 }
 
 export const sessionCommandSchema = z.object({
@@ -137,7 +151,9 @@ export type SessionUsage = z.infer<typeof sessionUsageSchema>;
 // Compare the same live selection in desktop main and at the worker boundary.
 // An empty key means the adapter has no mode selector. It grants no rights.
 // Keep a separate planning selection bound to its underlying permission value.
-export function acpModeKey(options: SessionConfigState['options']): string {
+export function acpModeKey(
+  options: readonly Pick<ProviderConfigOption, 'id' | 'category' | 'currentValue'>[] | undefined
+): string {
   const selectors =
     options?.filter(
       (o) =>

@@ -425,6 +425,7 @@ export class SessionManager {
                   mode: input.expectedIdle.mode,
                   model: input.expectedIdle.model,
                   effort: input.expectedIdle.effort,
+                  fastMode: input.expectedIdle.fastMode,
                   until: input.expectedIdle.confirmUntil,
                   cwd: lease.value.input.cwd,
                 },

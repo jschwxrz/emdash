@@ -7,10 +7,12 @@ import {
 } from '@emdash/core/primitives/host/api';
 import { and, eq } from 'drizzle-orm';
 import { z } from 'zod';
+import { getPluginMetadata } from '@core/features/agents/api/node/plugin-registry';
 import type { AppDb } from '@core/services/app-db/node/db';
 import {
   orchestrationActions as actions,
   orchestrationWatches as watches,
+  sshConnections,
 } from '@core/services/app-db/node/schema';
 import { conversationLink } from '../../../api/conversation-link';
 import type { McpSessionScope } from '../../../api/node/mcp-server';
@@ -40,6 +42,9 @@ const launch = {
   model: requestSchema.shape.model.describe('Exact ACP model ID from emdash_capabilities.'),
   effort: requestSchema.shape.effort.describe(
     'Exact thought level ID for this model, such as low or high.'
+  ),
+  fastMode: requestSchema.shape.fastMode.describe(
+    'Set Fast mode on or off. May increase usage. Omit to keep the provider setting. Unsupported requests fail before the prompt is sent.'
   ),
   runtimeMode: runtimeModeSchema.default('inherit'),
   interactionMode: interactionModeSchema.default('inherit'),
@@ -93,6 +98,19 @@ export type ActionContext = {
 };
 type Receipt = typeof actions.$inferSelect;
 export class ActionError extends Error {}
+
+function describeAccess(
+  args: Action['args'],
+  permissions: ReturnType<typeof orchestrationSupport> | undefined
+) {
+  if (!('runtimeMode' in args)) return 'Keep the conversation’s current permissions.';
+  if (args.runtimeMode !== 'inherit') return `Request ${args.runtimeMode} access.`;
+  if (permissions?.inheritedFullAccess)
+    return 'With Full Access, edits can run without asking, even outside the worktree. Commands and sensitive files may still need approval.';
+  if (permissions?.confirmEachPrompt)
+    return 'Review this prompt in the new conversation before it runs.';
+  return 'Inherit the parent’s access where supported.';
+}
 
 function receipt(db: AppDb, projectId: string, callerId: string, action: Action, row: Receipt) {
   const coordinator = toolBackend(db).coordinator;
@@ -204,8 +222,10 @@ export async function executeAction(context: ActionContext, action: Action) {
     )
       throw new ActionError('Operation and conversation do not match.');
   }
-  if (action.name === 'start_conversation' || (action.name === 'create_task' && action.args.prompt))
-    orchestrationSupport(provider);
+  const permissions =
+    action.name === 'start_conversation' || (action.name === 'create_task' && action.args.prompt)
+      ? orchestrationSupport(provider)
+      : undefined;
   const crossing = projectId !== caller.projectId;
   const destination = () =>
     destinations(db, caller.hostRef, context.canTarget).find((p) => p.projectId === projectId);
@@ -236,15 +256,25 @@ export async function executeAction(context: ActionContext, action: Action) {
   };
   const args = action.args;
   const prompt = 'message' in args ? args.message : 'prompt' in args ? args.prompt : undefined;
+  const origin =
+    caller.hostRef.type === 'local'
+      ? 'this computer'
+      : (db
+          .select({ name: sshConnections.name })
+          .from(sshConnections)
+          .where(eq(sshConnections.id, caller.hostRef.id))
+          .get()?.name ?? 'a remote machine');
+  const access = describeAccess(args, permissions);
   const detail = [
-    labels[action.name],
     remoteProject
-      ? `Send work from ${formatHostRef(caller.hostRef)} to project “${remoteProject.name}” on “${remoteProject.machine}” (${task.hostRef}). This action crosses machines.`
-      : null,
-    `Requested by ${caller.providerId} in ${caller.workspacePath} (${callerId})`,
-    `Target task “${task.name}” in ${task.workspacePath}`,
+      ? `${labels[action.name]} in “${remoteProject.name}” on “${remoteProject.machine}”.`
+      : labels[action.name],
+    `Requested by ${getPluginMetadata(caller.providerId).name} on ${origin} in ${caller.workspacePath}`,
     isolated
-      ? `Create local branch ${newBranch} from ${baseRef} in a new worktree. Project setup scripts may run.`
+      ? `Repository at ${task.workspacePath}`
+      : `Task “${task.name}” in ${task.workspacePath}`,
+    isolated
+      ? `Create ${'branch' in args && args.branch ? 'branch ' + newBranch : 'a new branch'} from ${baseRef} in a new worktree. Project setup scripts may run.`
       : null,
     'title' in args && args.title ? `New title “${args.title}”` : null,
     'conversationId' in args ? `Conversation ${args.conversationId}` : null,
@@ -254,7 +284,12 @@ export async function executeAction(context: ActionContext, action: Action) {
       ? 'Queue behind the running operation.'
       : null,
     prompt
-      ? `Run ${provider}${'model' in args && args.model ? ' (' + args.model + ')' : ''}${'effort' in args && args.effort ? ' at ' + args.effort + ' effort' : ''} with ${'runtimeMode' in args ? args.runtimeMode : 'existing'} permissions.`
+      ? `Run ${getPluginMetadata(provider).name}${'model' in args && args.model ? ' (' + args.model + ')' : ''}${'effort' in args && args.effort ? ' at ' + args.effort + ' effort' : ''}. ${access}`
+      : null,
+    prompt && 'fastMode' in args && args.fastMode !== undefined
+      ? args.fastMode
+        ? 'Fast mode on. This may increase usage.'
+        : 'Fast mode off.'
       : null,
     prompt && !isolated ? 'The agent may edit files in the shared workspace.' : null,
     prompt ? '\nAgent prompt\n' + prompt : null,
@@ -391,7 +426,8 @@ export async function executeAction(context: ActionContext, action: Action) {
         break;
       case 'create_task':
       case 'start_conversation': {
-        const { prompt, title, model, effort, runtimeMode, interactionMode } = action.args;
+        const { prompt, title, model, effort, fastMode, runtimeMode, interactionMode } =
+          action.args;
         if (prompt)
           operationId = (
             await coordinator.request(
@@ -403,6 +439,7 @@ export async function executeAction(context: ActionContext, action: Action) {
                 title,
                 model,
                 effort,
+                fastMode,
                 mode: runtimeMode,
                 interactionMode,
                 text: prompt,

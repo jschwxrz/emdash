@@ -4,6 +4,8 @@ import { listPlugins } from '@core/features/agents/api/node/plugin-registry';
 import {
   checkMode,
   creationOptions,
+  inheritedEdits,
+  needsTaskGrant,
   orchestrationSupport,
   resolveMode,
   targetAllowed,
@@ -118,6 +120,24 @@ describe('ACP permission inheritance', () => {
           .success
       ).toBe(false);
     }
+  });
+
+  it('limits edit-only inheritance to unrestricted callers and never grants authority in reverse', () => {
+    const full = { provider: 'codex', mode: 'agent-full-access' };
+    const plan = { ...full, mode: 'plan:agent-full-access' };
+    const policy = inheritedEdits('hermes', full, full);
+    expect(policy?.options).toEqual({ edit_approval_policy: 'session' });
+    for (const limit of [codex, plan, { provider: 'opencode', mode: 'build' }]) {
+      expect(inheritedEdits('hermes', full, limit)).toBeUndefined();
+      expect(inheritedEdits('hermes', limit, full)).toBeUndefined();
+    }
+    expect(inheritedEdits('opencode', full, full)).toBeUndefined();
+    const hermes = { provider: 'hermes', mode: policy!.mode };
+    expect(needsTaskGrant(hermes, 'worktree')).toBe(true);
+    expect(resolveMode({ provider: 'codex', ...inherit }, hermes)).toBe('read-only');
+    expect(() =>
+      resolveMode({ provider: 'hermes', ...inherit, mode: 'full-access' }, full)
+    ).toThrow();
   });
 
   it('binds role selectors without interpreting them as native permission grants', () => {
