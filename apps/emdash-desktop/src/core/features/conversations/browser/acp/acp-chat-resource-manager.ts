@@ -1,4 +1,5 @@
 import { invalidatePrefetchedAcpHistory } from '@core/features/conversations/api/browser/acp-transcript-prefetch';
+import { conversationRegistry } from '@core/features/conversations/api/browser/stores/conversation-registry';
 import { getProjectHostAccess } from '@core/features/projects/api/browser/stores/project-selectors';
 import { acpChatStateCache, type AcpChatStateCache } from './acp-chat-state-cache';
 import { AcpChatStore } from './acp-chat-store';
@@ -63,8 +64,12 @@ export class AcpChatResourceManager {
     entry.graceTimer = setTimeout(() => {
       const e = this._entries.get(conversationId);
       if (!e || e.refCount > 0) return;
-      e.store.dispose();
-      this._entries.delete(conversationId);
+      try {
+        if (e.store.session?.usable) e.store.rememberQueuedPrompts();
+      } finally {
+        e.store.dispose();
+        this._entries.delete(conversationId);
+      }
     }, GRACE_MS);
   }
 
@@ -74,6 +79,11 @@ export class AcpChatResourceManager {
       entry.store.dispose();
     }
     this._entries.clear();
+    const pending = conversationRegistry.get(this.taskId)?.pendingAcpReturns;
+    if (pending) {
+      for (const entry of pending.values()) entry.dispose?.();
+      pending.clear();
+    }
   }
 }
 

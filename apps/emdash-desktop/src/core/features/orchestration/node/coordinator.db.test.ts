@@ -1,5 +1,6 @@
 import { hostRef } from '@emdash/core/primitives/host/api';
 import { activationMcpContract } from '@emdash/core/primitives/mcp/api';
+import { acpModeKey, type ProviderConfigOption } from '@emdash/core/runtimes/acp/api/client';
 import { createScope } from '@emdash/shared/concurrency';
 import { remote, snapshot, whenReady } from '@emdash/wire/state';
 import { createTestWire } from '@emdash/wire/testing';
@@ -43,6 +44,18 @@ const idle = (): Snapshot => ({
 });
 function active(promptId: string): Snapshot['active'] {
   return { promptId, turnId: 'turn', transcriptTurnId: 'transcript' };
+}
+
+function hermesMode(currentValue: string) {
+  const option: ProviderConfigOption = {
+    id: 'edit_approval_policy',
+    category: 'mode',
+    type: 'select',
+    name: 'Edits',
+    currentValue,
+    options: ['ask', 'workspace_session', 'session'].map((value) => ({ value, name: value })),
+  };
+  return acpModeKey([option]);
 }
 
 describe('conversation orchestration', () => {
@@ -133,16 +146,23 @@ describe('conversation orchestration', () => {
     `);
   }
 
-  it.each([false, true])(
-    'requires a connected, approved destination and reconciles remote work once (isolated %s)',
-    async (isolated) => {
+  it.each([
+    { isolated: false, provider: 'codex' },
+    { isolated: true, provider: 'codex' },
+    { isolated: true, provider: 'hermes' },
+  ])(
+    'requires a connected, approved destination and reconciles remote $provider work once (isolated $isolated)',
+    async ({ isolated, provider }) => {
       seedRemote();
+      const parentMode = provider === 'hermes' ? 'agent-full-access' : 'read-only';
+      states.set('parent', { ...idle(), mode: parentMode, active: active('human') });
+      const send = vi.spyOn(sessions, 'send');
       const { sqlite, db } = fixture;
       const owner = createScope();
       const source = conversationScope(db, 'parent', 'acp');
       if (!source) throw new Error('missing caller');
       const remote = hostRef('remote', 'ssh-1');
-      const confirm = vi.fn(async () => true);
+      const confirm = vi.fn(async (_detail: string) => true);
       let connected = false;
       const createTask = vi.fn(
         async (
@@ -176,7 +196,7 @@ describe('conversation orchestration', () => {
         cached: () => null,
         runtimes: {} as never,
       });
-      sessions.create = async ({ id, provider, taskId, projectId }) => {
+      sessions.create = async ({ id, provider, taskId, projectId, options }) => {
         expect(projectId).toBe('remote');
         createConversationRegistry(db).register({
           id,
@@ -188,7 +208,12 @@ describe('conversation orchestration', () => {
           location: 'remote',
           sshConnectionId: 'ssh-1',
         });
-        states.set(id, idle());
+        states.set(
+          id,
+          provider === 'hermes'
+            ? { ...idle(), mode: hermesMode(options.edit_approval_policy ?? 'ask') }
+            : idle()
+        );
       };
       const ctx = {
         db,
@@ -198,13 +223,28 @@ describe('conversation orchestration', () => {
         check: () => {},
         canTarget: () => connected,
       };
-      const args = mutations.start_conversation.parse({
+      const args = {
         clientRequestId: 'remote-launch',
         projectId: 'remote',
+        provider,
         prompt: 'check the build',
-        ...(isolated ? { workspace: 'new_worktree' } : { taskId: 'remote-task' }),
-      });
-      const run = () => executeAction(ctx, { name: 'start_conversation', args });
+      };
+      const run = () =>
+        executeAction(
+          ctx,
+          provider === 'hermes'
+            ? {
+                name: 'create_task',
+                args: mutations.create_task.parse({ ...args, title: 'Remote review' }),
+              }
+            : {
+                name: 'start_conversation',
+                args: mutations.start_conversation.parse({
+                  ...args,
+                  ...(isolated ? { workspace: 'new_worktree' } : { taskId: 'remote-task' }),
+                }),
+              }
+        );
       try {
         expect(destinations(db, source.hostRef, ctx.canTarget)).toEqual([]);
         await expect(run()).rejects.toThrow(/unavailable/);
@@ -219,6 +259,17 @@ describe('conversation orchestration', () => {
         expect(op).toMatchObject({ hostRef: 'remote:ssh-1', status: 'running' });
         expect(await run()).toEqual(op);
         expect(confirm).toHaveBeenCalledTimes(2);
+        if (provider === 'hermes') {
+          expect(confirm.mock.calls[1][0]).toContain('Build project');
+          expect(confirm.mock.calls[1][0]).toContain('Build');
+          expect(confirm.mock.calls[1][0]).toContain('Hermes Agent');
+          expect(confirm.mock.calls[1][0]).toContain('check the build');
+          expect(confirm.mock.calls[1][0]).not.toMatch(
+            /local:local|remote:ssh-1|inherit permissions/
+          );
+          expect(send.mock.calls[0][3].confirmUntil).toBeUndefined();
+          expect(send.mock.calls[0][3].mode).toBe(hermesMode('session'));
+        }
         expect(createTask).toHaveBeenCalledTimes(isolated ? 1 : 0);
         expect(watches()[0]).toMatchObject({
           targetHostRef: 'remote:ssh-1',
@@ -228,6 +279,9 @@ describe('conversation orchestration', () => {
         expect(resolveConversation(db, op.conversationId, 'parent')?.projectId).toBe('project');
         expect(conversationActivity(db, op.conversationId).messages[0]?.available).toBe(true);
         expect(conversationActivity(db, 'parent').rows[0]?.available).toBe(true);
+        seed('unrelated');
+        expect(resolveConversation(db, 'unrelated', op.conversationId)).toBeNull();
+        expect(resolveConversation(db, op.conversationId, 'unrelated')).toBeNull();
         const snapshot = sessions.snapshot;
         sessions.snapshot = async (id) => {
           if (id === op.conversationId && !connected) throw new Error('disconnected');
@@ -235,7 +289,7 @@ describe('conversation orchestration', () => {
         };
         connected = false;
         complete(op, 'remote done');
-        states.set('parent', idle());
+        states.set('parent', { ...idle(), mode: parentMode });
         await coordinator.reconcile();
         expect(watches()[0].status).toBe('running');
         expect(sent).toHaveLength(1);
@@ -243,6 +297,13 @@ describe('conversation orchestration', () => {
         restart();
         await coordinator.reconcile();
         await coordinator.reconcile();
+        if (provider === 'hermes') {
+          // create_task starts independent work, without a completion callback.
+          expect(watches()[0].status).toBe('completed');
+          expect(deliveries()).toHaveLength(0);
+          expect(sent).toHaveLength(1);
+          return;
+        }
         expect(deliveries()[0]).toMatchObject({ status: 'accepted' });
         expect(sent).toHaveLength(2);
         expect(conversationActivity(db, 'parent').messages[0]?.report?.text).toBe('remote done');
@@ -358,8 +419,26 @@ describe('conversation orchestration', () => {
     expect(watches()[0].status).toBe('failed');
     await expect(coordinator.request(caller, request)).resolves.toMatchObject({ status: 'failed' });
     await expect(coordinator.request(caller, { ...request, effort: 'high' })).rejects.toThrow();
+    await expect(coordinator.request(caller, { ...request, fastMode: false })).rejects.toThrow();
     expect(sessions.configure).toHaveBeenCalledTimes(1);
     expect(sent).toHaveLength(0);
+  });
+
+  it('applies an explicit Fast mode opt-out even when no other option is requested', async () => {
+    const op = await coordinator.request(caller, { ...input, fastMode: false });
+    expect(sessions.configure).toHaveBeenCalledExactlyOnceWith(
+      op.conversationId,
+      { fastMode: false },
+      expect.any(Function)
+    );
+    await expect(
+      coordinator.request(caller, {
+        ...input,
+        targetId: op.conversationId,
+        clientRequestId: 'follow',
+        fastMode: true,
+      })
+    ).rejects.toThrow('Launch options require a new conversation');
   });
 
   it('stops a launch when activation access is revoked during provisioning', async () => {
@@ -468,6 +547,13 @@ describe('conversation orchestration', () => {
                             currentValue: 'low',
                             options: [{ value: 'low', name: 'Low' }],
                           },
+                          {
+                            id: 'fast-mode',
+                            type: 'boolean',
+                            category: 'speed',
+                            name: 'Fast mode',
+                            currentValue: false,
+                          },
                         ],
                       },
                     }),
@@ -537,6 +623,7 @@ describe('conversation orchestration', () => {
         title: 'Review',
         model: 'gpt-6.1-sol',
         effort: 'low',
+        fastMode: true,
       };
       attached = true;
       await expect(call('emdash_capabilities')).rejects.toThrow('Inactive conversation');
@@ -578,18 +665,25 @@ describe('conversation orchestration', () => {
           id: 'codex',
           modelIds: [start.model],
           modelSource: 'live',
-          models: [{ id: start.model, name: '6.1 Sol', efforts: ['low'] }],
+          models: [{ id: start.model, name: '6.1 Sol', efforts: ['low'], fastMode: true }],
         })
       );
       const send = vi.spyOn(sessions, 'send');
       const op = await call('start_conversation', start);
       expect(op.link).toBe('[Review](emdash-conversation://open/' + op.conversationId + ')');
-      expect(send.mock.calls[0][3]).toMatchObject({ model: start.model, effort: start.effort });
+      expect(send.mock.calls[0][3]).toMatchObject({
+        model: start.model,
+        effort: start.effort,
+        fastMode: true,
+      });
       expect(op.status).toBe('running');
       expect(sessions.configure).toHaveBeenCalledExactlyOnceWith(
         op.conversationId,
-        { model: start.model, effort: 'low' },
+        { model: start.model, effort: 'low', fastMode: true },
         expect.any(Function)
+      );
+      await expect(call('start_conversation', { ...start, fastMode: false })).rejects.toThrow(
+        /Conflicting/
       );
       await expect(call('start_conversation', { ...start, effort: 'high' })).rejects.toThrow(
         /Conflicting/
@@ -647,6 +741,15 @@ describe('conversation orchestration', () => {
       expect(createTask.mock.calls[1][1]?.parentTaskId).toBe('task');
       expect(provisionWorkspace).toHaveBeenCalledTimes(2);
       expect(confirm).toHaveBeenCalledTimes(2);
+      const launchedTask = await call('create_task', {
+        ...task,
+        clientRequestId: 'task-launch',
+        prompt: 'review',
+        fastMode: false,
+      });
+      expect(launchedTask.status).toBe('running');
+      expect(confirm.mock.calls.at(-1)?.[0]).toContain('Fast mode off');
+      expect(send.mock.calls.at(-1)?.[3].fastMode).toBe(false);
       confirm.mockClear();
       states.set('parent', idle());
       await coordinator.reconcile();
@@ -667,7 +770,7 @@ describe('conversation orchestration', () => {
         )
       ).rejects.toThrow('not approved');
       expect(confirm).toHaveBeenCalledTimes(1);
-      expect(createTask).toHaveBeenCalledTimes(2);
+      expect(createTask).toHaveBeenCalledTimes(3);
     } finally {
       await wire.dispose();
       await server.dispose();
@@ -705,6 +808,31 @@ describe('conversation orchestration', () => {
     expect(create).toHaveBeenCalledTimes(1);
     expect(send.mock.calls[1][3]).toEqual(expected);
   });
+  it.each([
+    ['agent-full-access', 'inherit', 'ask', true],
+    ['agent-full-access', 'inherit', '', true],
+    ['agent-full-access', 'approval-required', 'session', false],
+    ['workspace-write', 'inherit', 'session', false],
+    ['read-only', 'inherit', 'ask', false],
+  ] as const)(
+    'keeps the Hermes handoff guard for %s / %s when ACP reports %s',
+    async (mode, request, live, setEdits) => {
+      states.set('parent', { ...idle(), mode, active: active('human') });
+      const create = vi.spyOn(sessions, 'create');
+      const send = vi.spyOn(sessions, 'send');
+      sessions.start = async (id, guard) => {
+        await guard();
+        states.set(id, { ...idle(), mode: live && hermesMode(live) });
+      };
+      const op = await coordinator.request(caller, { ...input, provider: 'hermes', mode: request });
+      expect(op.status).toBe('running');
+      expect(create.mock.calls[0][0].options).toEqual(
+        setEdits ? { edit_approval_policy: 'session' } : {}
+      );
+      expect(send.mock.calls[0][3].confirmUntil).toBe(now + defaultLimits.lifetimeMs);
+    }
+  );
+
   it('starts Antigravity in Auto under full access without a redundant permission handoff', async () => {
     states.set('parent', { ...idle(), mode: 'agent-full-access', active: active('human') });
     const create = vi.spyOn(sessions, 'create');

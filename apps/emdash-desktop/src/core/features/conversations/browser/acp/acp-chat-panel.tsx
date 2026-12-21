@@ -57,7 +57,6 @@ import { issueMentionToken, parseIssueMentionToken } from '@core/primitives/issu
 import { resolveIssueMentionSource } from '@core/primitives/issues/api/issue-context';
 import { linkedIssueMentionName, type LinkedIssue } from '@core/primitives/linked-issues/api';
 import { log } from '@core/primitives/logging/browser/logger';
-import { runNotificationOpenHandler } from '@core/primitives/notifications/browser/open-handlers';
 import { usePaneContext } from '@core/primitives/workbench-shell/browser/tabs/pane-context';
 import type { AcpChatStore, AcpPromptAttachment } from './acp-chat-store';
 import type { AcpChatTab } from './acp-chat-tab-provider';
@@ -72,6 +71,7 @@ import { openSubagentTab } from './acp-subagent-tabs';
 import { useAgentIconLookup } from './agent-icon-src';
 import { appendDraftCommentsContext } from './draft-comments-context';
 import { buildIssueMentionHiddenContext } from './issue-mention-context';
+import { openLinkedConversation } from './open-linked-conversation';
 import { createTranscriptFileCommands } from './transcript-file-commands';
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -202,6 +202,19 @@ function bytesToBase64(bytes: Uint8Array): string {
   }
   return btoa(binary);
 }
+
+const DraftSaveWarning = observer(function DraftSaveWarning({ store }: { store: AcpChatStore }) {
+  return (
+    <div role="status">
+      {!store.queuedPromptEdit && store.draftExceedsSaveLimit && (
+        <div className="mb-2 rounded-md border border-border-warning bg-background-warning px-3 py-2 text-xs text-foreground">
+          This draft is too long to save in full. Copy the text before closing this chat or
+          quitting.
+        </div>
+      )}
+    </div>
+  );
+});
 
 // ── Composer for a single store ────────────────────────────────────────────────
 //
@@ -588,6 +601,7 @@ const ComposerForStore = observer(function ComposerForStore({
         </div>
       )}
       <div>
+        <DraftSaveWarning store={store} />
         <ChatComposer
           model={store.composerModel}
           isWorking={a.isWorking}
@@ -797,20 +811,8 @@ export const AcpChatPanel = observer(function AcpChatPanel() {
       },
       classifyLink: fileCommands?.classifyLink,
       onOpenFile: fileCommands?.onOpenFile,
-      onOpenConversation: async (targetId) => {
-        if (!store) return;
-        try {
-          const client = await getOrchestrationClient();
-          const target = await client.resolve({ conversationId: store.conversationId, targetId });
-          if (!target || target.projectId !== store.projectId) {
-            toast.error('This conversation is unavailable');
-            return;
-          }
-          runNotificationOpenHandler({ kind: 'task', ...target }, targetId);
-        } catch {
-          toast.error('Could not open the conversation');
-        }
-      },
+      onOpenConversation: (targetId) =>
+        store ? openLinkedConversation(store.conversationId, targetId) : undefined,
       onStopConversation: async (operationId) => {
         if (!store) return;
         try {
@@ -833,7 +835,7 @@ export const AcpChatPanel = observer(function AcpChatPanel() {
       onClickMention: (arg: Parameters<NonNullable<ChatCommands['onClickMention']>>[0]) => {
         if (!store) return;
         if (arg.kind === 'file') {
-          fileCommands?.openMentionFile(arg.id);
+          fileCommands?.openMentionFile(arg.id, arg.literalBackslash);
           return;
         }
         if (arg.kind === 'issue') {

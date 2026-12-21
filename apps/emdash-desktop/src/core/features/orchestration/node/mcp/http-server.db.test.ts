@@ -330,6 +330,22 @@ describe('EmdashMcpServer', () => {
     );
     expect(providers).toContainEqual(
       expect.objectContaining({
+        id: 'hermes',
+        acpPermissions: {
+          runtimeModes: ['approval-required'],
+          plan: false,
+          confirmEachPrompt: true,
+          inheritedFullAccess: {
+            edits: 'session',
+            commands: 'provider',
+            confirmEachPrompt: false,
+            requiresVerifiedEditPolicy: true,
+          },
+        },
+      })
+    );
+    expect(providers).toContainEqual(
+      expect.objectContaining({
         id: 'opencode',
         acpPermissions: {
           runtimeModes: ['approval-required'],

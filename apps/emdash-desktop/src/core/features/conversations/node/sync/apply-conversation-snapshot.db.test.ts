@@ -1,6 +1,7 @@
 import type { ConversationRecord } from '@emdash/core/runtimes/conversations/api';
 import { openFixture } from '@tooling/utils/db';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { conversationEvents } from '@core/features/conversations/api/node/conversation-events';
 import { createConversationRegistry } from '@core/features/conversations/api/node/registry';
 import { conversationWireEvents } from '../event-host';
 import { applyConversationSnapshot } from './apply-conversation-snapshot';
@@ -370,6 +371,7 @@ describe('applyConversationSnapshot', () => {
     });
 
     const emitSpy = vi.spyOn(conversationWireEvents, 'emit');
+    const renameSpy = vi.spyOn(conversationEvents, '_emit');
     try {
       await applyConversationSnapshot({
         db: fixture.db,
@@ -390,6 +392,13 @@ describe('applyConversationSnapshot', () => {
       });
 
       expect(emitSpy).toHaveBeenCalledTimes(1);
+      expect(renameSpy).toHaveBeenCalledExactlyOnceWith(
+        'conversation:renamed',
+        'conv-1',
+        'project-1',
+        'task-1',
+        'Named chat'
+      );
       expect(emitSpy).toHaveBeenCalledWith(undefined, {
         type: 'changed',
         conversationId: 'conv-1',
@@ -419,8 +428,10 @@ describe('applyConversationSnapshot', () => {
         },
       });
       expect(emitSpy).not.toHaveBeenCalled();
+      expect(renameSpy).toHaveBeenCalledTimes(1);
     } finally {
       emitSpy.mockRestore();
+      renameSpy.mockRestore();
     }
   });
 });

@@ -94,6 +94,9 @@ type NativeMode = {
 };
 
 export interface IAcpBehavior {
+  /** Edit-only selector for an inherited Full Access handoff. This cannot
+   * authorize commands or establish the provider's authority as a caller. */
+  inheritedEditPolicy?: { id: string; value: string };
   orchestration?: {
     modes: {
       'approval-required': NativeMode;

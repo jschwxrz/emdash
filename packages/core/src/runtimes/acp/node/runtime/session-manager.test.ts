@@ -5,12 +5,14 @@ import { createManualClock, deferred } from '@emdash/shared/testing';
 import { observe, peek } from '@emdash/wire/state';
 import { describe, expect, it, vi } from 'vitest';
 import type { NormalizedEvent } from '#runtimes/acp/api';
+import { acpModeKey } from '#runtimes/acp/api/models/config';
 import { wrapHiddenContext } from '#runtimes/acp/api/models/prompt';
 import {
   FakeAcpTerminalProcess,
   FakeAcpAgent,
   makeAcpHarness,
   makeStartInput,
+  testPluginHost,
 } from '#runtimes/acp/node/acp-test-support';
 import { emptyRetainedPresentation, subagentModelKey } from '#runtimes/acp/node/state/live-models';
 import { createRecordingConversationLifecycleReporter } from '#services/conversation-reports/node/testing';
@@ -638,6 +640,56 @@ describe('AcpRuntime session manager', () => {
       await rt.dispose();
     }
   });
+  it('applies the delegated Hermes edit selector and checks its live value before dispatch', async () => {
+    const h = makeAcpHarness();
+    const providerId = 'hermes';
+    const agentHost = testPluginHost({
+      providerId,
+      acpBehavior: {
+        buildSpawn: () => ({ command: '/fake/hermes', args: ['acp'], env: {} }),
+        connect: h.agent.behavior.connect,
+      },
+    });
+    const rt = new AcpRuntime({ ...h.deps, agentHost });
+    const id = 'edit_approval_policy';
+    const policy = (currentValue: string) => ({
+      id,
+      name: 'Edits',
+      category: 'mode',
+      type: 'select',
+      currentValue,
+      options: ['ask', 'workspace_session', 'session'].map((value) => ({ value, name: value })),
+    });
+    h.agent.newSession.mockResolvedValueOnce({
+      sessionId: 'session-1',
+      configOptions: [policy('ask')],
+    });
+    h.agent.setSessionConfigOption.mockResolvedValueOnce({ configOptions: [policy('session')] });
+    const input = makeStartInput({ providerId, options: { [id]: 'session' } });
+    const { conversationId } = input;
+    try {
+      expect(await rt.startSession(input, 'resume')).toMatchObject({ success: true });
+      expect(h.agent.setSessionConfigOption).toHaveBeenCalledWith({
+        sessionId: 'session-1',
+        configId: id,
+        value: 'session',
+      });
+      const generation = rt.getSessionState(conversationId).transcript!.generation;
+      const send = (value: string) =>
+        rt.sendPrompt(conversationId, { text: 'review' }, 'auto', 'delegated', {
+          providerId,
+          generation,
+          mode: acpModeKey([policy(value)]),
+        });
+      expect((await send('ask')).success).toBe(false);
+      expect(h.agent.prompt).not.toHaveBeenCalled();
+      expect(await send('session')).toEqual(ok({ queued: false }));
+      expect(rt.getSessionState(conversationId).pendingPermissions).toEqual([]);
+      expect(h.agent.prompt).toHaveBeenCalledTimes(1);
+    } finally {
+      await rt.dispose();
+    }
+  });
   it.each(['run', 'deny', 'stop', 'expiry', 'takeover', 'queue'])(
     'gates a delegated prompt without a native mode (%s)',
     async (action) => {
@@ -696,46 +748,57 @@ describe('AcpRuntime session manager', () => {
       }
     }
   );
-  it('does not send an approved prompt after the provider changes effort', async () => {
-    const { h, rt, client, sessionId, conversationId } = await launchHarness();
-    try {
-      const configure = (effort: string) =>
-        client.sessionUpdate({
-          sessionId,
-          update: {
-            sessionUpdate: 'config_option_update',
-            configOptions: [
-              { ...modelConfigOption('supported-model'), type: 'select' },
-              { ...effortConfigOption(effort), type: 'select' },
-            ],
-          },
-        });
-      await configure('low');
-      const generation = rt.getSessionState(conversationId).transcript!.generation;
-      const result = await rt.sendPrompt(
-        conversationId,
-        { text: 'agent request' },
-        'auto',
-        'delegated',
-        {
-          generation,
-          mode: '',
-          providerId: 'claude',
-          model: 'supported-model',
-          effort: 'low',
-          confirmUntil: Date.now() + 60_000,
-        }
-      );
-      expect(result).toEqual(ok({ queued: false }));
-      const approval = rt.getSessionState(conversationId).pendingPermissions[0];
-      await configure('high');
-      expect(rt.resolvePermission(conversationId, approval.requestId, 'run')).toEqual(ok());
-      await vi.waitFor(() => expect(rt.getSessionState(conversationId).lifecycle).toBe('ready'));
-      expect(h.agent.prompt).not.toHaveBeenCalled();
-    } finally {
-      await rt.dispose();
+  it.each(['effort', 'speed'])(
+    'does not send an approved prompt after the provider changes %s',
+    async (changed) => {
+      const { h, rt, client, sessionId, conversationId } = await launchHarness();
+      try {
+        const configure = (effort: string, speed = true) =>
+          client.sessionUpdate({
+            sessionId,
+            update: {
+              sessionUpdate: 'config_option_update',
+              configOptions: [
+                { ...modelConfigOption('supported-model'), type: 'select' },
+                { ...effortConfigOption(effort), type: 'select' },
+                {
+                  id: 'fast',
+                  type: 'boolean',
+                  category: 'speed',
+                  name: 'Fast mode',
+                  currentValue: speed,
+                },
+              ],
+            },
+          });
+        await configure('low');
+        const generation = rt.getSessionState(conversationId).transcript!.generation;
+        const result = await rt.sendPrompt(
+          conversationId,
+          { text: 'agent request' },
+          'auto',
+          'delegated',
+          {
+            generation,
+            mode: '',
+            providerId: 'claude',
+            model: 'supported-model',
+            effort: 'low',
+            fastMode: true,
+            confirmUntil: Date.now() + 60_000,
+          }
+        );
+        expect(result).toEqual(ok({ queued: false }));
+        const approval = rt.getSessionState(conversationId).pendingPermissions[0];
+        await configure(changed === 'effort' ? 'high' : 'low', changed !== 'speed');
+        expect(rt.resolvePermission(conversationId, approval.requestId, 'run')).toEqual(ok());
+        await vi.waitFor(() => expect(rt.getSessionState(conversationId).lifecycle).toBe('ready'));
+        expect(h.agent.prompt).not.toHaveBeenCalled();
+      } finally {
+        await rt.dispose();
+      }
     }
-  });
+  );
   it('guards automated work against session replacement and permission changes', async () => {
     const { h, rt, conversationId } = await launchHarness();
     const generation = rt.getSessionState(conversationId).transcript!.generation;
@@ -744,6 +807,7 @@ describe('AcpRuntime session manager', () => {
       { generation, mode: 'missing' },
       { generation, mode: '', model: 'missing' },
       { generation, mode: '', effort: 'missing' },
+      { generation, mode: '', fastMode: false },
     ]) {
       await expect(
         rt.sendPrompt(conversationId, { text: 'review' }, 'auto', undefined, {

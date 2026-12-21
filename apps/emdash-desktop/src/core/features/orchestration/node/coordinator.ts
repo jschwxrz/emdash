@@ -14,6 +14,7 @@ import { conversationScope } from './conversation-scope';
 import { completionBatch } from './delivery';
 import {
   checkMode,
+  inheritedEdits,
   resolveMode,
   creationOptions,
   targetAllowed,
@@ -397,7 +398,7 @@ export class OrchestrationCoordinator {
 
   async request(turn: Turn, input: OperationRequest, check?: () => void) {
     const req = requestSchema.parse(input);
-    if (req.targetId && (req.model || req.effort))
+    if (req.targetId && (req.model || req.effort || req.fastMode !== undefined))
       throw new SelectionError('Launch options require a new conversation.');
     const digest = requestDigest(req);
     const state = await this.foreground(turn);
@@ -525,7 +526,7 @@ export class OrchestrationCoordinator {
           !req.targetId,
           req.mode === 'inherit',
           req.title,
-          { model: req.model, effort: req.effort },
+          { model: req.model, effort: req.effort, fastMode: req.fastMode },
           check
         );
       } catch (error) {
@@ -578,6 +579,8 @@ export class OrchestrationCoordinator {
     };
     const root = this.root(w.rootId);
     await authorize();
+    const caller = { provider: w.callerProvider, mode: w.callerMode };
+    const edits = inherit ? inheritedEdits(w.provider, root, caller) : undefined;
     if (create) {
       await this.sessions.create({
         id: w.targetId,
@@ -585,7 +588,7 @@ export class OrchestrationCoordinator {
         taskId: w.targetTaskId ?? root.taskId,
         title,
         provider: w.provider,
-        options: creationOptions(w),
+        options: edits?.options ?? creationOptions(w),
       });
     }
     this.target(w, root);
@@ -611,7 +614,7 @@ export class OrchestrationCoordinator {
       return;
     }
     const selection = { provider: w.provider, mode: target.mode };
-    const confirm = checkMode(selection, root, { provider: w.callerProvider, mode: w.callerMode });
+    const confirm = checkMode(selection, root, caller) && selection.mode !== edits?.mode;
     const generation = target.generation;
     const guard = async () => {
       // A slow target lookup can outlast the caller's turn. Recheck the caller
@@ -630,7 +633,7 @@ export class OrchestrationCoordinator {
       )
         throw new Error('Target changed before dispatch');
     };
-    if (create && (requested?.model || requested?.effort))
+    if (create && (requested?.model || requested?.effort || requested?.fastMode !== undefined))
       await this.sessions.configure(w.targetId, requested, guard);
     await guard();
     if (this.watch(w.id).finishedAt !== null) throw new Error('Dispatch superseded');

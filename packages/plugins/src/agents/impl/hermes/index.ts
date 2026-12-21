@@ -63,9 +63,12 @@ export const plugin = definePlugin(
 );
 
 export const provider = registerPluginBehavior(plugin, {
-  acp: createNativeAcpBehavior(() => ({
-    args: ['acp'],
-  })),
+  acp: {
+    ...createNativeAcpBehavior(() => ({ args: ['acp'] })),
+    // Hermes ACP's Don't Ask applies to ordinary edits for this session.
+    // Sensitive paths and command approvals remain under Hermes' control.
+    inheritedEditPolicy: { id: 'edit_approval_policy', value: 'session' },
+  },
   prompt: {
     buildCommand: (ctx) =>
       buildStandardCommand(ctx, {

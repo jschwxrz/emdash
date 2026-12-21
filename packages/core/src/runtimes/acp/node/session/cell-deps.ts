@@ -41,7 +41,14 @@ export interface SessionPromptResult {
 }
 
 export interface PromptAcceptance {
-  confirmation?: { model?: string; effort?: string; mode: string; until: number; cwd: string };
+  confirmation?: {
+    model?: string;
+    effort?: string;
+    fastMode?: boolean;
+    mode: string;
+    until: number;
+    cwd: string;
+  };
   id: string;
   onAccepted(result: SessionPromptResult): void;
   resolvedAttachments: readonly ResolvedPromptAttachment[];

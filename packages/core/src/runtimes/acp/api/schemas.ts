@@ -31,6 +31,7 @@ export const expectedIdleSchema = z.object({
   mode: z.string(),
   model: z.string().optional(),
   effort: z.string().optional(),
+  fastMode: z.boolean().optional(),
   /** Unverified adapter permissions require a human decision for this prompt. */
   confirmUntil: z.number().int().positive().optional(),
 });

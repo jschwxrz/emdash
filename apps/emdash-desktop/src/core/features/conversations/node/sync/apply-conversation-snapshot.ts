@@ -3,6 +3,7 @@ import type {
   ConversationRecords,
 } from '@emdash/core/runtimes/conversations/api';
 import { and, eq, isNull, sql } from 'drizzle-orm';
+import { conversationEvents } from '@core/features/conversations/api/node/conversation-events';
 import {
   conversationRegistryTable as conversations,
   createConversationRegistry,
@@ -54,8 +55,19 @@ export async function applyConversationSnapshot(
   const { result, changedEvents } = input.db.transaction((tx) =>
     applyConversationSnapshotTx(tx, input, registry, now)
   );
+  // Notify search and retained tabs only after committing this host observation.
   appDbPokes.conversations.poke({});
   for (const event of changedEvents) {
+    const { conversationId, projectId, taskId, changes } = event;
+    if (changes.title !== undefined && input.records[conversationId]?.type === 'acp') {
+      conversationEvents._emit(
+        'conversation:renamed',
+        conversationId,
+        projectId,
+        taskId,
+        changes.title
+      );
+    }
     conversationWireEvents.emit(undefined, event);
   }
   return result;
@@ -79,7 +91,7 @@ function applyConversationSnapshotTx(
   // Compare config as stored. Decoding the versioned column may upgrade it or strip
   // unknown fields, hiding a difference that the old unconditional refresh repaired.
   const rows = tx.all<HostRow>(sql`
-    SELECT id, task_id AS taskId, title, provider, type, config, cwd,
+    SELECT id, project_id AS projectId, task_id AS taskId, title, provider, type, config, cwd,
            workspace_path AS workspacePath, provider_session_id AS providerSessionId,
            id_regime AS idRegime, last_session_activity_at AS lastSessionActivityAt,
            created_at AS createdAt, updated_at AS updatedAt, observed_status AS observedStatus,
@@ -161,7 +173,12 @@ function diffTaskLinkedConversation(
   existing: ConversationRow,
   next: ReturnType<typeof observationFor>
 ): ChangedConversationEvent | null {
-  if (existing.taskId === null || existing.projectId === null) return null;
+  if (
+    existing.taskId === null ||
+    existing.projectId === null ||
+    existing.deletionTombstone !== null
+  )
+    return null;
   const changes: ChangedConversationEvent['changes'] = {};
   if (existing.title !== next.title) changes.title = next.title;
   if (existing.providerSessionId !== next.providerSessionId) {
@@ -207,7 +224,10 @@ function sameOptions(
 type Observation = ReturnType<typeof observationFor>;
 type HostRow = Pick<
   ConversationRow,
-  Exclude<keyof Observation, 'location' | 'sshConnectionId' | 'config'> | 'id' | 'taskId'
+  | Exclude<keyof Observation, 'location' | 'sshConnectionId' | 'config'>
+  | 'id'
+  | 'projectId'
+  | 'taskId'
 > & { config: string | null; deletionTombstone: string | null };
 
 function sameObservation(row: HostRow, next: Observation): boolean {
