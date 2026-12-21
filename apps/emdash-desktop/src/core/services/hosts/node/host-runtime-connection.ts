@@ -88,6 +88,38 @@ export class HostRuntimeConnection {
         // Check the installed channel immediately before dispatch, including on broker
         // rebind. A handshake cached in a chat tab can outlive the daemon it described.
         const peer = this.currentHandshake;
+        if (
+          peer &&
+          peer.agreedMinor < 6 &&
+          path === 'workspaceRegistry.createWorktree' &&
+          input &&
+          typeof input === 'object' &&
+          'untrusted' in input
+        ) {
+          if (input.untrusted === true) {
+            return Promise.reject(
+              new WireError(
+                'CONTRACT_MISMATCH',
+                'Update this machine’s workspace server before checking out fork pull requests.',
+                { delivery: 'not-sent' }
+              )
+            );
+          }
+          const { untrusted: _untrusted, ...compatible } = input;
+          return connection.call(path, compatible, options);
+        }
+        if (
+          peer &&
+          peer.agreedMinor < 5 &&
+          path === 'conversations.rename' &&
+          input &&
+          typeof input === 'object' &&
+          'source' in input
+        ) {
+          // Legacy hosts only support unconditional renames. Never retry a sent request.
+          const { source: _source, ...legacy } = input;
+          return connection.call(path, legacy, options);
+        }
         if (peer && peer.agreedMinor < 4) {
           if (
             path === 'acp.cancelTurn' &&

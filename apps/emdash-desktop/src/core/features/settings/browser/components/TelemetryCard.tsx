@@ -14,24 +14,29 @@ const TelemetryCard: React.FC = () => {
   return (
     <SettingRow
       title="Privacy & Telemetry"
+      className="@container"
+      controlClassName={hasKeyAndHost ? 'basis-8' : 'basis-28 @min-[25rem]:basis-48'}
       description={
         <>
-          Help improve {PRODUCT_NAME} by sending anonymous usage data.
-          <br />
-          <span>See </span>
-          <Button
-            type="button"
-            variant="link"
-            size="sm"
-            className="group text-muted-foreground inline-flex h-auto items-center gap-1 px-0 text-sm font-normal hover:text-foreground hover:no-underline focus-visible:ring-0 focus-visible:outline-none"
-            onClick={() => openExternal('https://docs.emdash.sh/telemetry')}
-          >
-            <span className="transition-colors group-hover:text-foreground">
-              Telemetry information
-            </span>
-            <ArrowUpRight className="text-muted-foreground size-3.5 transition-colors transition-transform duration-200 group-hover:translate-x-px group-hover:-translate-y-px group-hover:text-foreground" />
-          </Button>
-          <span> for details.</span>
+          <span className="block">
+            Help improve {PRODUCT_NAME} by sending anonymous usage data.
+          </span>
+          <span>
+            <span>See </span>
+            <Button
+              type="button"
+              variant="link"
+              size="sm"
+              className="group text-muted-foreground inline-flex h-auto items-center gap-1 px-0 text-sm font-normal hover:text-foreground hover:no-underline focus-visible:ring-0 focus-visible:outline-none"
+              onClick={() => openExternal('https://docs.emdash.sh/telemetry')}
+            >
+              <span className="transition-colors group-hover:text-foreground">
+                Telemetry information
+              </span>
+              <ArrowUpRight className="text-muted-foreground size-3.5 transition-colors transition-transform duration-200 group-hover:translate-x-px group-hover:-translate-y-px group-hover:text-foreground" />
+            </Button>
+            <span> for details.</span>
+          </span>
         </>
       }
       control={
@@ -46,7 +51,7 @@ const TelemetryCard: React.FC = () => {
             aria-label="Enable anonymous telemetry"
           />
           {!hasKeyAndHost && (
-            <span className="text-muted-foreground text-[10px]">
+            <span className="text-muted-foreground text-right text-[10px]">
               Inactive in this build (no PostHog keys)
             </span>
           )}
