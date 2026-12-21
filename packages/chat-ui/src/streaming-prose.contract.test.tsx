@@ -50,7 +50,7 @@ function mountChat(width = 760, height = 500) {
     context.dispose();
     host.remove();
   });
-  return { host, state, view };
+  return { host, state, view, context };
 }
 
 describe('streaming prose incremental rendering & correctness', () => {
@@ -161,7 +161,9 @@ describe('streaming prose incremental rendering & correctness', () => {
   });
 
   it('reuses unchanged line DOM nodes in a growing single prose block and settled blocks across paragraphs', async () => {
-    const { host, state } = mountChat();
+    const { host, state, context } = mountChat();
+    // Font loading invalidates measured code blocks independently of streaming.
+    await expect.poll(() => context.measureEpoch()).toBeGreaterThan(0);
     const lines = Array.from(
       { length: 12 },
       (_, i) => `M${String(i + 1).padStart(4, '0')}: the lazy dog sleeps`
