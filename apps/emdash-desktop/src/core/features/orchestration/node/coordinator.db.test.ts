@@ -162,7 +162,7 @@ describe('conversation orchestration', () => {
       const source = conversationScope(db, 'parent', 'acp');
       if (!source) throw new Error('missing caller');
       const remote = hostRef('remote', 'ssh-1');
-      const confirm = vi.fn(async () => true);
+      const confirm = vi.fn(async (_detail: string) => true);
       let connected = false;
       const createTask = vi.fn(
         async (
@@ -260,6 +260,13 @@ describe('conversation orchestration', () => {
         expect(await run()).toEqual(op);
         expect(confirm).toHaveBeenCalledTimes(2);
         if (provider === 'hermes') {
+          expect(confirm.mock.calls[1][0]).toContain('Build project');
+          expect(confirm.mock.calls[1][0]).toContain('Build');
+          expect(confirm.mock.calls[1][0]).toContain('Hermes Agent');
+          expect(confirm.mock.calls[1][0]).toContain('check the build');
+          expect(confirm.mock.calls[1][0]).not.toMatch(
+            /local:local|remote:ssh-1|inherit permissions/
+          );
           expect(send.mock.calls[0][3].confirmUntil).toBeUndefined();
           expect(send.mock.calls[0][3].mode).toBe(hermesMode('session'));
         }
