@@ -300,7 +300,15 @@ describe('ConversationSyncService', () => {
       setHostRecords({ ...record, title: 'Peer', lastSessionActivityAt: 100 });
       await setImmediate();
       await service.attachHost(LOCAL_HOST_REF);
-      expect(emit).toHaveBeenCalledTimes(1);
+      // The activity update is delivered separately and must not repeat the title.
+      expect(emit).toHaveBeenCalledTimes(2);
+      expect(emit).toHaveBeenLastCalledWith(undefined, {
+        type: 'changed',
+        conversationId: 'c',
+        projectId: 'p',
+        taskId: 't',
+        changes: { lastInteractedAt: new Date(100).toISOString() },
+      });
     } finally {
       emit.mockRestore();
     }

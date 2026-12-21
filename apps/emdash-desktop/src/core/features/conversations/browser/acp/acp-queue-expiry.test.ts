@@ -28,7 +28,12 @@ vi.mock('@core/features/conversations/api/browser/chat/shared-chat-context', () 
   getSharedChatContext: () => ({}),
 }));
 vi.mock('@core/features/conversations/api/browser/chat/chat-ui-runtime', () => ({
-  getChatUiRuntime: () => ({ createChatState: () => ({ dispose: vi.fn() }) }),
+  getChatUiRuntime: () => ({
+    createChatState: () => ({
+      transcript: { state: { displayTurns: [] } },
+      dispose: vi.fn(),
+    }),
+  }),
 }));
 vi.mock('@emdash/ui/react/primitives', () => ({ toast: { info: vi.fn(), error: vi.fn() } }));
 
