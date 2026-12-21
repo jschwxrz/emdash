@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -89,19 +90,22 @@ beforeAll(async () => {
     await writeFile(path.join(project, name), Buffer.from(PNG_1PX, 'base64'));
   }
 
-  // Directories whose names differ from the workspace's only in Unicode form or by a
-  // compatibility character: distinct directories on disk.
+  // Use Unicode lookalike siblings where the filesystem distinguishes them. On
+  // normalizing volumes the second spelling aliases the workspace, so put the
+  // target under the outside directory to keep the symlink crossing the boundary.
+  const outsideSibling = (name: string) =>
+    path.join(existsSync(path.join(base, name)) ? outside : base, name);
   const composed = path.join(base, 'caf\u00e9');
-  const decomposed = path.join(base, 'cafe\u0301');
   await mkdir(path.join(composed, 'sub'), { recursive: true });
+  const decomposed = outsideSibling('cafe\u0301');
   await mkdir(path.join(decomposed, 'other'), { recursive: true });
   await writeFile(path.join(composed, 'own.css'), 'p{color:blue}');
   await writeFile(path.join(decomposed, 'other', 'secret.css'), `/* ${SECRET} nfd */`);
   await symlink(path.join(decomposed, 'other', 'secret.css'), path.join(composed, 'other.css'));
   await symlink(path.join(decomposed, 'other', 'secret.css'), path.join(composed, 'sub', 'o.css'));
   const asciiK = path.join(base, 'Kproj');
-  const kelvin = path.join(base, '\u212Aproj');
   await mkdir(asciiK, { recursive: true });
+  const kelvin = outsideSibling('\u212Aproj');
   await mkdir(path.join(kelvin, 'other'), { recursive: true });
   await writeFile(path.join(kelvin, 'other', 'secret.css'), `/* ${SECRET} kelvin */`);
   await symlink(path.join(kelvin, 'other', 'secret.css'), path.join(asciiK, 'other.css'));
