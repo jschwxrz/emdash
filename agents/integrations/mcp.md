@@ -199,6 +199,15 @@ The coordinator accepts the following shared mode names. Omitted modes inherit b
 Antigravity inherits full access as native Auto and can still request approval.
 A sandboxed Codex writer inherits Accept edits because Auto can run unsandboxed commands.
 
+Hermes ACP exposes an edit policy separately from command approval. When both the root
+and current caller have Full Access, an inherited launch requests Hermes’ session edit
+policy (`edit_approval_policy=session`). Emdash skips the extra prompt confirmation only
+when the live selector matches. The policy covers ordinary edits outside the worktree
+as well. Hermes may still ask about sensitive paths or commands.
+The edit policy grants no additional authority to Hermes as a caller. Cross-machine
+actions still require desktop approval. Explicit approval requests, restricted callers
+and missing or ambiguous selectors keep the prompt confirmation.
+
 An inherited selection can narrow. Explicit unsupported modes and elevations are refused.
 Compare file, command, network and reviewer permissions independently. For example, a Codex
 workspace-write caller falls back to Claude's manual mode because Claude's edit mode lacks
