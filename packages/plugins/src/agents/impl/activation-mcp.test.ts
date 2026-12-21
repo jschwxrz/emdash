@@ -6,7 +6,7 @@ const tuiProviders = ['amp', 'claude', 'codebuddy', 'codex', 'copilot', 'opencod
 describe('MCP delivery across registered providers', () => {
   it('covers the registered ACP implementations and identifies the TUI adapters', () => {
     const acp = plugins.filter((p) => p.capabilities.acp.kind === 'supported');
-    expect(acp).toHaveLength(25);
+    expect(acp).toHaveLength(26);
     for (const plugin of acp) {
       expect(plugin.behavior.acp?.supportsPrivateMcpHeaders, plugin.metadata.id).toBe(true);
     }
