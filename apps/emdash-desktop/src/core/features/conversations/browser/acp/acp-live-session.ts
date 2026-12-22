@@ -111,7 +111,6 @@ export class AcpLiveSession {
   private constructor(
     readonly conversationId: string,
     private readonly client: ConversationsClient['acp'],
-    private startMode: AcpSessionStartMode,
     private unstartedValue: boolean,
     private hasProviderSessionValue: boolean,
     private hasPendingInitialQueueValue: boolean | undefined
@@ -192,7 +191,6 @@ export class AcpLiveSession {
     const session = new AcpLiveSession(
       conversationId,
       client,
-      result.data.sessionId ? 'resume' : 'fresh',
       result.data.unstarted ?? false,
       result.data.sessionId !== null,
       result.data.hasPendingInitialQueue
@@ -219,7 +217,6 @@ export class AcpLiveSession {
       );
       if (validation !== this.validation || this.disposed) return;
       if (!result.success) throw new AcpStartError(result.error);
-      this.startMode = result.data.sessionId ? 'resume' : 'fresh';
       this.unstartedValue = result.data.unstarted ?? false;
       this.hasProviderSessionValue = result.data.sessionId !== null;
       this.hasPendingInitialQueueValue = result.data.hasPendingInitialQueue;
@@ -231,13 +228,14 @@ export class AcpLiveSession {
     }
   }
 
-  async startSession(mode: AcpSessionStartMode = this.startMode) {
+  // A launch already in progress can still have a null provider session ID.
+  // Resume joins it or creates the first session. Only an explicit reset starts fresh.
+  async startSession(mode: AcpSessionStartMode = 'resume') {
     const result = await this.client.startSession(
       { conversationId: this.conversationId, mode },
       { timeoutMs: 0 }
     );
     if (result.success) {
-      this.startMode = 'resume';
       this.hasProviderSessionValue = true;
     }
     return result;
