@@ -134,3 +134,30 @@ export function conversationItems(
   );
   return projected;
 }
+
+// A retried launch can appear in more than one replayed turn. Keep a single
+// card at the last attempt, or keep its position in the committed tier.
+export function projectConversationRows(
+  turns: readonly TranscriptTurn[],
+  index?: ActivityIndex,
+  committedItems?: ReadonlyMap<string, number>
+) {
+  if (!index?.requests.size) return;
+  const seen = new Set<string>();
+  const projected = new Map<TranscriptTurn, readonly ChatItem[]>();
+  const unique = (item: ChatItem) => {
+    if (item.kind !== 'conversation') return true;
+    if (committedItems?.has(item.id) || seen.has(item.id)) return false;
+    seen.add(item.id);
+    return true;
+  };
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const turn = turns[i];
+    const items = conversationItems(turn, index);
+    projected.set(
+      turn,
+      items.some((item) => item.kind === 'conversation') ? items.filter(unique) : items
+    );
+  }
+  return projected;
+}
