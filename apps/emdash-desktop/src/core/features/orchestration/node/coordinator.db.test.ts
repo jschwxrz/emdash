@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { listPlugins } from '@core/features/agents/api/node/plugin-registry';
 import { createConversationRegistry } from '@core/features/conversations/api/node/registry';
 import type { CreateTaskParams } from '@core/primitives/tasks/api';
+import { appDbPokes } from '@core/services/app-db/node/pokes';
 import { orchestrationDeliveries, orchestrationWatches } from '@core/services/app-db/node/schema';
 import { orchestrationContract } from '../api/contract';
 import { conversationActivity, resolveConversation } from './activity';
@@ -279,6 +280,11 @@ describe('conversation orchestration', () => {
         expect(resolveConversation(db, op.conversationId, 'parent')?.projectId).toBe('project');
         expect(conversationActivity(db, op.conversationId).messages[0]?.available).toBe(true);
         expect(conversationActivity(db, 'parent').rows[0]?.available).toBe(true);
+        expect(conversationActivity(db, 'parent').rows[0].task).toMatchObject({
+          projectId: 'remote',
+          worktree: isolated,
+          pinned: false,
+        });
         seed('unrelated');
         expect(resolveConversation(db, 'unrelated', op.conversationId)).toBeNull();
         expect(resolveConversation(db, op.conversationId, 'unrelated')).toBeNull();
@@ -292,6 +298,7 @@ describe('conversation orchestration', () => {
         states.set('parent', { ...idle(), mode: parentMode });
         await coordinator.reconcile();
         expect(watches()[0].status).toBe('running');
+        expect(conversationActivity(db, 'parent').rows[0].interrupted).toBe(true);
         expect(sent).toHaveLength(1);
         connected = true;
         restart();
@@ -307,6 +314,7 @@ describe('conversation orchestration', () => {
         expect(deliveries()[0]).toMatchObject({ status: 'accepted' });
         expect(sent).toHaveLength(2);
         expect(conversationActivity(db, 'parent').messages[0]?.report?.text).toBe('remote done');
+        expect(conversationActivity(db, 'parent').rows[0].interrupted).toBeUndefined();
       } finally {
         await owner.dispose();
       }
@@ -1028,6 +1036,112 @@ describe('conversation orchestration', () => {
     }
   });
 
+  it('projects approval for only the owned turn and drops it on takeover', async () => {
+    const op = await coordinator.request(caller, input);
+    const row = () => conversationActivity(fixture.db, 'parent').rows[0];
+    const state = states.get(op.conversationId);
+    if (!state) throw new Error('Missing child');
+    states.set(op.conversationId, {
+      ...state,
+      blocked: true,
+      pendingApproval: true,
+      approvalTitle: 'Run\n tests',
+    });
+    await coordinator.reconcile();
+    expect(row()).toMatchObject({
+      approval: 'Run tests',
+      status: 'running',
+      task: { name: 'Task', branch: 'review', worktree: false },
+    });
+    states.set(op.conversationId, state);
+    await coordinator.reconcile();
+    expect(row().approval).toBeUndefined();
+    states.set(op.conversationId, { ...state, pendingApproval: true });
+    await coordinator.reconcile();
+    expect(row().approval).toBe('Review requested action');
+    coordinator.humanInput(op.conversationId, 'human-takeover');
+    expect(row().status).toBe('superseded');
+    expect(row().approval).toBeUndefined();
+    expect(await coordinator.stopFromChat('parent', op.operationId)).toBe(false);
+    expect(cancel).not.toHaveBeenCalled();
+  });
+
+  it('refreshes pinned worktrees without rewriting the task parent, operation or report', async () => {
+    const { db, sqlite } = fixture;
+    sqlite.exec(`
+      INSERT INTO workspaces(id,type,kind,location,path,observed_git) VALUES ('ws2','local','worktree','local','/tmp/child','{"version":"2","branch":"work","dirty":false,"diffStats":null,"ahead":null,"behind":null,"locked":false,"prunable":false,"headOid":null,"upstream":null,"prBreadcrumb":null}');
+      INSERT INTO tasks(id,project_id,name,status,workspace_id,parent_task_id) VALUES ('child-task','project','Isolated review','running','ws2','task');
+    `);
+    sessions.create = async ({ id, options, provider, projectId, taskId }) => {
+      createConversationRegistry(db).register({
+        id,
+        provider,
+        projectId,
+        taskId,
+        type: 'acp',
+        title: 'Review',
+        location: 'local',
+        sshConnectionId: null,
+      });
+      states.set(id, { ...idle(), mode: options.mode ?? '' });
+    };
+    const op = await coordinator.request(caller, { ...input, taskId: 'child-task' });
+    complete(op);
+    states.set('parent', idle());
+    await coordinator.reconcile();
+    coordinator.humanInput('parent', 'new');
+    const scope = createScope();
+    const wire = createTestWire(orchestrationContract, createOrchestrationController(db, scope));
+    const activity = remote(orchestrationContract.activity, wire.client.activity, { scope })({
+      conversationId: 'parent',
+    }).states.value;
+    try {
+      await whenReady(activity, { scope });
+      expect(snapshot(activity).value?.rows[0].task).toMatchObject({
+        worktree: true,
+        pinned: false,
+        branch: 'work',
+      });
+      sqlite.exec("UPDATE tasks SET is_pinned = 1 WHERE id = 'child-task'");
+      appDbPokes.tasks.poke({ projectId: 'project', taskId: 'child-task' });
+      await vi.waitFor(() =>
+        expect(snapshot(activity).value).toMatchObject({
+          rows: [{ operationId: op.operationId, task: { pinned: true } }],
+          messages: [{ report: { text: 'finished' } }],
+        })
+      );
+      expect(
+        sqlite.prepare("SELECT parent_task_id FROM tasks WHERE id='child-task'").get()
+      ).toEqual({ parent_task_id: 'task' });
+      expect(deliveries()[0].status).toBe('suppressed');
+      await expect(
+        coordinator.request({ ...caller, promptId: deliveries()[0].id }, input)
+      ).rejects.toThrow();
+    } finally {
+      await wire.dispose();
+      await scope.dispose();
+    }
+  });
+
+  it('requires a matching acceptance before retaining a suppressed report', async () => {
+    const op = await coordinator.request(caller, input);
+    complete(op);
+    states.set('parent', idle());
+    await coordinator.reconcile();
+    coordinator.humanInput('parent', 'next');
+    const messages = () => conversationActivity(fixture.db, 'parent').messages;
+    expect(messages()).toHaveLength(1);
+    const id = deliveries()[0].id;
+    fixture.sqlite
+      .prepare("UPDATE orchestration_inbox SET generation='other' WHERE prompt_id=?")
+      .run(id);
+    expect(messages()).toEqual([]);
+    fixture.sqlite
+      .prepare('UPDATE orchestration_inbox SET generation=?, accepted_at=NULL WHERE prompt_id=?')
+      .run(deliveries()[0].generation, id);
+    expect(messages()).toEqual([]);
+  });
+
   it('allows Stop after the parent settles, only for the same child operation', async () => {
     const op = await coordinator.request(caller, input);
     states.set('parent', idle());
@@ -1164,6 +1278,11 @@ describe('conversation orchestration', () => {
     restart();
     await coordinator.reconcile();
     expect(deliveries()[0].status).toBe('unknown');
+    expect(conversationActivity(fixture.db, 'parent').rows[0]).toMatchObject({
+      status: 'completed',
+      deliveryUnknown: true,
+    });
+    expect(conversationActivity(fixture.db, 'parent').messages).toEqual([]);
     expect(sent).toHaveLength(2);
   });
 

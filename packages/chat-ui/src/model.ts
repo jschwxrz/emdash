@@ -355,6 +355,17 @@ export type ChatConversation = {
   createdAt: number;
   finishedAt: number | null;
   available: boolean;
+  task?: {
+    id: string;
+    projectId: string;
+    name: string;
+    worktree: boolean;
+    pinned: boolean;
+    branch: string | null;
+  };
+  approval?: string;
+  interrupted?: boolean;
+  deliveryUnknown?: boolean;
   status:
     | 'waiting'
     | 'provisioning'

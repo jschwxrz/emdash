@@ -152,6 +152,14 @@ normal project lifecycle, including configured setup scripts. Branches stay loca
 - The desktop uses native subagent rows for delegated conversations. The row stays visible
   when the child finishes. Only the surrounding tool calls fold into the turn's work.
   Match by caller prompt ID, or by the recorded tool request ID on provider replay.
+  A retry with the same request ID produces one row. Opening a starting child joins its
+  launch even before the provider assigns an ID. Only an explicit reset starts fresh.
+- The parent shows a pending approval for the observed child turn. Open the child to
+  review and decide. Approval text stays in memory. An interrupted connection hides Stop
+  until the coordinator verifies the turn again. A completed child can still have an
+  uncertain delivery to its parent.
+- A separate worktree shows its task and branch. Pinning it from the row uses the normal
+  sidebar pin and preserves the task parent, conversation and operation history.
 - The receiving chat folds assignments and reports into expandable sender messages. The
   sender and the bounded report body come from local operation and delivery records.
   Hidden completion blocks retain a display reference on replay. Never treat a replay
@@ -162,6 +170,8 @@ normal project lifecycle, including configured setup scripts. Branches stay loca
 - On restart, reconcile receiver claims against the recorded acceptance or matching ACP
   evidence. Report unknown outcomes when evidence is missing. Never replay an ambiguous
   submission. Human takeover suppresses pending wakes and leaves completed results readable.
+  For a suppressed wake, keep the folded report only when the receiving conversation
+  already accepted its delivery ID in the recorded generation.
 
 Exercise the coordinator and desktop boundary with the `main-db` project, and the worker
 guards with the ACP session manager suite in `packages/core`.
