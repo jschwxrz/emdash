@@ -293,6 +293,41 @@ describe('workspace registry config live model', () => {
     await expect(fs.readFile(path.join(root, 'which'), 'utf8')).resolves.toBe('repo\nrepo\n');
   });
 
+  it('creates restricted worktrees without running checkout hooks or project scripts', async () => {
+    const repoPath = await makeRepo(root, 'delegation');
+    const hooks = path.join(repoPath, '.git', 'hooks');
+    await fs.mkdir(hooks, { recursive: true });
+    git(repoPath, 'config', 'core.hooksPath', hooks);
+    await fs.writeFile(
+      path.join(hooks, 'post-checkout'),
+      '#!/bin/sh\necho hook > checkout-marker\n',
+      { mode: 0o755 }
+    );
+    await writeConfig(repoPath, { scripts: { prepare: 'echo prepare > prepare-marker' } });
+    expect(
+      (await wire.client.createWorkspace({ workspaceId: 'repository', path: repoPath })).success
+    ).toBe(true);
+    for (const restricted of [true, false]) {
+      const workspaceId = restricted ? 'restricted' : 'regular';
+      const worktree = path.join(root, workspaceId);
+      const result = await wire.client.createWorktree({
+        workspaceId,
+        repositoryId: 'repository',
+        path: worktree,
+        branch: workspaceId,
+        baseRef: 'main',
+        preservePatterns: [],
+        ...(restricted && { untrusted: true }),
+      });
+      expect(result.success).toBe(true);
+      expect((await wire.client.activateWorkspace({ workspaceId })).success).toBe(true);
+      const files = await fs.readdir(worktree);
+      expect(files).toContain('README.md');
+      expect(files.includes('checkout-marker')).toBe(!restricted);
+      expect(files.includes('prepare-marker')).toBe(!restricted);
+    }
+  });
+
   it('honors explicit same-repository PR trust and isolates legacy PR records', async () => {
     const repoPath = await makeRepo(root, 'pr-repo');
     const markerPath = path.join(root, 'pr-marker');
