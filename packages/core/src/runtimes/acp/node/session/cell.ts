@@ -228,7 +228,7 @@ export class SessionCell {
   }
 
   prepareActivation(
-    initialQueue: readonly PromptInput[],
+    initialQueue: readonly (PromptInput & { promptId?: string })[],
     resumed: boolean
   ): Result<() => void, InvalidStateError> {
     if (this.preparedPromptEffects) {
@@ -236,8 +236,8 @@ export class SessionCell {
     }
     const effects: Effect[] = [];
     this.preparedPromptEffects = effects;
-    for (const prompt of initialQueue) {
-      const queued = this.queuePrompt(prompt);
+    for (const { promptId, ...prompt } of initialQueue) {
+      const queued = this.queuePrompt(prompt, promptId);
       if (!queued.success) return queued;
     }
     if (resumed) this.endReplay();

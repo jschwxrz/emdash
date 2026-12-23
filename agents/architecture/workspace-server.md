@@ -155,8 +155,13 @@ The wire contract is versioned with a single [semver](https://semver.org) string
 [`packages/core/src/workspace-server/versions/index.ts`](../../packages/core/src/workspace-server/versions/index.ts):
 
 ```ts
-export const PROTOCOL_VERSION = '13.6.0';
+export const PROTOCOL_VERSION = '13.7.0';
 ```
+
+Protocol 13.7 preserves optional desktop prompt IDs in the initial ACP queue and
+disables Git checkout hooks when creating untrusted worktrees. Older peers can
+still use ordinary worktrees. The desktop requires 13.7 for restricted agent
+branch creation and retains 13.6 support for fork pull requests.
 
 ### What each component means
 

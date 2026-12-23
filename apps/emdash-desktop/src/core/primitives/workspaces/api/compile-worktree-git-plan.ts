@@ -14,7 +14,7 @@ export type WorktreeGitPlan = {
   baseRef?: string;
   /** Explicit background publication target; absent when publication is disabled. */
   publish?: { remote: string };
-  /** Fork pull-request worktrees must not execute repository lifecycle configuration. */
+  /** Suppress repository lifecycle configuration for restricted worktrees. */
   untrusted?: boolean;
   /** Present only for PR-sourced configs; absent plans need no host-side git setup. */
   gitSetup?: {
@@ -66,6 +66,7 @@ function compilePlan(
     case 'create-branch':
       return {
         branch: git.branchName,
+        ...(git.untrusted && { untrusted: true }),
         baseRef:
           git.fromBranch.type === 'remote'
             ? `${git.fromBranch.remote.name}/${git.fromBranch.branch}`

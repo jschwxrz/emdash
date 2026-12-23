@@ -334,7 +334,8 @@ describe('EmdashMcpServer', () => {
         acpPermissions: {
           runtimeModes: ['approval-required'],
           plan: false,
-          confirmEachPrompt: true,
+          confirmEachPrompt: false,
+          promptConfirmation: 'restricted-or-explicit-approval',
           inheritedFullAccess: {
             edits: 'session',
             commands: 'provider',
@@ -350,7 +351,8 @@ describe('EmdashMcpServer', () => {
         acpPermissions: {
           runtimeModes: ['approval-required'],
           plan: false,
-          confirmEachPrompt: true,
+          confirmEachPrompt: false,
+          promptConfirmation: 'restricted-or-explicit-approval',
         },
       })
     );

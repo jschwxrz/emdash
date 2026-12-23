@@ -26,6 +26,8 @@ const gitSetupSchema = z.discriminatedUnion('kind', [
     kind: z.literal('create-branch'),
     branchName: z.string(),
     fromBranch: branchSchema,
+    /** Persist restricted checkout policy so a retry cannot re-enable project scripts. */
+    untrusted: z.literal(true).optional(),
     pushBranch: z.boolean().optional(),
   }),
   z.object({

@@ -148,12 +148,15 @@ describe('conversation orchestration', () => {
   }
 
   it.each([
-    { isolated: false, provider: 'codex' },
+    { isolated: false, provider: 'codex', followUp: false },
+    { isolated: false, provider: 'codex', followUp: true },
     { isolated: true, provider: 'codex' },
     { isolated: true, provider: 'hermes' },
+    { isolated: false, provider: 'hermes', followUp: true },
+    { isolated: false, provider: 'hermes', followUp: false },
   ])(
-    'requires a connected, approved destination and reconciles remote $provider work once (isolated $isolated)',
-    async ({ isolated, provider }) => {
+    'runs remote $provider work on connected destinations without a dialog (isolated $isolated, follow-up $followUp)',
+    async ({ isolated, provider, followUp }) => {
       seedRemote();
       const parentMode = provider === 'hermes' ? 'agent-full-access' : 'read-only';
       states.set('parent', { ...idle(), mode: parentMode, active: active('human') });
@@ -163,8 +166,8 @@ describe('conversation orchestration', () => {
       const source = conversationScope(db, 'parent', 'acp');
       if (!source) throw new Error('missing caller');
       const remote = hostRef('remote', 'ssh-1');
-      const confirm = vi.fn(async (_detail: string) => true);
       let connected = false;
+      let supportsRestricted = false;
       const createTask = vi.fn(
         async (
           params: CreateTaskParams,
@@ -219,10 +222,10 @@ describe('conversation orchestration', () => {
       const ctx = {
         db,
         caller: source,
-        confirm,
         signal: new AbortController().signal,
         check: () => {},
         canTarget: () => connected,
+        supportsRestrictedWorktree: (id: string) => id === 'ssh-1' && supportsRestricted,
       };
       const args = {
         clientRequestId: 'remote-launch',
@@ -233,7 +236,7 @@ describe('conversation orchestration', () => {
       const run = () =>
         executeAction(
           ctx,
-          provider === 'hermes'
+          isolated && provider === 'hermes'
             ? {
                 name: 'create_task',
                 args: mutations.create_task.parse({ ...args, title: 'Remote review' }),
@@ -249,25 +252,27 @@ describe('conversation orchestration', () => {
       try {
         expect(destinations(db, source.hostRef, ctx.canTarget)).toEqual([]);
         await expect(run()).rejects.toThrow(/unavailable/);
-        expect(confirm).not.toHaveBeenCalled();
         connected = true;
-        confirm.mockResolvedValueOnce(false);
-        await expect(run()).rejects.toThrow(/approved/);
-        expect(sent).toHaveLength(0);
-        expect(createTask).not.toHaveBeenCalled();
+        if (isolated && provider === 'codex') {
+          await expect(run()).rejects.toThrow('cannot skip checkout hooks');
+          expect(createTask).not.toHaveBeenCalled();
+          supportsRestricted = true;
+        }
         const op = await run();
         if (!('conversationId' in op)) throw new Error('missing receipt');
         expect(op).toMatchObject({ hostRef: 'remote:ssh-1', status: 'running' });
         expect(await run()).toEqual(op);
-        expect(confirm).toHaveBeenCalledTimes(2);
-        if (provider === 'hermes') {
-          expect(confirm.mock.calls[1][0]).toContain('Build project');
-          expect(confirm.mock.calls[1][0]).toContain('Build');
-          expect(confirm.mock.calls[1][0]).toContain('Hermes Agent');
-          expect(confirm.mock.calls[1][0]).toContain('check the build');
-          expect(confirm.mock.calls[1][0]).not.toMatch(
-            /local:local|remote:ssh-1|inherit permissions/
+        if (isolated) {
+          expect(createTask.mock.calls[0][0].workspaceConfig.git).toMatchObject({
+            kind: 'create-branch',
+          });
+          expect(createTask.mock.calls[0][0].workspaceConfig.git).toEqual(
+            provider === 'hermes'
+              ? expect.not.objectContaining({ untrusted: true })
+              : expect.objectContaining({ untrusted: true })
           );
+        }
+        if (provider === 'hermes') {
           expect(send.mock.calls[0][3].confirmUntil).toBeUndefined();
           expect(send.mock.calls[0][3].mode).toBe(hermesMode('session'));
         }
@@ -288,6 +293,35 @@ describe('conversation orchestration', () => {
         seed('unrelated');
         expect(resolveConversation(db, 'unrelated', op.conversationId)).toBeNull();
         expect(resolveConversation(db, op.conversationId, 'unrelated')).toBeNull();
+        if (followUp) {
+          complete(op);
+          if (provider === 'hermes') {
+            states.set(op.conversationId, { ...idle(), mode: hermesMode('session') });
+          }
+          await coordinator.reconcile();
+          const args = {
+            conversationId: op.conversationId,
+            clientRequestId: 'again',
+            message: 'more',
+          };
+          const next = await executeAction(ctx, {
+            name: 'send_message',
+            args: mutations.send_message.parse(args),
+          });
+          if (!('operationId' in next)) throw new Error('Missing follow-up');
+          expect(next.status).toBe('running');
+          expect(send.mock.calls[1][3].confirmUntil).toBeUndefined();
+          const stop = mutations.cancel_conversation.parse({
+            conversationId: op.conversationId,
+            operationId: next.operationId,
+            clientRequestId: 'stop',
+          });
+          await expect(
+            executeAction(ctx, { name: 'cancel_conversation', args: stop })
+          ).resolves.toMatchObject({ cancelled: true });
+          expect(cancel).toHaveBeenCalledOnce();
+          return;
+        }
         const snapshot = sessions.snapshot;
         sessions.snapshot = async (id) => {
           if (id === op.conversationId && !connected) throw new Error('disconnected');
@@ -304,7 +338,7 @@ describe('conversation orchestration', () => {
         restart();
         await coordinator.reconcile();
         await coordinator.reconcile();
-        if (provider === 'hermes') {
+        if (isolated && provider === 'hermes') {
           // create_task starts independent work, without a completion callback.
           expect(watches()[0].status).toBe('completed');
           expect(deliveries()).toHaveLength(0);
@@ -313,6 +347,7 @@ describe('conversation orchestration', () => {
         }
         expect(deliveries()[0]).toMatchObject({ status: 'accepted' });
         expect(sent).toHaveLength(2);
+        expect(send.mock.calls[1][3].confirmUntil).toBeUndefined();
         expect(conversationActivity(db, 'parent').messages[0]?.report?.text).toBe('remote done');
         expect(conversationActivity(db, 'parent').rows[0].interrupted).toBeUndefined();
       } finally {
@@ -463,35 +498,50 @@ describe('conversation orchestration', () => {
   });
 
   it.each([
-    ['read-only', true],
-    ['workspace-write', true],
-    ['agent', true],
-    ['agent-full-access', false],
+    ['read-only', false],
+    ['workspace-write', false],
+    ['agent', false],
+    ['agent-full-access', true],
   ] as const)(
-    'checks host setup permissions for %s before provisioning',
-    async (mode, required) => {
+    'checks project script access for %s without asking for a grant',
+    async (mode, fullAccess) => {
       states.set('parent', { ...idle(), mode, active: active('human') });
-      const confirm = vi.fn(async () => true);
-      await coordinator.approve('parent', confirm, 'worktree');
-      expect(confirm).toHaveBeenCalledTimes(required ? 1 : 0);
+      const turn = await coordinator.actionTurn('parent');
+      expect(await coordinator.verifyTaskAction(turn)).toEqual({ fullAccess });
     }
   );
 
-  it('refuses a stale desktop approval when a different prompt takes over', async () => {
+  it('accepts only desktop-issued initial prompt IDs and rejects them after takeover', async () => {
     restart();
-    await expect(coordinator.approve('parent', async () => false)).rejects.toThrow('declined');
-    await expect(
-      coordinator.approve('parent', async () => {
-        coordinator.humanInput('parent', 'new');
-        return true;
-      })
-    ).rejects.toThrow('superseded');
+    const input = {
+      conversationId: 'parent',
+      providerId: 'codex',
+      cwd: '/tmp/review',
+      sessionId: null,
+      initialQueue: [{ text: 'review' }, { text: 'next' }],
+    };
+    const attached = coordinator.bindInitialPrompts(input);
+    expect(coordinator.bindInitialPrompts(input)).toEqual(attached);
+    await expect(coordinator.actionTurn('parent')).rejects.toThrow('origin');
+    const promptId = attached.initialQueue![1].promptId!;
+    states.set('parent', { ...idle(), active: active(promptId) });
+    const turn = await coordinator.actionTurn('parent');
+    expect(turn.promptId).toBe(promptId);
+    coordinator.humanInput('parent', 'new');
+    coordinator.bindInitialPrompts(input);
+    await expect(coordinator.verifyTaskAction(turn)).rejects.toThrow('origin');
+    await expect(coordinator.actionTurn('parent')).rejects.toThrow('origin');
+  });
+
+  it('still prevents task changes from plan mode', async () => {
+    states.set('parent', { ...idle(), mode: 'plan:agent-full-access', active: active('human') });
+    const turn = await coordinator.actionTurn('parent');
+    await expect(coordinator.verifyTaskAction(turn)).rejects.toThrow('non-plan');
   });
 
   it('runs scoped tools through MCP, deduplicates requests, and delivers a sibling result once', async () => {
     const { db, sqlite } = fixture;
     const scope = createScope();
-    const confirm = vi.fn(async (_detail: string) => true);
     seedRemote();
     let attached = false;
     const server = new EmdashMcpServer({
@@ -500,7 +550,6 @@ describe('conversation orchestration', () => {
       getHostAvailability: () => ({ kind: 'ready', generation: 1 }),
       getSettings: async () => ({ enabled: true, remote: true }),
       logger: { info: vi.fn(), error: vi.fn(), warn: vi.fn() } as never,
-      confirm,
     });
     const renameTask = vi.fn(async () => ({ success: true }));
     const createTask = vi.fn(
@@ -637,7 +686,6 @@ describe('conversation orchestration', () => {
       await expect(call('emdash_capabilities')).rejects.toThrow('Inactive conversation');
       attached = false;
       await expect(call('start_conversation', start)).rejects.toThrow();
-      expect(confirm).not.toHaveBeenCalled();
       await wire.client.accept({ credentialId: reg.credentialId });
       sqlite.exec("INSERT INTO projects(id,name) VALUES ('private','other');");
       expect((await call('list_projects')).projects).toHaveLength(1);
@@ -655,7 +703,12 @@ describe('conversation orchestration', () => {
       ]);
       const catalog = await call('emdash_capabilities', { projectId: 'remote' });
       expect(catalog.providerHost).toBe('remote:ssh-1');
-      expect(catalog.orchestration.requiresConfirmation).toBe(true);
+      expect(catalog.orchestration).toMatchObject({
+        requiresConfirmation: false,
+        worktreeConfirmation: 'never',
+        crossMachineConfirmation: 'never',
+        projectScripts: 'full-access-only',
+      });
       expect(catalog.providers.find((p: { id: string }) => p.id === 'codex')?.modelSource).not.toBe(
         'live'
       );
@@ -700,7 +753,6 @@ describe('conversation orchestration', () => {
       await expect(call('start_conversation', { ...start, prompt: 'different' })).rejects.toThrow(
         /Conflicting/
       );
-      expect(confirm).not.toHaveBeenCalled();
       const target = { conversationId: op.conversationId };
       expect((await call('get_conversation_status', target)).operation.promptId).toBe(op.promptId);
       complete(op);
@@ -724,16 +776,11 @@ describe('conversation orchestration', () => {
       await call('rename_task', rename);
       expect(renameTask).toHaveBeenCalledExactlyOnceWith('project', 'task', 'New name');
       const task = { clientRequestId: 'new', title: 'Top level' };
-      expect(confirm).not.toHaveBeenCalled();
-      confirm.mockResolvedValueOnce(false);
-      await expect(call('create_task', task)).rejects.toThrow('not approved');
-      expect(createTask).not.toHaveBeenCalled();
-      expect(confirm.mock.calls[0][0]).toContain('setup scripts');
-      confirm.mockClear();
       const created = await call('create_task', task);
       expect(await call('create_task', task)).toEqual(created);
       expect(createTask).toHaveBeenCalledTimes(1);
       expect(createTask.mock.calls[0][1]?.parentTaskId).toBeUndefined();
+      expect(createTask.mock.calls[0][0].workspaceConfig.git).toMatchObject({ untrusted: true });
       const isolated = await call('start_conversation', {
         ...start,
         workspace: 'new_worktree',
@@ -748,7 +795,6 @@ describe('conversation orchestration', () => {
       });
       expect(createTask.mock.calls[1][1]?.parentTaskId).toBe('task');
       expect(provisionWorkspace).toHaveBeenCalledTimes(2);
-      expect(confirm).toHaveBeenCalledTimes(2);
       const launchedTask = await call('create_task', {
         ...task,
         clientRequestId: 'task-launch',
@@ -756,9 +802,7 @@ describe('conversation orchestration', () => {
         fastMode: false,
       });
       expect(launchedTask.status).toBe('running');
-      expect(confirm.mock.calls.at(-1)?.[0]).toContain('Fast mode off');
       expect(send.mock.calls.at(-1)?.[3].fastMode).toBe(false);
-      confirm.mockClear();
       states.set('parent', idle());
       await coordinator.reconcile();
       await coordinator.reconcile();
@@ -770,15 +814,18 @@ describe('conversation orchestration', () => {
       states.set('unmapped', { ...idle(), mode: 'build', active: active('manual') });
       const unmapped = conversationScope(db, 'unmapped', 'acp');
       if (!unmapped) throw new Error('Missing caller');
-      confirm.mockResolvedValueOnce(false);
-      await expect(
-        executeAction(
-          { caller: unmapped, db, check: () => {}, confirm, signal: scope.signal },
-          { name: 'create_task', args: mutations.create_task.parse(task) }
-        )
-      ).rejects.toThrow('not approved');
-      expect(confirm).toHaveBeenCalledTimes(1);
-      expect(createTask).toHaveBeenCalledTimes(3);
+      const context = { caller: unmapped, db, check: () => {}, signal: scope.signal };
+      await executeAction(context, {
+        name: 'rename_task',
+        args: mutations.rename_task.parse(rename),
+      });
+      expect(renameTask).toHaveBeenCalledTimes(2);
+      await executeAction(context, {
+        name: 'create_task',
+        args: mutations.create_task.parse(task),
+      });
+      expect(createTask).toHaveBeenCalledTimes(4);
+      expect(createTask.mock.calls[3][0].workspaceConfig.git).toMatchObject({ untrusted: true });
     } finally {
       await wire.dispose();
       await server.dispose();
@@ -796,7 +843,7 @@ describe('conversation orchestration', () => {
     expect(op.status).toBe('running');
     const expected = send.mock.calls[0][3];
     expect(expected.providerId).toBe(provider);
-    if (orchestrationSupport(provider).confirmEachPrompt) {
+    if (orchestrationSupport(provider).promptConfirmation) {
       expect(expected.confirmUntil).toBe(now + defaultLimits.lifetimeMs);
       expect(create.mock.calls[0][0].options).toEqual({});
     } else {
@@ -823,7 +870,7 @@ describe('conversation orchestration', () => {
     ['workspace-write', 'inherit', 'session', false],
     ['read-only', 'inherit', 'ask', false],
   ] as const)(
-    'keeps the Hermes handoff guard for %s / %s when ACP reports %s',
+    'leaves inherited Full access handoffs to Hermes for %s / %s when ACP reports %s',
     async (mode, request, live, setEdits) => {
       states.set('parent', { ...idle(), mode, active: active('human') });
       const create = vi.spyOn(sessions, 'create');
@@ -837,9 +884,34 @@ describe('conversation orchestration', () => {
       expect(create.mock.calls[0][0].options).toEqual(
         setEdits ? { edit_approval_policy: 'session' } : {}
       );
-      expect(send.mock.calls[0][3].confirmUntil).toBe(now + defaultLimits.lifetimeMs);
+      expect(send.mock.calls[0][3].confirmUntil).toBe(
+        setEdits ? undefined : now + defaultLimits.lifetimeMs
+      );
     }
   );
+
+  it('keeps provider defaults on inherited Full access launches and follow-ups', async () => {
+    states.set('parent', { ...idle(), mode: 'agent-full-access', active: active('human') });
+    const create = vi.spyOn(sessions, 'create');
+    const send = vi.spyOn(sessions, 'send');
+    const request = { ...input, provider: 'opencode', mode: 'inherit' as const };
+    const op = await coordinator.request(caller, request);
+    expect(op.status).toBe('running');
+    expect(create.mock.calls[0][0].options).toEqual({});
+    expect(send.mock.calls[0][3].confirmUntil).toBeUndefined();
+    complete(op);
+    states.set(op.conversationId, { ...idle(), mode: 'build' });
+    await coordinator.reconcile();
+    const next = await coordinator.request(caller, {
+      ...request,
+      clientRequestId: 'follow-up',
+      targetId: op.conversationId,
+    });
+    expect(next.status).toBe('running');
+    expect(send.mock.calls[1][3].mode).toBe('build');
+    expect(send.mock.calls[1][3].confirmUntil).toBeUndefined();
+    expect(create).toHaveBeenCalledTimes(1);
+  });
 
   it('starts Antigravity in Auto under full access without a redundant permission handoff', async () => {
     states.set('parent', { ...idle(), mode: 'agent-full-access', active: active('human') });
@@ -857,7 +929,7 @@ describe('conversation orchestration', () => {
     expect(send.mock.calls[0][3].confirmUntil).toBeUndefined();
   });
 
-  it('requires a new confirmation when returning to an unmapped caller', async () => {
+  it('delivers results to the same unmapped caller without another handoff', async () => {
     seed('other', 'opencode');
     coordinator.humanInput('other', 'manual');
     states.set('other', { ...idle(), mode: 'build', active: active('manual') });
@@ -872,8 +944,8 @@ describe('conversation orchestration', () => {
     expect(send.mock.calls[1][3]).toMatchObject({
       providerId: 'opencode',
       mode: 'build',
-      confirmUntil: now + defaultLimits.lifetimeMs,
     });
+    expect(send.mock.calls[1][3].confirmUntil).toBeUndefined();
   });
 
   it('refuses dispatch when the caller takes over during the final target snapshot', async () => {

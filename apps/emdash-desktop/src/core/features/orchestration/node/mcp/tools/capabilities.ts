@@ -167,15 +167,16 @@ export async function buildCapabilitiesPayload(
     orchestration: {
       ...defaultLimits,
       actions: caller.runtime === 'acp',
-      requiresConfirmation: !!target,
-      confirmationPolicy: target ? 'cross-machine' : 'unverified-origin-or-permissions',
-      worktreeConfirmation: target ? 'always' : 'unless-full-access',
+      requiresConfirmation: false,
+      confirmationPolicy: 'provider-permissions',
+      worktreeConfirmation: 'never',
+      projectScripts: 'full-access-only',
       scope: targets.length
         ? 'connected-projects'
         : caller.hostRef.type === 'local'
           ? 'local-project'
           : 'remote-project',
-      crossMachineConfirmation: 'always',
+      crossMachineConfirmation: 'never',
       delivery: 'async',
     },
     hosts: [

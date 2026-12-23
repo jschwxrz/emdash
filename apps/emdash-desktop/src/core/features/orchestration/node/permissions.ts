@@ -1,4 +1,3 @@
-import { acpModeKey } from '@emdash/core/runtimes/acp/api/client';
 import { z } from 'zod';
 import { getPlugin } from '@core/features/agents/api/node/plugin-registry';
 
@@ -22,7 +21,8 @@ export function orchestrationSupport(id: string) {
       native ? !!native.modes[mode] : mode === 'approval-required'
     ),
     plan: !!native?.plan,
-    confirmEachPrompt: !native,
+    confirmEachPrompt: false,
+    ...(!native && { promptConfirmation: 'restricted-or-explicit-approval' }),
     ...(inheritedEditPolicy
       ? {
           inheritedFullAccess: {
@@ -50,26 +50,16 @@ function effective({ provider, mode }: Selection) {
   return { runtime, plan, rights: native.modes[runtime] };
 }
 
-function hasFullAccess(selection: Selection) {
+export function hasFullAccess(selection: Selection) {
   const { runtime, plan } = effective(selection);
   return !plan && runtime === 'full-access';
 }
 
-// Edit-only selectors never grant caller authority. Match the entire mode key
-// so a missing or additional selector keeps the prompt confirmation.
+// Edit-only selectors never grant caller authority.
 export function inheritedEdits(provider: string, root: Selection, caller: Selection) {
   const policy = acp(provider).inheritedEditPolicy;
   if (!policy || !hasFullAccess(root) || !hasFullAccess(caller)) return;
-  return {
-    options: { [policy.id]: policy.value },
-    mode: acpModeKey([{ id: policy.id, category: 'mode', currentValue: policy.value }]),
-  };
-}
-
-// Provisioning can execute project scripts on the host before a child even exists.
-export function needsTaskGrant(selection: Selection, action: 'worktree' | 'rename') {
-  const { runtime, rights } = effective(selection);
-  return !rights || (action === 'worktree' && runtime !== 'full-access');
+  return { [policy.id]: policy.value };
 }
 
 const rank = (mode: RuntimeMode) => orderedModes.indexOf(mode);
@@ -77,8 +67,8 @@ const files = { ask: 0, workspace: 1, any: 2 };
 const commands = { ask: 0, sandbox: 1, any: 2 };
 const reviewer = { human: 0, agent: 1, none: 2 };
 
-// An approval boundary is required when the provider has no verified mode,
-// or its least permissive mode can do more than the caller without asking.
+// Reject escalation. Return true when native controls alone cannot prove
+// containment, so dispatch can account for the caller's Full access setting.
 export function checkMode(request: Selection, ...ceilings: Selection[]) {
   const target = effective(request);
   let confirm = !target.rights;
@@ -145,7 +135,7 @@ export function creationOptions(selection: Selection): Record<string, string> {
 }
 
 export function targetAllowed(target: Selection, requested: Selection, inherit: boolean) {
-  if (!acp(target.provider).orchestration) return true; // Host confirmation, no native override.
+  if (!acp(target.provider).orchestration) return true; // Keep provider settings.
   if (target.mode === requested.mode) return true;
   if (!inherit) return false;
   const live = effective(target);

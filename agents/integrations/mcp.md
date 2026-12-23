@@ -93,8 +93,9 @@ coordinates work over the existing SSH connection. No additional port forward is
   `list_tasks` for task names, IDs and branches. Terminal agents stay in their project.
 - Pass that `projectId` to `start_conversation` with an existing `taskId` or
   `workspace: new_worktree`. A new worktree starts from the destination branch unless
-  `baseRef` is supplied. The destination runs its normal project setup scripts.
-  Cross-machine actions require desktop confirmation, including follow-ups and cancellation.
+  `baseRef` is supplied. Enabling remote orchestration permits work in both directions
+  across connected destinations, including follow-ups and cancellation. The desktop
+  checks the active turn and current host binding on each action without a dialog.
   Only the originating conversation can use its operation IDs to retrieve delegated
   results. General transcript and Git reads stay within the caller's project.
 - The workspace daemon hosts an IPv4 loopback endpoint. Its relay serves only the
@@ -126,19 +127,22 @@ actions require an accepted activation in the same live workspace.
 | `create_task` | Create an independent top-level task in a new worktree, optionally starting a conversation without a wake. |
 | `rename_task` | Set a task's visible title. The branch and filesystem path stay unchanged. |
 
-Terminal agents have read access only. Within the current project, the five actions can
-run without a separate desktop dialog for a recognized foreground ACP turn. An initial
-prompt with no verified origin still requires a desktop grant. So do task changes from a
-provider without a verified permission mapping. Creating a worktree requires confirmation
-unless the caller already has full access, since setup scripts execute on the host.
-Provider permission checks and the handoffs below apply independently. Supply a unique `clientRequestId` and reuse
-the same key and payload after a lost reply. The receipt includes resource IDs. An uncertain reservation
-requires inspection before starting a different action. Worktree creation uses the
-normal project lifecycle, including configured setup scripts. Branches stay local.
+Terminal agents have read access only. Chat agents can use all five actions without
+a desktop approval dialog. Provider permission checks and the handoffs below apply
+independently. Supply a unique `clientRequestId` and reuse the same key and payload
+after a lost reply. The receipt includes resource IDs. Inspect an uncertain reservation
+before starting a different action.
 
-- The desktop and coordinator share ACP start and send paths. Only main supplies turn
-  identities from the worker. A human grant for an initial foreground prompt binds to that
-  specific prompt and generation. A queued human prompt blocks previous authority.
+- Worktree branches stay local to the destination. Normal project lifecycle scripts
+  and Git checkout hooks can run when both the root and caller have Full access and
+  the request inherits or selects Full access outside plan mode. Restricted worktrees
+  skip these steps, including on retry. Remote restricted worktrees require protocol
+  13.7 or later. On older servers use an existing task or update the server.
+- The desktop assigns stable IDs to the initial prompts of interactive tasks across
+  attach and start. Automation queues receive no such authority. The coordinator
+  checks the worker's active prompt, turn and generation against the desktop's human
+  input or recorded child and completion operations. Unrecognized turns cannot act.
+  A queued human prompt blocks previous authority.
 - The coordinator pins the project, host, task, workspace, path and provider. It checks
   permissions at dispatch. The worker independently checks target
   generation, idle state and permission selection. A follow-up waiting for an operation
@@ -215,12 +219,10 @@ A sandboxed Codex writer inherits Accept edits because Auto can run unsandboxed 
 
 Hermes ACP exposes an edit policy separately from command approval. When both the root
 and current caller have Full Access, an inherited launch requests Hermes’ session edit
-policy (`edit_approval_policy=session`). Emdash skips the extra prompt confirmation only
-when the live selector matches. The policy covers ordinary edits outside the worktree
-as well. Hermes may still ask about sensitive paths or commands.
-The edit policy grants no additional authority to Hermes as a caller. Cross-machine
-actions still require desktop approval. Explicit approval requests, restricted callers
-and missing or ambiguous selectors keep the prompt confirmation.
+policy (`edit_approval_policy=session`). If the provider accepts it, the policy covers
+ordinary edits even outside the worktree. Otherwise Hermes retains its own settings.
+Hermes may still ask about sensitive paths or commands. The edit policy grants no
+additional authority to Hermes as a caller.
 
 An inherited selection can narrow. Explicit unsupported modes and elevations are refused.
 Compare file, command, network and reviewer permissions independently. For example, a Codex
@@ -228,13 +230,15 @@ workspace-write caller falls back to Claude's manual mode because Claude's edit 
 the same workspace boundary. Plan mode can only continue in a verified planning mode.
 Follow-ups never rewrite an existing session's settings.
 
-Providers without a verified mapping support `approval-required` through a one-time human
-decision in the target chat. The same confirmation applies when the least permissive target
-mode has rights the caller lacks. The worker withholds the prompt until approval, including
-for completion notifications. The provider then runs with its own local settings, which may
-permit broader actions. This guard authorizes a single prompt and provides no OS sandbox.
-Individual ACP permission requests still go to the human. Declining, stopping, queuing human
-input or reaching the deadline prevents the pending prompt from reaching the provider.
+An inherited launch or follow-up from a Full access root and caller can use the
+target provider's defaults without a separate prompt confirmation. For restricted
+callers or explicit `approval-required` requests, an unmapped provider or a minimum
+mode with broader rights needs a one-time decision in the target chat. The worker
+withholds the prompt until approval. This decision covers one prompt and provides
+no OS sandbox. Individual provider permission requests still go to the human.
+Declining, stopping, queuing human input or reaching the deadline prevents the
+pending prompt from reaching the provider. Completion notifications go back to
+the same caller at its original generation and mode without a second handoff.
 
 To add native mappings, declare `behavior.acp.orchestration` in the provider plugin and test
 the actual adapter selections against the provider's session configuration. Keep native values
