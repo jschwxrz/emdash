@@ -16,6 +16,7 @@ it('updates a single delegation row and keeps the model result out of the conver
   document.body.append(host);
   const onOpenConversation = vi.fn();
   const onStopConversation = vi.fn();
+  const onPinConversationTask = vi.fn();
   const view = createChatView({
     context,
     state,
@@ -28,6 +29,7 @@ it('updates a single delegation row and keeps the model result out of the conver
           ? 'data:image/svg+xml,%3Csvg xmlns="http://www.w3.org/2000/svg"/%3E'
           : undefined,
       onStopConversation,
+      onPinConversationTask,
       classifyLink: (href) =>
         href === 'emdash-conversation://open/child'
           ? { kind: 'conversation', conversationId: 'child' }
@@ -146,6 +148,59 @@ it('updates a single delegation row and keeps the model result out of the conver
     expect(link.hasAttribute('href')).toBe(false);
     link.click();
     expect(onOpenConversation).toHaveBeenCalledTimes(2);
+    const task = {
+      id: 'task',
+      projectId: 'project',
+      name: 'Isolated review',
+      branch: 'review-branch',
+      worktree: true,
+      pinned: false,
+    };
+    const isolated = { ...record, task, status: 'running', finishedAt: null } as const;
+    state.setConversationActivity({
+      rows: [{ ...isolated, approval: 'Run tests' }],
+      messages,
+    });
+    await paint();
+    expect(row().textContent).toContain('Needs approval');
+    expect(row().textContent).toContain('Codex · Isolated review · review-branch · Run tests');
+    const pin = () =>
+      row().querySelector<HTMLButtonElement>('[aria-label="Pin task Isolated review"]')!;
+    pin().click();
+    expect(onPinConversationTask).toHaveBeenCalledExactlyOnceWith('child', 'task', true);
+    const previousStop = row().querySelector<HTMLButtonElement>('[aria-label="Stop Review"]')!;
+    state.setConversationActivity({
+      rows: [
+        { ...isolated, status: 'superseded', finishedAt: 12000, task: { ...task, pinned: true } },
+      ],
+      messages,
+    });
+    await paint();
+    expect(row().textContent).toContain('Taken over');
+    expect(row().textContent).toContain('Worktree · Isolated review · review-branch');
+    expect(row().querySelector('[aria-label="Stop Review"]')).toBeNull();
+    expect(pin().getAttribute('aria-pressed')).toBe('true');
+    pin().click();
+    expect(onPinConversationTask).toHaveBeenLastCalledWith('child', 'task', false);
+    state.setConversationActivity({ rows: [{ ...isolated, operationId: 'next' }], messages });
+    await paint();
+    previousStop.click();
+    expect(onStopConversation).toHaveBeenCalledTimes(1);
+    row().querySelector<HTMLButtonElement>('[aria-label="Stop Review"]')!.click();
+    expect(onStopConversation).toHaveBeenLastCalledWith('next');
+    state.setConversationActivity({ rows: [{ ...isolated, interrupted: true }], messages });
+    await paint();
+    expect(row().textContent).toContain('Connection interrupted');
+    expect(row().querySelector('[aria-label="Stop Review"]')).toBeNull();
+    const finished = { ...record, status: 'completed', finishedAt: 25000 } as const;
+    state.setConversationActivity({ rows: [{ ...finished, deliveryUnknown: true }], messages: [] });
+    await paint();
+    expect(row().textContent).toContain('Delivery uncertain');
+    expect(host.querySelector('[data-agent-message]')).toBeNull();
+    state.setConversationActivity({ rows: [{ ...finished, available: false }], messages });
+    await paint();
+    expect(row().textContent).toContain('Unavailable');
+    expect(row().querySelector('button')!.disabled).toBe(true);
     state.setConversationActivity({
       rows: [{ ...record, status: 'completed', finishedAt: 25000 }],
       messages,

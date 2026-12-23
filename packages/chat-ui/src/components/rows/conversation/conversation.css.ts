@@ -6,7 +6,7 @@ export const row = style({
   alignItems: 'center',
   minWidth: 0,
 });
-export const stop = style({
+const action = style({
   display: 'grid',
   placeItems: 'center',
   border: 0,
@@ -21,7 +21,12 @@ export const stop = style({
   selectors: {
     [`${row}:hover &, ${row}:focus-within &`]: { opacity: 1 },
     '&:focus-visible': { outline: '2px solid ' + vars.link },
-    '&:hover': { color: vars.fgError, background: vars.bg1 },
+    '&:hover': { background: vars.bg1 },
   },
   '@media': { '(hover: none)': { opacity: 1 } },
 });
+export const stop = style([action, { selectors: { '&:hover': { color: vars.fgError } } }]);
+export const pin = style([
+  action,
+  { selectors: { '&[aria-pressed=true], &:hover': { opacity: 1, color: vars.fgBody } } },
+]);

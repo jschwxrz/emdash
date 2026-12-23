@@ -561,7 +561,14 @@ export function ChatRoot(props: ChatRootProps) {
         committedUnitsArr.length > 0
           ? committedUnitsArr[committedUnitsArr.length - 1].kind
           : undefined;
-      const newUnits = flattenTier(tail, ctx, SEGMENTERS, UNIT_REGISTRY, prevKind);
+      const newUnits = flattenTier(
+        tail,
+        ctx,
+        SEGMENTERS,
+        UNIT_REGISTRY,
+        prevKind,
+        committedIndexById
+      );
       const base = committedUnitsArr.length;
       for (let j = 0; j < newUnits.length; j++) {
         const u = newUnits[j];
@@ -617,7 +624,14 @@ export function ChatRoot(props: ChatRootProps) {
   const activeUnits = createMemo(() => {
     committedUnitsVersion();
     const prevKind = committedUnitsArr.at(-1)?.kind;
-    return flattenTier(activeTierTurns(), segmentCtx(true), SEGMENTERS, UNIT_REGISTRY, prevKind);
+    return flattenTier(
+      activeTierTurns(),
+      segmentCtx(true),
+      SEGMENTERS,
+      UNIT_REGISTRY,
+      prevKind,
+      committedIndexById
+    );
   });
 
   const units = createMemo<UnitsView>(() => {

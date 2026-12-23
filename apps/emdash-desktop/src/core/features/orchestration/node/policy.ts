@@ -74,6 +74,7 @@ export type Snapshot = {
   queued: string[];
   // A blocked turn can still be observed or cancelled but cannot issue work.
   pendingApproval?: boolean;
+  approvalTitle?: string;
   blocked: boolean;
 };
 export type Completion = {

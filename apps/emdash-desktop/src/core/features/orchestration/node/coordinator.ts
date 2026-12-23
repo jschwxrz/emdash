@@ -9,7 +9,7 @@ import {
   orchestrationDeliveries as deliveries,
   orchestrationInbox as inbox,
 } from '@core/services/app-db/node/schema';
-import { activityChanges, resolveConversation } from './activity';
+import { activityChanges, clearAttention, resolveConversation, updateAttention } from './activity';
 import { conversationScope } from './conversation-scope';
 import { completionBatch } from './delivery';
 import {
@@ -83,6 +83,7 @@ export class OrchestrationCoordinator {
     this.humans.clear();
     this.waiting.clear();
     this.provisioning.clear();
+    clearAttention(this.db);
   }
 
   assertHost(id: string, host: HostRef) {
@@ -267,6 +268,7 @@ export class OrchestrationCoordinator {
         .set({ status: 'superseded', finishedAt: this.now(), notify: false })
         .where(and(eq(watches.targetId, conversationId), isNull(watches.finishedAt)))
         .returning({
+          id: watches.id,
           promptId: watches.promptId,
           generation: watches.targetGeneration,
           callerId: watches.callerId,
@@ -289,7 +291,11 @@ export class OrchestrationCoordinator {
         .all();
       return [...incoming, ...stale];
     });
-    for (const row of remove) if ('callerId' in row) activityChanges(this.db).poke(row.callerId);
+    for (const row of remove)
+      if ('callerId' in row) {
+        updateAttention(this.db, row);
+        activityChanges(this.db).poke(row.callerId);
+      }
     if (remove.length)
       void this.sessions
         .snapshot(conversationId)
@@ -709,6 +715,7 @@ export class OrchestrationCoordinator {
     transcriptTurnId = w.transcriptTurnId
   ) {
     // A terminal notifying watch without a delivery id is the durable outbox.
+    updateAttention(this.db, w);
     this.db
       .update(watches)
       .set({ status, result, transcriptTurnId, finishedAt: this.now() })
@@ -723,6 +730,7 @@ export class OrchestrationCoordinator {
     if (!w.targetGeneration || root.deadline <= this.now()) return this.finish(w, 'unknown');
     this.target(w, root);
     const state = await this.sessions.snapshot(w.targetId);
+    if (this.disposed || this.watch(w.id).finishedAt !== null) return;
     if (!state || state.generation !== w.targetGeneration) return this.finish(w, 'unknown');
     if (state.active?.promptId === w.promptId) {
       if (
@@ -730,6 +738,17 @@ export class OrchestrationCoordinator {
         (w.transcriptTurnId && state.active.transcriptTurnId !== w.transcriptTurnId)
       )
         return this.finish(w, 'unknown');
+      updateAttention(
+        this.db,
+        w,
+        state.pendingApproval
+          ? {
+              approval:
+                state.approvalTitle?.replace(/\s+/g, ' ').trim().slice(0, 180) ||
+                'Review requested action',
+            }
+          : undefined
+      );
       if (w.status === 'running') return;
       this.accept(w.promptId);
       this.db
@@ -745,6 +764,7 @@ export class OrchestrationCoordinator {
       return;
     }
     if (!w.targetTurnId && state.queued.includes(w.promptId)) {
+      updateAttention(this.db, w);
       if (w.status === 'queued') return;
       this.accept(w.promptId);
       this.db
@@ -915,7 +935,7 @@ export class OrchestrationCoordinator {
       .set({ status })
       .where(and(eq(deliveries.id, d.id), eq(deliveries.status, 'pending')))
       .run();
-    if (status === 'accepted') activityChanges(this.db).poke(d.conversationId);
+    activityChanges(this.db).poke(d.conversationId);
   }
 
   private async deliver(d: Delivery) {
@@ -1033,6 +1053,8 @@ export class OrchestrationCoordinator {
       } catch (error) {
         this.report(error);
         if (this.now() >= this.root(w.rootId).deadline) this.finish(w, 'unknown');
+        else if (!this.disposed && this.watch(w.id).finishedAt === null)
+          updateAttention(this.db, w, { interrupted: true });
       }
     }
     for (const w of this.outstanding()) {
