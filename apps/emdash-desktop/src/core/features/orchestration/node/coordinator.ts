@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { formatHostRef, hostRefEquals, type HostRef } from '@emdash/core/primitives/host/api';
-import type { ExpectedIdle } from '@emdash/core/runtimes/acp/api/client';
+import type { AcpStartInputWire, ExpectedIdle } from '@emdash/core/runtimes/acp/api/client';
 import { and, eq, isNotNull, isNull, or } from 'drizzle-orm';
 import type { AppDb } from '@core/services/app-db/node/db';
 import {
@@ -53,7 +53,8 @@ function sameTurn(state: Snapshot | null, turn: Turn) {
 // This is an in-process service. The renderer and MCP clients cannot assert
 // turn identities, supply a root, choose a budget, or submit permission replies.
 export class OrchestrationCoordinator {
-  private readonly humans = new Map<string, string>();
+  // Initial prompts share the desktop's queue until a direct submission supersedes it.
+  private readonly humans = new Map<string, string | readonly string[]>();
   // One follow-up may wait behind the caller's own operation. Persist its
   // identity but never blindly replay a prompt after a desktop restart.
   private readonly waiting = new Map<
@@ -120,6 +121,21 @@ export class OrchestrationCoordinator {
         : root,
       w.provider
     );
+  }
+
+  // The worker can materialize from either attach or start. Give both the
+  // same IDs, independent of the prompt text and any provider replay.
+  bindInitialPrompts(input: AcpStartInputWire): AcpStartInputWire {
+    const { conversationId, initialQueue } = input;
+    if (!initialQueue?.length) return input;
+    const known = this.humans.get(conversationId);
+    if (typeof known === 'string') return input;
+    const ids = initialQueue.map((_, index) => known?.[index] ?? randomUUID());
+    this.humans.set(conversationId, ids);
+    return {
+      ...input,
+      initialQueue: initialQueue.map((prompt, index) => ({ ...prompt, promptId: ids[index] })),
+    };
   }
 
   async approve(
@@ -360,7 +376,9 @@ export class OrchestrationCoordinator {
       parentId = member.parentId;
       rootId = wake.rootId;
     } else {
-      if (this.humans.get(conversationId) !== promptId) throw new Error('Unverified prompt origin');
+      const human = this.humans.get(conversationId);
+      if (!(typeof human === 'string' ? human === promptId : human?.includes(promptId)))
+        throw new Error('Unverified prompt origin');
       rootId = promptId;
       this.db
         .insert(roots)

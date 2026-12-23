@@ -50,6 +50,7 @@ type ConversationRouteTarget = Readonly<{
   projectId: string;
   taskId: string;
   conversationType: 'pty' | 'acp';
+  taskType?: string;
   providerId: string | null;
   sessionId: string | null;
   workspaceId?: string;
@@ -142,8 +143,16 @@ export function createConversationBackend(options: CreateConversationsWireContro
     workspaceIdentity: options.workspaceIdentity,
   });
   const target = (conversationId: string) => resolveRoute(conversationId);
-  const attachTarget = (conversationId: string) => resolveAttachTarget(conversationId);
-  const startTarget = (conversationId: string) => resolveStartTarget(conversationId);
+  // Automation runs own their initial queue. Only bind desktop task prompts.
+  function bindInitialPrompts(target: ConversationRuntimeTarget) {
+    if (!coordinator || target.taskType !== 'task' || !target.acpInput?.initialQueue?.length)
+      return target;
+    return { ...target, acpInput: coordinator.bindInitialPrompts(target.acpInput) };
+  }
+  const attachTarget = (conversationId: string) =>
+    resolveAttachTarget(conversationId).then(bindInitialPrompts);
+  const startTarget = (conversationId: string) =>
+    resolveStartTarget(conversationId).then(bindInitialPrompts);
   const run = <T, E>(
     conversationId: string,
     work: (
@@ -633,6 +642,7 @@ async function resolveConversationRouteTarget(
       config: conversations.config,
       type: conversations.type,
       workspaceId: tasks.workspaceId,
+      taskType: tasks.type,
     })
     .from(conversations)
     .leftJoin(
@@ -653,6 +663,7 @@ async function resolveConversationRouteTarget(
     projectId: row.projectId,
     taskId: row.taskId,
     conversationType: row.type === 'acp' ? 'acp' : 'pty',
+    taskType: row.taskType ?? undefined,
     providerId: row.providerId,
     sessionId: row.sessionId,
     workspaceId: row.workspaceId ?? undefined,

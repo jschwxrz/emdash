@@ -1049,6 +1049,25 @@ describe('AcpRuntime session manager', () => {
     expect(h.agent.closeSession).toHaveBeenCalledWith({ sessionId: 'session-1' });
     expectNoSessionResidue(input.conversationId, leakContainers(rt));
   });
+  it('joins a delegated launch when the chat attaches before the provider assigns an ID', async () => {
+    const starting = deferred<{ sessionId: string }>();
+    const h = makeAcpHarness();
+    h.agent.newSession.mockImplementationOnce(async () => starting.promise);
+    const rt = new AcpRuntime(h.deps);
+    const input = makeStartInput({ conversationId: 'conv-open-starting' });
+    const launch = rt.startSession(input, 'resume');
+    await vi.waitFor(() => expect(h.agent.newSession).toHaveBeenCalledTimes(1));
+    expect(await rt.attachSession(input)).toMatchObject({
+      success: true,
+      data: { sessionId: null },
+    });
+    const open = rt.startSession(input, 'resume');
+    starting.resolve({ sessionId: 'child' });
+    const started = { success: true, data: { sessionId: 'child' } };
+    await expect(Promise.all([launch, open])).resolves.toMatchObject([started, started]);
+    expect(h.agent.newSession).toHaveBeenCalledTimes(1);
+    await rt.terminateSession(input.conversationId);
+  });
   it('kills a conversation while a new session is still starting', async () => {
     const starting = deferred<{
       sessionId: string;
@@ -1079,6 +1098,29 @@ describe('AcpRuntime session manager', () => {
     expect(h.agent.closeSession).toHaveBeenCalledWith({ sessionId: 'old' });
     expectNoSessionResidue(input.conversationId, leakContainers(rt));
   });
+  it('retains the desktop prompt id when the initial queue starts after attach', async () => {
+    const h = makeAcpHarness();
+    const rt = new AcpRuntime(h.deps);
+    const promptId = crypto.randomUUID();
+    const input = makeStartInput({
+      conversationId: 'initial-identity',
+      initialQueue: [{ text: 'review', promptId }],
+    });
+    const turn = deferred<{ stopReason: 'end_turn' }>();
+    h.agent.prompt.mockImplementationOnce(() => turn.promise);
+    try {
+      await rt.attachSession(input);
+      await rt.startSession(input, 'resume');
+      await vi.waitFor(() => expect(h.agent.prompt).toHaveBeenCalledOnce());
+      expect(rt.getSessionState(input.conversationId).transcript?.activeTurn?.items).toContainEqual(
+        expect.objectContaining({ role: 'user', promptId })
+      );
+    } finally {
+      turn.resolve({ stopReason: 'end_turn' });
+      await rt.dispose();
+    }
+  });
+
   it('runs initialQueue only on the first materialization despite repeated start input', async () => {
     const h = makeAcpHarness({ lifecycle: { connectionIdleTtlMs: 0 } });
     const rt = new AcpRuntime(h.deps);
