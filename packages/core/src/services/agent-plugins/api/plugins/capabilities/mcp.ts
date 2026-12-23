@@ -21,6 +21,11 @@ export const mcpCapability = definePluginCapability<IMcpBehavior>()(
       kind: z.literal('supported'),
       scope: z.enum(['global']),
       supportedTransports: z.array(z.enum(['stdio', 'http'])),
+      /**
+       * The agent loads the synced config file itself and applies its own review and disable
+       * rules. Forwarding those saved servers in ACP `mcpServers` would skip the checks.
+       */
+      agentLoadsConfig: z.boolean().optional(),
     }),
     z.object({
       kind: z.literal('none'),

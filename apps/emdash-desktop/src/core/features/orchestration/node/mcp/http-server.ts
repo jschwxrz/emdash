@@ -33,10 +33,10 @@ export type EmdashMcpServerDeps = Readonly<{
   appVersion: string;
   stdioBridge?: string;
   getSettings: () => Promise<EmdashMcpSettings>;
+  supportsRestrictedWorktree?: (connectionId: string) => boolean;
   getHostAvailability?: (host: HostRef) => HostAvailabilityState;
   getDependencySnapshot?: (host: HostRef) => Promise<HostDependencySnapshot | undefined>;
   registry?: McpSessionRegistry;
-  confirm?: (detail: string, signal: AbortSignal) => Promise<boolean>;
 }>;
 
 /**
@@ -346,8 +346,8 @@ export class EmdashMcpServer {
       canTarget,
       db: this.deps.db,
       caller: scope,
+      supportsRestrictedWorktree: this.deps.supportsRestrictedWorktree,
       signal: request.signal,
-      confirm: (detail) => this.deps.confirm?.(detail, request.signal) ?? Promise.resolve(false),
       check,
     });
 

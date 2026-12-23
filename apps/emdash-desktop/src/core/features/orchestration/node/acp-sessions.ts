@@ -86,6 +86,7 @@ export function acpSessions(
         active: bound,
         queued: state.queuedPrompts.map((p) => p.id),
         pendingApproval: state.pendingPermissions.length > 0,
+        approvalTitle: state.pendingPermissions[0]?.toolCall.title,
         blocked: !!(
           state.suspended ||
           state.agentTurnActive ||

@@ -47,7 +47,7 @@ export const BuiltInEmdashMcpSection: React.FC<BuiltInEmdashMcpSectionProps> = (
               </span>
             </span>
           }
-          description="Let new Chat sessions and supported Terminal agents read tasks, Chat history and Git changes in this project. Chat agents can start conversations and manage tasks in this project without asking each time. New worktrees may run setup scripts. Turning this off revokes access immediately."
+          description="Let new Chat sessions and supported Terminal agents read tasks, Chat history and Git changes in this project. Chat agents can start conversations and manage tasks in this project without asking each time. With Full access, new worktrees may run setup scripts. Turning this off revokes access immediately."
           control={
             <Switch
               aria-label="Enable built-in Emdash MCP server"
@@ -61,7 +61,7 @@ export const BuiltInEmdashMcpSection: React.FC<BuiltInEmdashMcpSectionProps> = (
         />
         <SettingsRow
           label="Remote orchestration"
-          description="Enable Emdash MCP for new agents on connected SSH machines. Chat agents can see project names, task names and branches on other connected machines, including this computer. Emdash asks before sending work across machines. Requires an updated workspace server."
+          description="Enable Emdash MCP for new agents on connected SSH machines. Chat agents can see project and task names and branches, and send work between connected machines, including this computer, without asking each time. With Full access, new worktrees may run setup scripts on the destination. Requires an updated workspace server."
           control={
             <Switch
               aria-label="Enable remote orchestration"

@@ -107,6 +107,11 @@ export type ChatCommands = {
 
   onOpenConversation?: (conversationId: string) => void | Promise<void>;
   onStopConversation?: (operationId: string) => Promise<void>;
+  onPinConversationTask?: (
+    conversationId: string,
+    taskId: string,
+    pinned: boolean
+  ) => Promise<void>;
   /** Image source for the agent icon shown on subagent rows. */
   subagentIcon?: (providerId?: string) => string | undefined;
 };

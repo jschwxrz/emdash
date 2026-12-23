@@ -102,7 +102,13 @@ export class SessionMaterializer {
 
     const connection = acquired.value;
     const configured = await this.resolveSessionMcpServers(input);
-    const mcpServers = registrationsToAcpMcpServers(configured ?? [], connection.mcpCapabilities);
+    // Agents loading their own config apply review and disable rules there.
+    // Still check those names before adding the opt-in, session-only server.
+    const mcp = this.deps.agentHost.get(input.providerId)?.capabilities.mcp;
+    const mcpServers =
+      mcp?.kind === 'supported' && mcp.agentLoadsConfig
+        ? []
+        : registrationsToAcpMcpServers(configured ?? [], connection.mcpCapabilities);
     const collision = configured?.some((server) => server.name === 'emdash');
     if (collision) this.deps.logger.debug('Preserving configured emdash MCP registration');
     const mcpCredentialId =

@@ -9,6 +9,7 @@ import type {
   TranscriptTurn,
 } from '@/model';
 import { applyTurnEvent } from '@/stories/_harness/turn-reducer';
+import { indexConversationActivity } from './conversation-activity';
 import { collectUserTurnUnits, flattenTier, makeUnitsView } from './flatten';
 import { createTranscript } from './transcript';
 
@@ -74,6 +75,50 @@ const segCtx = {
   pendingToolCallIds: () => new Set<string>(),
   terminalOutput: () => null,
 } as unknown as SegmentCtx;
+
+it('keeps one delegation card when a launch request is replayed across turns', () => {
+  const conversationActivity = indexConversationActivity({
+    rows: [
+      {
+        conversationId: 'child',
+        operationId: 'op',
+        callerPromptId: 'prompt',
+        clientRequestId: 'key',
+        providerId: 'codex',
+        provider: 'Codex',
+        title: 'Review',
+        status: 'completed',
+        createdAt: 1000,
+        finishedAt: 2000,
+        available: true,
+      },
+    ],
+    messages: [],
+  });
+  const call = {
+    kind: 'execute-tool-call',
+    id: 'call',
+    seq: 1,
+    title: 'mcp.emdash.start_conversation',
+    clientRequestId: 'key',
+    toolCallId: 'tool',
+    status: 'done',
+  } as const;
+  const turns = [
+    turn('old', 0, call),
+    turn('new', 1, userMsg('retry'), { ...call, id: 'retry-call' }),
+  ];
+  const ctx = { ...segCtx, conversationActivity };
+  const segmenters = { ...STUB_SEGMENTERS, conversation: passthrough('conversation') };
+  expect(flattenTier(turns, ctx, segmenters).map((u) => u.itemId)).toEqual([
+    'retry',
+    'conversation:child',
+  ]);
+  const committed = new Map([['conversation:child', 1]]);
+  expect(
+    flattenTier(turns, ctx, segmenters, undefined, 'conversation', committed).map((u) => u.itemId)
+  ).toEqual(['retry']);
+});
 
 type StubUnitDefs = Record<string, Pick<UnitDef<unknown, Record<string, number>>, 'margin'>>;
 

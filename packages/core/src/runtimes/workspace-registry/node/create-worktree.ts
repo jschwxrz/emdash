@@ -21,6 +21,7 @@ export type CreateWorktreeExecution = {
   baseRef: string | null;
   /** Structured branch setup (spec: pr-workspace-model provisioning). */
   gitSetup?: WorkspaceGitSetup;
+  untrusted?: boolean;
   /** Overlay feeder: called as each stage begins. */
   onStage: (stage: string) => void;
 };
@@ -47,10 +48,18 @@ export async function executeCreateWorktree(
   execution: CreateWorktreeExecution
 ): Promise<CreateWorktreeExecutionResult> {
   // Creation-tier budget slots: starts immediately even under saturated probe load.
-  const exec = execution.git.exec(execution.repositoryPath, {
+  const git = execution.git.exec(execution.repositoryPath, {
     tier: 'creation',
     repository: execution.repositoryPath,
   });
+  // The untrusted flag also suppresses lifecycle scripts on activation.
+  // Limit this Git override to the creation pipeline, including rollback.
+  const exec: BoundExec = execution.untrusted
+    ? {
+        ...git,
+        exec: (args, options) => git.exec(['-c', 'core.hooksPath=/dev/null', ...args], options),
+      }
+    : git;
   let existing = false;
   let createdWorktree = false;
   let createdBranch = false;

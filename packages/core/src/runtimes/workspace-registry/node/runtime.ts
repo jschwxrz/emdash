@@ -822,6 +822,7 @@ export class WorkspaceRegistryRuntime {
         branch: input.branch,
         baseRef: input.baseRef ?? null,
         gitSetup: input.gitSetup,
+        untrusted: input.untrusted,
         onStage: (stage) => {
           stageStarts.push({ stage, at: Date.now() });
           this.updateOverlay(input.workspaceId, (overlay) => ({

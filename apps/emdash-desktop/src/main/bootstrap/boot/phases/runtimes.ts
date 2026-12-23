@@ -1,7 +1,7 @@
 import { join } from 'node:path';
 import { snapshot } from '@emdash/wire/state';
 import { sql } from 'drizzle-orm';
-import { app, dialog } from 'electron';
+import { app } from 'electron';
 import {
   conversationRegistryTable as conversations,
   liveConversations,
@@ -29,32 +29,13 @@ export async function bootRuntimes(
   const scope = appScope.child('runtimes');
   let workers: DesktopWorkersHandle | undefined;
   try {
-    let confirming = false;
     const mcp: EmdashMcpServer = new EmdashMcpServer({
-      async confirm(detail, signal) {
-        if (confirming) return false;
-        confirming = true;
-        try {
-          const answer = await dialog.showMessageBox({
-            signal,
-            type: 'question',
-            message: 'Allow this agent action in Emdash?',
-            detail,
-            buttons: ['Decline', 'Allow once'],
-            defaultId: 0,
-            cancelId: 0,
-            noLink: true,
-          });
-          return answer.response === 1;
-        } finally {
-          confirming = false;
-        }
-      },
       db: database.db,
       logger: log,
       appVersion: app.getVersion(),
       stdioBridge: join(app.getAppPath(), 'out', 'main', 'mcp-stdio.js'),
       getSettings: () => database.appSettings.get('emdashMcp'),
+      supportsRestrictedWorktree: (id) => remoteMcp.isBound(id, 7),
       getHostAvailability: (host) =>
         host.type === 'remote'
           ? remoteMcp.isBound(host.id)

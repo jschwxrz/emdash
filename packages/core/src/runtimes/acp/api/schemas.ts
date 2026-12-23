@@ -12,7 +12,8 @@ export const acpStartInputSchema = z.object({
   cwd: z.string(),
   sessionId: z.string().nullable(),
   options: providerOptionValuesSchema.optional(),
-  initialQueue: z.array(promptInputSchema).optional(),
+  // The desktop can correlate its initial prompts with the foreground turn.
+  initialQueue: z.array(promptInputSchema.extend({ promptId: z.uuid().optional() })).optional(),
   env: z.record(z.string(), z.string()).optional(),
 });
 export type AcpStartInputWire = z.infer<typeof acpStartInputSchema>;

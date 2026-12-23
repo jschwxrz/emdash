@@ -114,84 +114,103 @@ it('gates guarded queue operations on the negotiated physical channel; Stop stil
   }
 });
 
-it('fails closed for untrusted worktrees on 13.5 and strips the marker for trusted worktrees', async () => {
-  const scope = createScope();
-  const requests: unknown[] = [];
-  const contract = defineContract({
-    initialize: workspaceWireContract.initialize,
-    workspaceRegistry: defineContract({
-      createWorktree: workspaceWireContract.workspaceRegistry.createWorktree,
-    }),
-  });
-  const connection = new HostRuntimeConnection({
-    scope,
-    clock: systemClock,
-    openTimeoutMs: 2000,
-    initializeTimeoutMs: 2000,
-    healthTimeoutMs: 2000,
-    onDisconnect() {},
-    onRequestTimeout() {},
-    open: async () => {
-      const { left, right } = memoryTransportPair();
-      scope.add(
-        right.onMessage((message) => {
-          if (message.kind === 'call' && message.path === 'workspaceRegistry.createWorktree')
-            requests.push(message.input);
-        })
-      );
-      scope.add(
-        serve(
-          right,
-          createController(contract, {
-            initialize: ({ protocolVersion }) => {
-              const result = negotiateProtocol(protocolVersion, '13.5.0');
-              if (!result.compatible) throw new Error('incompatible major');
-              return ok({
-                ...result,
-                protocolVersion: '13.5.0',
-                server: { appVersion: 'test', daemonId: 'test', startedAt: 0 },
-              });
-            },
-            workspaceRegistry: {
-              createWorktree: () =>
-                err({ type: 'repository-not-found' as const, repositoryId: 'repo' }),
-            },
-          })
-        )
-      );
-      return left;
-    },
-  });
-  try {
-    await connection.establish(
-      { kind: 'ssh', sshConnectionId: 'test', socketPath: '/test' },
-      scope.signal
-    );
-    const input = {
-      workspaceId: 'w',
-      repositoryId: 'repo',
-      branch: 'feature',
-      baseRef: 'main',
-      path: '/tmp/w',
-      preservePatterns: [],
-      untrusted: true,
-    };
-    await expect(connection.client.workspaceRegistry.createWorktree(input)).rejects.toMatchObject({
-      code: 'CONTRACT_MISMATCH',
-      delivery: 'not-sent',
+it.each(['13.5.0', '13.6.0', '13.7.0'])(
+  'only sends restricted worktrees to compatible servers (%s)',
+  async (version) => {
+    const scope = createScope();
+    const requests: unknown[] = [];
+    const contract = defineContract({
+      initialize: workspaceWireContract.initialize,
+      workspaceRegistry: defineContract({
+        createWorktree: workspaceWireContract.workspaceRegistry.createWorktree,
+      }),
     });
-    expect(requests).toEqual([]);
+    const connection = new HostRuntimeConnection({
+      scope,
+      clock: systemClock,
+      openTimeoutMs: 2000,
+      initializeTimeoutMs: 2000,
+      healthTimeoutMs: 2000,
+      onDisconnect() {},
+      onRequestTimeout() {},
+      open: async () => {
+        const { left, right } = memoryTransportPair();
+        scope.add(
+          right.onMessage((message) => {
+            if (message.kind === 'call' && message.path === 'workspaceRegistry.createWorktree')
+              requests.push(message.input);
+          })
+        );
+        scope.add(
+          serve(
+            right,
+            createController(contract, {
+              initialize: ({ protocolVersion }) => {
+                const result = negotiateProtocol(protocolVersion, version);
+                if (!result.compatible) throw new Error('incompatible major');
+                return ok({
+                  ...result,
+                  protocolVersion: version,
+                  server: { appVersion: 'test', daemonId: 'test', startedAt: 0 },
+                });
+              },
+              workspaceRegistry: {
+                createWorktree: () =>
+                  err({ type: 'repository-not-found' as const, repositoryId: 'repo' }),
+              },
+            })
+          )
+        );
+        return left;
+      },
+    });
+    try {
+      await connection.establish(
+        { kind: 'ssh', sshConnectionId: 'test', socketPath: '/test' },
+        scope.signal
+      );
+      const input = {
+        workspaceId: 'w',
+        repositoryId: 'repo',
+        branch: 'feature',
+        baseRef: 'main',
+        path: '/tmp/w',
+        preservePatterns: [],
+        untrusted: true,
+      };
+      if (version === '13.7.0') {
+        await connection.client.workspaceRegistry.createWorktree(input);
+        expect(requests).toEqual([input]);
+        return;
+      }
+      await expect(connection.client.workspaceRegistry.createWorktree(input)).rejects.toMatchObject(
+        {
+          code: 'CONTRACT_MISMATCH',
+          delivery: 'not-sent',
+        }
+      );
+      expect(requests).toEqual([]);
+      if (version === '13.6.0') {
+        const fork = {
+          ...input,
+          gitSetup: { fetchBranch: { remote: 'origin', sourceRef: 'refs/pull/42/head' } },
+        };
+        await connection.client.workspaceRegistry.createWorktree(fork);
+        expect(requests).toEqual([fork]);
+        return;
+      }
 
-    await expect(
-      connection.client.workspaceRegistry.createWorktree({ ...input, untrusted: false })
-    ).resolves.toMatchObject({ success: false });
-    expect(requests).toEqual(
-      [{ ...input, untrusted: false }].map(({ untrusted: _untrusted, ...rest }) => rest)
-    );
-  } finally {
-    await scope.dispose();
+      await expect(
+        connection.client.workspaceRegistry.createWorktree({ ...input, untrusted: false })
+      ).resolves.toMatchObject({ success: false });
+      expect(requests).toEqual(
+        [{ ...input, untrusted: false }].map(({ untrusted: _untrusted, ...rest }) => rest)
+      );
+    } finally {
+      await scope.dispose();
+    }
   }
-});
+);
 
 it('sends the exact legacy rename on earlier channels and restores attribution after reconnect', async () => {
   const scope = createScope();

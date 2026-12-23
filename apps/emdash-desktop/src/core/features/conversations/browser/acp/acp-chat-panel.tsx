@@ -813,6 +813,24 @@ export const AcpChatPanel = observer(function AcpChatPanel() {
       onOpenFile: fileCommands?.onOpenFile,
       onOpenConversation: (targetId) =>
         store ? openLinkedConversation(store.conversationId, targetId) : undefined,
+      onPinConversationTask: async (targetId, taskId, pinned) => {
+        if (!store) return;
+        try {
+          const client = await getOrchestrationClient();
+          const target = await client.resolve({ conversationId: store.conversationId, targetId });
+          const task =
+            target?.taskId === taskId && target.conversationId === targetId
+              ? getTaskStore(target.projectId, taskId)
+              : undefined;
+          if (!task || task.state === 'unregistered') {
+            toast.error('This task is unavailable');
+            return;
+          }
+          await task.setPinned(pinned);
+        } catch {
+          toast.error(pinned ? 'Could not pin the task' : 'Could not unpin the task');
+        }
+      },
       onStopConversation: async (operationId) => {
         if (!store) return;
         try {

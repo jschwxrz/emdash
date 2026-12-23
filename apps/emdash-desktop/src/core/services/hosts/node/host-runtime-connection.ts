@@ -90,17 +90,24 @@ export class HostRuntimeConnection {
         const peer = this.currentHandshake;
         if (
           peer &&
-          peer.agreedMinor < 6 &&
+          peer.agreedMinor < 7 &&
           path === 'workspaceRegistry.createWorktree' &&
           input &&
           typeof input === 'object' &&
           'untrusted' in input
         ) {
+          // 13.6 supports fork PRs. Restricted branch checkouts additionally
+          // need 13.7 to suppress Git hooks, including on a replay after reconnect.
+          if (
+            peer.agreedMinor === 6 &&
+            (input.untrusted !== true || ('gitSetup' in input && input.gitSetup))
+          )
+            return connection.call(path, input, options);
           if (input.untrusted === true) {
             return Promise.reject(
               new WireError(
                 'CONTRACT_MISMATCH',
-                'Update this machine’s workspace server before checking out fork pull requests.',
+                'Update this machine’s workspace server before creating this restricted worktree.',
                 { delivery: 'not-sent' }
               )
             );

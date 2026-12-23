@@ -54,7 +54,7 @@ export const workspaceCreationSchema = z.object({
   requestedPath: z.string(),
   /** The verb's gitSetup block, verbatim; the host's ref-follow loop reads it later. */
   gitSetup: workspaceGitSetupSchema.optional(),
-  /** Fork pull-request worktrees never run repository lifecycle configuration. */
+  /** Untrusted worktrees skip checkout hooks and repository lifecycle scripts. */
   untrusted: z.boolean().optional(),
 });
 export type WorkspaceCreation = z.infer<typeof workspaceCreationSchema>;
@@ -90,7 +90,7 @@ export const createWorktreeInputSchema = z
     preservePatterns: z.array(z.string()).default([]),
     publish: workspacePublishTargetSchema.optional(),
     gitSetup: workspaceGitSetupSchema.optional(),
-    /** Fork pull-request worktrees never run repository lifecycle configuration. */
+    /** Untrusted worktrees skip checkout hooks and repository lifecycle scripts. */
     untrusted: z.boolean().optional(),
   })
   .superRefine((input, ctx) => {

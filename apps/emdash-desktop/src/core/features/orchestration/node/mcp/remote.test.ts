@@ -50,6 +50,7 @@ it('only reuses a relay proof for the same desktop, machine and daemon', async (
   const first = attach('one', 'daemon');
   expect(relay.isBound('one')).toBe(false);
   await vi.waitFor(() => expect(relay.isBound('one')).toBe(true));
+  expect(relay.isBound('one', 7)).toBe(false);
   expect(server.remoteController).toHaveBeenCalledWith(hostRef('remote', 'one'));
   const rpc = connect(first.right);
   onTestFinished(() => rpc.dispose());
@@ -77,7 +78,8 @@ it('only reuses a relay proof for the same desktop, machine and daemon', async (
   const replacement = bind.mock.calls[3][0].proof;
   expect(replacement).not.toBe(proof);
   invalidate({ connectionId: 'one', reason: 'machine-mutation' });
-  attach('one', 'replacement');
+  attach('one', 'replacement', 7);
+  await vi.waitFor(() => expect(relay.isBound('one', 7)).toBe(true));
   expect(bind.mock.calls[4][0].proof).not.toBe(replacement);
   relay.dispose();
   await Promise.resolve();

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { compileWorktreeGitPlan } from './compile-worktree-git-plan';
-import type { WorkspaceConfig } from './workspace-config';
+import { workspaceConfig, type WorkspaceConfig } from './workspace-config';
 
 type GitHalf = Exclude<WorkspaceConfig['git'], { kind: 'none' }>;
 
@@ -21,6 +21,26 @@ function prBranch(overrides: Partial<Extract<GitHalf, { kind: 'pr-branch' }>> = 
 // ─── Non-PR presets: outputs equivalent to the retired compileRegistryGitSpec ─
 
 describe('compileWorktreeGitPlan — non-PR git configs', () => {
+  it('retains the restricted checkout policy when replaying a stored task', () => {
+    const stored = workspaceConfig.safeParse({
+      version: '2',
+      workspace: { kind: 'new-worktree' },
+      git: {
+        kind: 'create-branch',
+        branchName: 'task/review',
+        fromBranch: { type: 'local', branch: 'main' },
+        untrusted: true,
+      },
+    });
+    if (stored.status !== 'ok' || stored.data.git.kind !== 'create-branch')
+      throw new Error('Expected a stored worktree');
+    expect(compileWorktreeGitPlan(stored.data.git, context)).toEqual({
+      branch: 'task/review',
+      baseRef: 'main',
+      untrusted: true,
+    });
+  });
+
   it('compiles create-branch from a local source branch', () => {
     const plan = compileWorktreeGitPlan(
       {

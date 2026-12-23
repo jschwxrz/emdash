@@ -51,7 +51,7 @@ import type {
   TranscriptTurn,
 } from '@/model';
 import { groupTurnActivity } from './activity-groups';
-import { conversationItems } from './conversation-activity';
+import { conversationItems, projectConversationRows } from './conversation-activity';
 import type { ToolHeaderState } from './tool-header-state';
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -94,7 +94,8 @@ export function flattenTier(
   ctx: SegmentCtx,
   segmenters: Record<string, ItemSegmenter>,
   unitDefs?: Record<string, { margin?: Margin }>,
-  prevKind?: string
+  prevKind?: string,
+  committedItems?: ReadonlyMap<string, number>
 ): RenderUnit[] {
   const out: RenderUnit[] = [];
 
@@ -132,8 +133,9 @@ export function flattenTier(
     out.push(...group);
   };
 
+  const projections = projectConversationRows(turns, ctx.conversationActivity, committedItems);
   for (const turn of turns) {
-    const items = conversationItems(turn, ctx.conversationActivity);
+    const items = projections?.get(turn) ?? conversationItems(turn, ctx.conversationActivity);
     const displayItems = ctx.compactActivity ? groupTurnActivity(turn, ctx.active, items) : items;
     const awaitingResponse = ctx.active && shouldShowWorking(items);
     let working = ctx.active && (ctx.compactActivity || awaitingResponse || !!turn.retryReason);
