@@ -28,6 +28,7 @@ import {
   type AcpAgentApi,
   type CLIAgentPluginProvider,
   type IAcpBehavior,
+  type McpServerRegistration,
   type ResolvedAuthProvider,
 } from '#services/agent-plugins/api/plugins';
 import type { IExecutionContext } from '#services/exec/api';
@@ -275,6 +276,13 @@ export class FakeAcpProcessHost implements AcpProcessHost {
 type AcpHarnessOptions = Partial<AcpRuntimeDeps> & {
   acpBehavior?: IAcpBehavior;
   authProvider?: ResolvedAuthProvider;
+  mcp?: TestMcpProvider;
+};
+
+/** MCP support for the test provider: the servers its config file holds. */
+type TestMcpProvider = {
+  agentLoadsConfig?: boolean;
+  servers: McpServerRegistration[];
 };
 
 export function testPluginHost(
@@ -282,8 +290,10 @@ export function testPluginHost(
     providerId?: string;
     acpBehavior?: IAcpBehavior;
     authProvider?: ResolvedAuthProvider;
+    mcp?: TestMcpProvider;
   } = {}
 ): AgentPluginHost {
+  const { mcp } = options;
   const providerId = options.providerId ?? 'claude';
   const registry = createPluginRegistry<CLIAgentPluginProvider>();
 
@@ -297,16 +307,28 @@ export function testPluginHost(
     capabilities: {
       acp: options.acpBehavior ? { kind: 'supported' } : { kind: 'none' },
       auth: options.authProvider?.auth ?? { kind: 'none' },
-      mcp: { kind: 'none' },
       hostDependency: {
         binaryNames: [providerId],
         installCommands: {},
         updates: { kind: 'none' },
       },
+      mcp: mcp
+        ? {
+            kind: 'supported',
+            scope: 'global',
+            supportedTransports: ['stdio', 'http'],
+            agentLoadsConfig: mcp.agentLoadsConfig,
+          }
+        : { kind: 'none' },
     },
     behavior: {
       acp: options.acpBehavior,
       auth: options.authProvider?.behavior,
+      mcp: mcp && {
+        readServers: async () => structuredClone(mcp.servers),
+        writeServers: async () => {},
+        removeServer: async () => {},
+      },
     },
   } as unknown as CLIAgentPluginProvider);
 
@@ -337,7 +359,7 @@ function fakeDependencies(providerId: string): HostDependencyResolver {
 }
 
 export function makeAcpHarness(options: AcpHarnessOptions = {}) {
-  const { acpBehavior, authProvider, ...depOverrides } = options;
+  const { acpBehavior, authProvider, mcp, ...depOverrides } = options;
   const agent = new FakeAcpAgent();
   const fakeHost = new FakeAcpProcessHost();
   const ptySpawner = new FakePtySpawner();
@@ -354,6 +376,7 @@ export function makeAcpHarness(options: AcpHarnessOptions = {}) {
           name: 'Claude Code',
           auth: { kind: 'none' },
         },
+        mcp,
       }),
     host: fakeHost,
     resolveAttachment: vi.fn().mockResolvedValue({ data: '', mimeType: 'image/png' }),

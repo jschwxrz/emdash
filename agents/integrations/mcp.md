@@ -13,6 +13,10 @@
 - MCP server configs are read, adapted, merged, and written across supported agent ecosystems
 - provider-specific config formats are handled through adapters in `src/main/core/mcp/utils/`
 - the renderer MCP UI manages installed servers and catalog entries
+- ACP chats send each new or loaded session the provider's synced servers as `mcpServers`, except
+  when the provider's MCP capability sets `agentLoadsConfig`. Such an agent loads its own config
+  file and applies its own server review and disable rules. Rovo Dev sets it. The optional
+  built-in Emdash server is session-only and still respects name collisions in the file.
 - Chat's MCP list reports configured servers, not inferred connection health. Codex's recognized
   synthetic startup failures are translated by its ACP enrichment hook and displayed on the
   composer MCP trigger/popover instead of opening a transcript turn. Startup errors are scoped to
@@ -52,11 +56,11 @@ The registry test covers the adapter declarations. It does not launch every thir
 | [GitHub Copilot](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference) | HTTP or stdio | `--additional-mcp-config` with an environment reference |
 | [OpenCode](https://opencode.ai/docs/mcp-servers/) | HTTP or stdio | `OPENCODE_CONFIG_CONTENT` with an environment reference |
 | [Amp](https://ampcode.com/docs/customize/mcp) | No ACP adapter | `--mcp-config` with an environment reference |
-| IBM Bob, Cursor, Droid, Goose, Grok, MiMo Code, Prime Agent, Qwen Code | HTTP or stdio | Config file support exists. A private launch override is unverified. |
+| IBM Bob, Cursor, Droid, Goose, Grok, MiMo Code, Prime Agent, Qwen Code, Rovo Dev | HTTP or stdio | Config file support exists. A private launch override is unverified. |
 | Auggie, Cline, Devin, Hermes Agent, Junie, Kilocode, Kimi, Kiro, Mistral Vibe, Oh My Pi, Qoder CLI | HTTP or stdio | No launch adapter with both credential delivery and configuration collision checks |
 | Charm | No ACP adapter | Config file support only |
 | [Antigravity](https://antigravity.google/docs/cli/acp/) | Native ACP with stdio MCP | No launch adapter |
-| Autohand Code, Codebuff, Command Code, Continue, Freebuff, Jules, Letta, Muse Code, Pi, Rovo Dev, Zero | No ACP adapter | No verified temporary MCP configuration in the plugin |
+| Autohand Code, Codebuff, Command Code, Continue, Freebuff, Jules, Letta, Muse Code, Pi, Zero | No ACP adapter | No verified temporary MCP configuration in the plugin |
 
 ### Adding a provider
 
