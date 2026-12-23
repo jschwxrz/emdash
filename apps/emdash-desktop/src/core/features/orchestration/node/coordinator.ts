@@ -15,10 +15,10 @@ import { completionBatch } from './delivery';
 import {
   checkMode,
   inheritedEdits,
+  hasFullAccess,
   resolveMode,
   creationOptions,
   targetAllowed,
-  needsTaskGrant,
 } from './permissions';
 import {
   defaultLimits,
@@ -138,12 +138,7 @@ export class OrchestrationCoordinator {
     };
   }
 
-  async approve(
-    conversationId: string,
-    confirm: () => Promise<boolean>,
-    taskAction?: 'worktree' | 'rename',
-    destination?: { projectId: string; hostRef: string }
-  ) {
+  async actionTurn(conversationId: string, destination?: Turn['destination']) {
     const state = await this.sessions.snapshot(conversationId);
     if (!state?.active || state.blocked || state.queued.length || this.disposed)
       throw new Error('No trusted foreground turn');
@@ -154,36 +149,13 @@ export class OrchestrationCoordinator {
       promptId: state.active.promptId,
       turnId: state.active.turnId,
     };
-    const human = this.humans.get(conversationId);
-    const unbound =
-      !human &&
-      !this.db
-        .select({ id: watches.id })
-        .from(watches)
-        .where(eq(watches.promptId, turn.promptId))
-        .get() &&
-      !this.db
-        .select({ id: deliveries.id })
-        .from(deliveries)
-        .where(eq(deliveries.id, turn.promptId))
-        .get();
-    const requiresTaskGrant =
-      taskAction &&
-      needsTaskGrant(
-        { provider: this.scope(conversationId).providerId, mode: state.mode },
-        taskAction
-      );
-    if ((destination || unbound || requiresTaskGrant) && !(await confirm()))
-      throw new Error('Action declined');
-    const live = await this.foreground(turn);
-    if (this.disposed || live.mode !== state.mode || this.humans.get(conversationId) !== human)
-      throw new Error('Action superseded');
-    if (unbound) this.humans.set(conversationId, turn.promptId);
-    this.authority(turn, live);
+    // Opting in covers orchestration on attached destinations. Bind the action
+    // to the worker's actual turn, then recheck its authority at dispatch.
+    this.authority(turn, state);
     return turn;
   }
 
-  async verify(turn: Turn) {
+  async verifyTaskAction(turn: Turn) {
     const state = await this.foreground(turn);
     const { root, mode, parentId } = this.authority(turn, state);
     if (
@@ -195,6 +167,7 @@ export class OrchestrationCoordinator {
     )
       throw new Error('Task changes require a non-plan root turn');
     checkMode(mode, root);
+    return { fullAccess: hasFullAccess(root) && hasFullAccess(mode) };
   }
 
   // Worktree preparation is itself a side effect. Consume the root's
@@ -606,7 +579,7 @@ export class OrchestrationCoordinator {
         taskId: w.targetTaskId ?? root.taskId,
         title,
         provider: w.provider,
-        options: edits?.options ?? creationOptions(w),
+        options: edits ?? creationOptions(w),
       });
     }
     this.target(w, root);
@@ -632,7 +605,11 @@ export class OrchestrationCoordinator {
       return;
     }
     const selection = { provider: w.provider, mode: target.mode };
-    const confirm = checkMode(selection, root, caller) && selection.mode !== edits?.mode;
+    // A provider with no native mode mapping keeps its own defaults. An
+    // unrestricted parent can delegate to it without a synthetic Run once.
+    const confirm =
+      checkMode(selection, root, caller) &&
+      !(inherit && hasFullAccess(root) && hasFullAccess(caller));
     const generation = target.generation;
     const guard = async () => {
       // A slow target lookup can outlast the caller's turn. Recheck the caller
@@ -979,8 +956,8 @@ export class OrchestrationCoordinator {
       return !state.active && !state.blocked && state.queued.length === 0;
     };
     if (!(await ready())) return;
-    const root = this.root(d.rootId);
-    const confirm = checkMode({ provider: member.callerProvider, mode: member.callerMode }, root);
+    // A report goes back to the exact same caller activation and mode.
+    // It does not hand work to a new provider.
     await this.submit(
       d.conversationId,
       d.id,
@@ -989,7 +966,6 @@ export class OrchestrationCoordinator {
         generation: d.generation,
         mode: member.callerMode,
         providerId: member.callerProvider,
-        ...(confirm ? { confirmUntil: root.deadline } : {}),
       },
       async () => {
         if (!(await ready())) throw new Error('Caller no longer idle');
