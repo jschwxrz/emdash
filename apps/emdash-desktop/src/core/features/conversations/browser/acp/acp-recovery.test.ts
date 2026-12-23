@@ -26,7 +26,7 @@ const contract = defineContract({
 });
 describe('ACP attachment recovery over replaceable Wire', () => {
   it.each([null, 'saved'])(
-    'uses the shared start operation after attaching session %s',
+    'joins an implicit start even before a provider ID is assigned (%s) and only resets explicitly',
     async (sessionId) => {
       const transport = replaceableTransport();
       const connection = connect(transport, { maxHeldCalls: 0 });
@@ -39,15 +39,18 @@ describe('ACP attachment recovery over replaceable Wire', () => {
         await session.startSession();
         expect(runtime.startSession.mock.calls[0]?.[0]).toEqual({
           conversationId: 'conversation',
-          mode: sessionId ? 'resume' : 'fresh',
+          mode: 'resume',
         });
+        await session.revalidate();
+        await session.startSession();
+        expect(runtime.startSession.mock.calls[1]?.[0].mode).toBe('resume');
         await session.startSession('fresh');
-        expect(runtime.startSession.mock.calls[1]?.[0]).toEqual({
+        expect(runtime.startSession.mock.calls[2]?.[0]).toEqual({
           conversationId: 'conversation',
           mode: 'fresh',
         });
         await session.startSession();
-        expect(runtime.startSession.mock.calls[2]?.[0]).toEqual({
+        expect(runtime.startSession.mock.calls[3]?.[0]).toEqual({
           conversationId: 'conversation',
           mode: 'resume',
         });

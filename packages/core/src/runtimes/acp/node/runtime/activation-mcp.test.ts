@@ -10,7 +10,14 @@ function fixture({
   safe = true,
   stdioBridge,
   compatibility = false,
-}: { http?: boolean; safe?: boolean; stdioBridge?: string; compatibility?: boolean } = {}) {
+  nativeServer,
+}: {
+  http?: boolean;
+  safe?: boolean;
+  stdioBridge?: string;
+  compatibility?: boolean;
+  nativeServer?: string;
+} = {}) {
   const agent = new FakeAcpAgent();
   agent.initialize.mockResolvedValue({
     protocolVersion: 1,
@@ -31,6 +38,9 @@ function fixture({
   const h = makeAcpHarness({
     intents,
     activationMcp,
+    mcp: nativeServer
+      ? { agentLoadsConfig: true, servers: [{ name: nativeServer, command: 'user-server' }] }
+      : undefined,
     acpBehavior: {
       supportsPrivateMcpHeaders: safe,
       canDeliverPrivateMcp: compatibility ? async () => false : undefined,
@@ -81,6 +91,33 @@ describe('activation-scoped MCP delivery', () => {
           activationMcp.accept.mock.calls[0]?.[0],
           { timeoutMs: 3000 }
         );
+      } finally {
+        await runtime.dispose();
+      }
+    }
+  );
+
+  it.each([
+    { nativeServer: 'docs', sessionId: null },
+    { nativeServer: 'docs', sessionId: 'existing' },
+    { nativeServer: 'emdash', sessionId: null },
+    { nativeServer: 'emdash', sessionId: 'existing' },
+  ])(
+    'leaves $nativeServer to the native config loader for session $sessionId',
+    async ({ nativeServer, sessionId }) => {
+      const { runtime, agent, activationMcp } = fixture({ nativeServer });
+      try {
+        expect((await runtime.startSession(makeStartInput({ sessionId }), 'resume')).success).toBe(
+          true
+        );
+        const request = sessionId
+          ? agent.loadSession.mock.calls[0]?.[0]
+          : agent.newSession.mock.calls[0]?.[0];
+        const collision = nativeServer === 'emdash';
+        expect(request.mcpServers).toEqual(
+          collision ? [] : [expect.objectContaining({ name: 'emdash', type: 'http' })]
+        );
+        expect(activationMcp.acquire).toHaveBeenCalledTimes(collision ? 0 : 1);
       } finally {
         await runtime.dispose();
       }

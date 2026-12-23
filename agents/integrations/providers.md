@@ -11,9 +11,9 @@
 
 codex, claude, grok, devin, qwen, qoder, droid, antigravity, cursor, copilot, amp, commandcode, opencode, hermes, charm, auggie, goose, kimi, kilocode, kiro, rovo, cline, codebuddy, continue, codebuff, freebuff, mistral, muse, jules, junie, oh-my-pi, pi, prime-agent, autohand, letta, mimocode, zero, bob
 
-## Current ACP-Capable Providers (25)
+## Current ACP-Capable Providers (26)
 
-codex, claude, opencode, grok, devin, qwen, qoder, droid, antigravity, cursor, copilot, hermes, auggie, goose, kimi, kilocode, kiro, cline, mistral, junie, mimocode, oh-my-pi, prime-agent, codebuddy, bob
+codex, claude, opencode, grok, devin, qwen, qoder, droid, antigravity, cursor, copilot, hermes, auggie, goose, kimi, kilocode, kiro, rovo, cline, mistral, junie, mimocode, oh-my-pi, prime-agent, codebuddy, bob
 
 ## Provider Metadata Includes
 
@@ -189,6 +189,14 @@ you select an OrcaRouter model from the OpenCode model picker.
   The initial prompt follows `--` because Bob rejects a positional that looks like an option.
   Emdash never passes `--accept-license` or `--trust`; auto-trusted worktrees are recorded in
   `~/.bob/trustedFolders.json`, and MCP servers sync to `~/.bob/settings/mcp.json`.
+- Rovo Dev runs `rovo run` in terminal mode and `rovo acp` in chat mode. MCP servers sync to
+  `~/.rovo/mcp.json`, the file `rovo mcp` opens, and each new one names its `transport`. An SSE
+  server keeps `transport: "sse"` when it is saved again. A command server with no `transport`
+  is stdio to Rovo, so a server without one gets none added while it stays a command or URL
+  server. Rovo loads synced servers itself (`agentLoadsConfig`), so review and
+  `mcp.disabledMcpServers` in `~/.rovo/config.yml` apply to those servers. The built-in
+  Emdash server is a separate, opt-in session registration. Editing the command, arguments
+  or URL of a synced server in Emdash requires another review in Rovo before it starts.
 
 ## Adding Or Changing A Provider
 

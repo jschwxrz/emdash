@@ -1,19 +1,54 @@
 import { formatHostRef } from '@emdash/core/primitives/host/api';
 import { pokeChannel } from '@emdash/wire/state';
-import { and, eq, isNull, asc, sql, or } from 'drizzle-orm';
+import { and, eq, isNull, asc, sql, or, isNotNull } from 'drizzle-orm';
 import { z } from 'zod';
 import { listPlugins } from '@core/features/agents/api/node/plugin-registry';
 import { conversationRegistryTable as conversations } from '@core/features/conversations/api/node/registry';
+import {
+  workspaceRegistryTable as spaces,
+  liveWorkspaces,
+} from '@core/features/workspaces/api/node/registry';
 import type { AppDb } from '@core/services/app-db/node/db';
 import {
   orchestrationWatches as watches,
   orchestrationDeliveries as deliveries,
   orchestrationRoots as roots,
+  orchestrationInbox as inbox,
+  tasks,
 } from '@core/services/app-db/node/schema';
 import type { AgentMessage, ConversationRow } from '../api/contract';
 import { conversationScope } from './conversation-scope';
 
 const channels = new WeakMap<AppDb, ReturnType<typeof pokeChannel<string>>>();
+
+// Only the coordinator observing the exact active turn can supply an approval.
+// Never persist provider request text or use these display hints for authorization.
+type Attention =
+  | { approval: string; interrupted?: never }
+  | { interrupted: true; approval?: never };
+const attention = new WeakMap<AppDb, Map<string, Attention>>();
+
+export function updateAttention(
+  db: AppDb,
+  watch: { id: string; callerId: string },
+  next?: Attention
+) {
+  let entries = attention.get(db);
+  const previous = entries?.get(watch.id);
+  if (previous?.approval === next?.approval && previous?.interrupted === next?.interrupted) return;
+  if (!entries) {
+    entries = new Map();
+    attention.set(db, entries);
+  }
+  if (next) entries.set(watch.id, next);
+  else entries.delete(watch.id);
+  activityChanges(db).poke(watch.callerId);
+}
+
+export function clearAttention(db: AppDb) {
+  attention.delete(db);
+}
+
 export function activityChanges(db: AppDb) {
   let channel = channels.get(db);
   if (!channel) {
@@ -120,6 +155,15 @@ export function conversationActivity(db: AppDb, conversationId: string) {
       createdAt: watches.createdAt,
       finishedAt: watches.finishedAt,
       deliveryId: watches.deliveryId,
+      deliveryStatus: deliveries.status,
+      taskId: tasks.id,
+      taskName: tasks.name,
+      projectId: tasks.projectId,
+      pinned: tasks.isPinned,
+      branch: tasks.taskBranch,
+      workspaceId: spaces.id,
+      workspaceKind: spaces.kind,
+      git: spaces.observedGit,
       sourcePromptId: watches.promptId,
     })
     .from(watches)
@@ -136,12 +180,33 @@ export function conversationActivity(db: AppDb, conversationId: string) {
       and(
         eq(conversations.id, watches.targetId),
         sql`${conversations.projectId} = coalesce(${watches.targetProjectId},${roots.projectId})`,
-        eq(conversations.taskId, watches.targetTaskId),
+        sql`${conversations.taskId} = coalesce(${watches.targetTaskId},${roots.taskId})`,
         eq(conversations.type, 'acp'),
         isNull(conversations.deletionTombstone),
         isNull(conversations.untrackedAt)
       )
     )
+    .leftJoin(
+      tasks,
+      and(
+        eq(tasks.id, conversations.taskId),
+        eq(tasks.projectId, conversations.projectId),
+        sql`${tasks.workspaceId} = coalesce(${watches.targetWorkspaceId},${roots.workspaceId})`,
+        isNull(tasks.archivedAt),
+        isNull(tasks.deletedAt)
+      )
+    )
+    .leftJoin(
+      spaces,
+      and(
+        eq(spaces.id, tasks.workspaceId),
+        eq(spaces.location, conversations.location),
+        sql`${spaces.sshConnectionId} IS ${conversations.sshConnectionId}`,
+        isNull(spaces.deletionTombstone),
+        liveWorkspaces()
+      )
+    )
+    .leftJoin(deliveries, eq(deliveries.id, watches.deliveryId))
     .where(eq(watches.callerId, conversationId))
     // A queued follow-up can have the same timestamp as its predecessor.
     .orderBy(asc(watches.createdAt), sql`${watches}.rowid`)
@@ -155,7 +220,25 @@ export function conversationActivity(db: AppDb, conversationId: string) {
   for (const delivery of db
     .select({ id: deliveries.id, body: deliveries.body })
     .from(deliveries)
-    .where(and(eq(deliveries.conversationId, conversationId), eq(deliveries.status, 'accepted')))
+    // Taking over revokes a wake's authority. Preserve the report for a wake
+    // that was already received, even when the parent starts a later turn.
+    .leftJoin(
+      inbox,
+      and(
+        eq(inbox.promptId, deliveries.id),
+        eq(inbox.conversationId, conversationId),
+        eq(inbox.generation, deliveries.generation)
+      )
+    )
+    .where(
+      and(
+        eq(deliveries.conversationId, conversationId),
+        or(
+          eq(deliveries.status, 'accepted'),
+          and(eq(deliveries.status, 'suppressed'), isNotNull(inbox.acceptedAt))
+        )
+      )
+    )
     .all()) {
     for (const result of deliveredResults(delivery.body)) {
       const source = sources.get(result.promptId);
@@ -165,7 +248,7 @@ export function conversationActivity(db: AppDb, conversationId: string) {
         conversationId: source.conversationId,
         providerId: source.provider,
         title: source.title?.trim() || 'Conversation',
-        available: source.target !== null,
+        available: source.workspaceId !== null,
         report: {
           sourcePromptId: result.promptId,
           text: result.text,
@@ -196,7 +279,22 @@ export function conversationActivity(db: AppDb, conversationId: string) {
       clientRequestId: first?.clientRequestId ?? record.clientRequestId,
       provider: providers.get(record.provider) ?? record.provider,
       title: title?.trim() || 'Conversation',
-      available: target !== null,
+      available: target !== null && source.workspaceId !== null,
+      ...(source.workspaceId && source.taskId && source.projectId && source.taskName
+        ? {
+            task: {
+              id: source.taskId,
+              name: source.taskName,
+              projectId: source.projectId,
+              worktree:
+                source.workspaceKind === 'worktree' && source.workspaceId !== caller.workspaceId,
+              pinned: source.pinned === 1,
+              branch: source.git?.branch ?? source.branch,
+            },
+          }
+        : {}),
+      ...(record.finishedAt === null ? attention.get(db)?.get(record.operationId) : {}),
+      ...(source.deliveryStatus === 'unknown' ? { deliveryUnknown: true } : {}),
     });
   }
   return { rows: [...rows.values()], messages };

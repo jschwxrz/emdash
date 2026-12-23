@@ -25,6 +25,19 @@ const row = z.object({
   createdAt: z.number(),
   finishedAt: z.number().nullable(),
   available: z.boolean(),
+  task: z
+    .object({
+      id: z.string(),
+      name: z.string(),
+      projectId: z.string(),
+      worktree: z.boolean(),
+      pinned: z.boolean(),
+      branch: z.string().nullable(),
+    })
+    .optional(),
+  approval: z.string().optional(),
+  interrupted: z.boolean().optional(),
+  deliveryUnknown: z.boolean().optional(),
 });
 const message = z.object({
   promptId: z.string(),

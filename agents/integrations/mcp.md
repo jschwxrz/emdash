@@ -13,6 +13,10 @@
 - MCP server configs are read, adapted, merged, and written across supported agent ecosystems
 - provider-specific config formats are handled through adapters in `src/main/core/mcp/utils/`
 - the renderer MCP UI manages installed servers and catalog entries
+- ACP chats send each new or loaded session the provider's synced servers as `mcpServers`, except
+  when the provider's MCP capability sets `agentLoadsConfig`. Such an agent loads its own config
+  file and applies its own server review and disable rules. Rovo Dev sets it. The optional
+  built-in Emdash server is session-only and still respects name collisions in the file.
 - Chat's MCP list reports configured servers, not inferred connection health. Codex's recognized
   synthetic startup failures are translated by its ACP enrichment hook and displayed on the
   composer MCP trigger/popover instead of opening a transcript turn. Startup errors are scoped to
@@ -52,11 +56,11 @@ The registry test covers the adapter declarations. It does not launch every thir
 | [GitHub Copilot](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference) | HTTP or stdio | `--additional-mcp-config` with an environment reference |
 | [OpenCode](https://opencode.ai/docs/mcp-servers/) | HTTP or stdio | `OPENCODE_CONFIG_CONTENT` with an environment reference |
 | [Amp](https://ampcode.com/docs/customize/mcp) | No ACP adapter | `--mcp-config` with an environment reference |
-| IBM Bob, Cursor, Droid, Goose, Grok, MiMo Code, Prime Agent, Qwen Code | HTTP or stdio | Config file support exists. A private launch override is unverified. |
+| IBM Bob, Cursor, Droid, Goose, Grok, MiMo Code, Prime Agent, Qwen Code, Rovo Dev | HTTP or stdio | Config file support exists. A private launch override is unverified. |
 | Auggie, Cline, Devin, Hermes Agent, Junie, Kilocode, Kimi, Kiro, Mistral Vibe, Oh My Pi, Qoder CLI | HTTP or stdio | No launch adapter with both credential delivery and configuration collision checks |
 | Charm | No ACP adapter | Config file support only |
 | [Antigravity](https://antigravity.google/docs/cli/acp/) | Native ACP with stdio MCP | No launch adapter |
-| Autohand Code, Codebuff, Command Code, Continue, Freebuff, Jules, Letta, Muse Code, Pi, Rovo Dev, Zero | No ACP adapter | No verified temporary MCP configuration in the plugin |
+| Autohand Code, Codebuff, Command Code, Continue, Freebuff, Jules, Letta, Muse Code, Pi, Zero | No ACP adapter | No verified temporary MCP configuration in the plugin |
 
 ### Adding a provider
 
@@ -156,6 +160,14 @@ before starting a different action.
 - The desktop uses native subagent rows for delegated conversations. The row stays visible
   when the child finishes. Only the surrounding tool calls fold into the turn's work.
   Match by caller prompt ID, or by the recorded tool request ID on provider replay.
+  A retry with the same request ID produces one row. Opening a starting child joins its
+  launch even before the provider assigns an ID. Only an explicit reset starts fresh.
+- The parent shows a pending approval for the observed child turn. Open the child to
+  review and decide. Approval text stays in memory. An interrupted connection hides Stop
+  until the coordinator verifies the turn again. A completed child can still have an
+  uncertain delivery to its parent.
+- A separate worktree shows its task and branch. Pinning it from the row uses the normal
+  sidebar pin and preserves the task parent, conversation and operation history.
 - The receiving chat folds assignments and reports into expandable sender messages. The
   sender and the bounded report body come from local operation and delivery records.
   Hidden completion blocks retain a display reference on replay. Never treat a replay
@@ -166,6 +178,8 @@ before starting a different action.
 - On restart, reconcile receiver claims against the recorded acceptance or matching ACP
   evidence. Report unknown outcomes when evidence is missing. Never replay an ambiguous
   submission. Human takeover suppresses pending wakes and leaves completed results readable.
+  For a suppressed wake, keep the folded report only when the receiving conversation
+  already accepted its delivery ID in the recorded generation.
 
 Exercise the coordinator and desktop boundary with the `main-db` project, and the worker
 guards with the ACP session manager suite in `packages/core`.
