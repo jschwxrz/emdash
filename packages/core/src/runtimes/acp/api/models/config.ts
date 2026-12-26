@@ -91,6 +91,42 @@ export function acpLaunchOption(
   return option;
 }
 
+export class AcpSelectionError extends Error {}
+
+// Changing models can replace the effort and speed controls. Resolve each
+// option against the current catalog and verify the full selection at the end.
+export async function applyAcpLaunchSelection(
+  selection: { model?: string; effort?: string; fastMode?: boolean },
+  options: () => ProviderConfigOption[] | undefined | Promise<ProviderConfigOption[] | undefined>,
+  apply: (id: string, value: string | boolean) => Promise<boolean>
+): Promise<ProviderOptionValues> {
+  const entries: ProviderOptionValues = {};
+  for (const [category, value, field] of [
+    ['model', selection.model, 'model'],
+    ['thought_level', selection.effort, 'effort'],
+    ['speed', selection.fastMode, 'Fast mode'],
+  ] as const) {
+    if (value === undefined) continue;
+    const option = acpLaunchOption(await options(), category);
+    if (!option || !acceptsProviderValue(option, value) || Object.hasOwn(entries, option.id))
+      throw new AcpSelectionError(
+        'The provider does not offer the requested ' +
+          field +
+          '. No prompt was sent. Check emdash_capabilities.'
+      );
+    if (option.currentValue !== value && !(await apply(option.id, value)))
+      throw new AcpSelectionError(
+        'Could not apply the requested ' + field + '. No prompt was sent.'
+      );
+    entries[option.id] = value;
+  }
+  if (!matchesAcpSelection(await options(), selection))
+    throw new AcpSelectionError(
+      'The provider changed the requested selection. No prompt was sent.'
+    );
+  return entries;
+}
+
 export function matchesAcpSelection(
   options: ProviderConfigOption[] | undefined,
   expected: { model?: string; effort?: string; fastMode?: boolean }
