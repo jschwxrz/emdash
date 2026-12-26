@@ -446,6 +446,9 @@ export async function createTask(
   const registry = createWorkspaceRegistry(db);
   const conversationRegistry = createConversationRegistry(db);
   try {
+    // Registration can outlive a cancelled launch. Compensate its host
+    // record before committing a task or kicking off checkout.
+    if (hostInput && orchestration) await orchestration.guard(prepared.data.host);
     db.transaction((tx) => {
       ({ taskRow, convRow } = commitCreateTask(
         prepared.data,

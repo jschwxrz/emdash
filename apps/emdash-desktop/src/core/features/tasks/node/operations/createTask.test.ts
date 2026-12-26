@@ -1068,6 +1068,20 @@ describe('createTask', () => {
       expect(hostConversations.delete).not.toHaveBeenCalled();
     });
 
+    it('cancels after host registration without starting checkout or keeping a dangling conversation', async () => {
+      const guard = vi
+        .fn<() => Promise<void>>()
+        .mockResolvedValueOnce(undefined)
+        .mockRejectedValueOnce(new Error('Stopped'));
+      await expect(
+        createTaskOperation(db, projects, placement, runtimes, creations, worktreeParams, { guard })
+      ).rejects.toThrow('Stopped');
+      expect(hostConversations.create).toHaveBeenCalledOnce();
+      expect(hostConversations.delete).toHaveBeenCalledWith({ conversationId: 'conv-1' });
+      expect(mocks.transaction).not.toHaveBeenCalled();
+      expect(workspaceRegistry.createWorktree).not.toHaveBeenCalled();
+    });
+
     it('compensates with a direct foreground delete when the desktop commit fails', async () => {
       mocks.transaction.mockImplementationOnce(() => {
         throw new Error('constraint violated');
