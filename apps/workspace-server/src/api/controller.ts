@@ -75,6 +75,10 @@ export function createWorkspaceWireController(deps: WorkspaceWireControllerDeps)
             timeoutMs: ACP_START_SESSION_TIMEOUT_MS,
           })
         ),
+      commitLaunch: (input, meta) =>
+        launch(meta, 'acp', input.conversationId, () =>
+          deps.runtimes.acp.commitLaunch(input, { signal: meta.signal, timeoutMs: 0 })
+        ),
       sendPrompt: (input, meta) =>
         launch(meta, 'acp', input.conversationId, () =>
           deps.runtimes.acp.sendPrompt(input, { signal: meta.signal, timeoutMs: 0 })

@@ -25,6 +25,9 @@ import type {
   AcpStartError,
   AcpSessionStartMode,
   HistoryPage,
+  InitialLaunch,
+  PreparedLaunch,
+  ExpectedIdle,
   NormalizedEvent,
   QueuedPrompt,
   SessionState,
@@ -34,6 +37,8 @@ import { ACP_UNAMBIGUOUS_START_ERROR_TYPES, acpErr } from '#runtimes/acp/api';
 import {
   acceptsProviderValue,
   acpModeKey,
+  applyAcpLaunchSelection,
+  AcpSelectionError,
   matchesAcpSelection,
 } from '#runtimes/acp/api/models/config';
 import type { AcpSetOptionResult } from '#runtimes/acp/api/schemas';
@@ -77,6 +82,22 @@ import { SessionsListProjector, type SuspendedIntentListEntry } from './sessions
 import type { AcpRuntimeDeps, AcpStartInput, SendPromptInput } from './types';
 
 const DEFAULT_ACTIVATION_DRAIN_TIMEOUT_MS = 5_000;
+
+function isIdleForDispatch(state: SessionState) {
+  return (
+    state.lifecycle === 'ready' &&
+    state.canSubmit &&
+    !state.suspended &&
+    !state.agentTurnActive &&
+    !state.backgroundAgentCount &&
+    !state.activeTurnId &&
+    !state.transcript?.activeTurn &&
+    !state.isGenerating &&
+    !state.queuedPrompts.length &&
+    !state.pendingPermissions.length &&
+    !state.returnedPrompts?.length
+  );
+}
 
 export type AcpWakeFailure = {
   kind: 'wake-failed';
@@ -213,11 +234,14 @@ export class SessionManager {
     });
   }
 
-  async attach(
-    input: AcpStartInput
-  ): Promise<
+  async attach(input: AcpStartInput): Promise<
     Result<
-      { sessionId: string | null; unstarted: boolean; hasPendingInitialQueue: boolean },
+      {
+        sessionId: string | null;
+        unstarted: boolean;
+        hasPendingInitialQueue: boolean;
+        pendingInitialPrompt?: { id: string; text: string };
+      },
       AcpStartError
     >
   > {
@@ -232,7 +256,10 @@ export class SessionManager {
       });
     if (existing) entry.refreshDescriptor(input);
     entry.saveIntent();
+    const first = !entry.initialQueueConsumed && entry.descriptor.initialQueue?.[0];
     return ok({
+      ...(first &&
+        first.promptId && { pendingInitialPrompt: { id: first.promptId, text: first.text } }),
       sessionId: entry.descriptor.sessionId,
       unstarted: entry.canStartFresh,
       hasPendingInitialQueue:
@@ -242,16 +269,14 @@ export class SessionManager {
 
   async startSession(
     input: AcpStartInput,
-    mode: AcpSessionStartMode
-  ): Promise<
-    Result<
-      {
-        sessionId: string;
-      },
-      AcpStartError
-    >
-  > {
+    mode: AcpSessionStartMode,
+    launch?: InitialLaunch,
+    signal?: AbortSignal
+  ): Promise<Result<{ sessionId: string; prepared?: PreparedLaunch }, AcpStartError>> {
+    if (launch && (input.initialQueue?.length || input.sessionId || mode !== 'resume'))
+      return acpErr.invalidState('An initial launch requires a new conversation');
     await this.retained.get(input.conversationId)?.waitForEviction();
+    if (launch && signal?.aborted) return acpErr.invalidState('Launch cancelled.');
     const existing = this.retained.get(input.conversationId);
     const restored = existing ? null : this.getOrRestoreHandle(input.conversationId);
     const entry =
@@ -261,13 +286,109 @@ export class SessionManager {
         suspended: false,
         everMaterialized: input.sessionId !== null,
       });
-    if (restored || (!entry.initialQueueConsumed && !entry.descriptor.initialQueue?.length)) {
+    if (
+      launch &&
+      (entry.everMaterialized ||
+        entry.state === 'materializing' ||
+        entry.descriptor.initialQueue?.length)
+    )
+      return acpErr.invalidState('Conversation already started');
+    if (
+      restored ||
+      (existing && !entry.everMaterialized && entry.state !== 'materializing') ||
+      (!entry.initialQueueConsumed && !entry.descriptor.initialQueue?.length)
+    ) {
       entry.refreshDescriptor(input);
     }
     if (entry.descriptor.sessionId) entry.saveIntent();
     this.lifecycle.recordInput(input.conversationId);
 
-    return this.activateEntry(entry, !existing, mode);
+    if (!launch) return this.activateEntry(entry, !existing, mode);
+    // Only interrupt the still-unused activation owned by this request. A
+    // renderer attaching for observation must not take over startup.
+    const abort = () => {
+      if (entry.isCurrent() && entry.canStartFresh)
+        entry.abortMaterialization(new Error('ACP launch cancelled'));
+    };
+    signal?.addEventListener('abort', abort, { once: true });
+    try {
+      const started = await this.activateEntry(entry, !existing, mode);
+      if (!started.success) return started;
+      const record = entry.readyRecord();
+      if (!record || !entry.canStartFresh || signal?.aborted)
+        return acpErr.invalidState('Conversation already used or stopped');
+      const prepared = await this.prepareLaunch(record, launch, signal);
+      if (!prepared.success) return prepared;
+      return ok({ ...started.data, prepared: prepared.data });
+    } finally {
+      signal?.removeEventListener('abort', abort);
+    }
+  }
+
+  private async prepareLaunch(
+    record: SessionRecord,
+    launch: InitialLaunch,
+    signal?: AbortSignal
+  ): Promise<Result<PreparedLaunch, AcpStartError>> {
+    const { conversation, cell } = record;
+    const current = () =>
+      !signal?.aborted &&
+      conversation.readyRecord() === record &&
+      conversation.canStartFresh &&
+      isIdleForDispatch(cell.sessionState);
+    let entries;
+    try {
+      entries = await applyAcpLaunchSelection(
+        launch,
+        () => cell.config.options,
+        async (id, value) => {
+          if (!current()) return false;
+          const result = await this.setOption(conversation.conversationId, id, value, record);
+          return result.success && result.data.reapplyFailures.length === 0;
+        }
+      );
+    } catch (error) {
+      if (error instanceof AcpSelectionError) return acpErr.invalidState(error.message);
+      throw error;
+    }
+    const generation = cell.sessionState.transcript?.generation;
+    if (!generation || !current() || !matchesAcpSelection(cell.config.options, launch))
+      return acpErr.invalidState(
+        'The provider changed the requested selection. No prompt was sent.'
+      );
+    // Never put this in the resumable descriptor or a human initial queue.
+    record.pendingLaunch = launch;
+    return ok({
+      promptId: launch.promptId,
+      generation,
+      mode: acpModeKey(cell.config.options),
+      entries,
+    });
+  }
+
+  async commitLaunch(input: {
+    conversationId: string;
+    promptId: string;
+    expectedIdle: ExpectedIdle;
+  }): Promise<Result<{ queued: boolean }, AcpSendPromptError>> {
+    const record = this.readyRecord(input.conversationId);
+    const launch = record?.pendingLaunch;
+    const expected = input.expectedIdle;
+    if (
+      !record ||
+      !launch ||
+      launch.promptId !== input.promptId ||
+      record.cell.sessionState.transcript?.generation !== expected.generation ||
+      !record.conversation.canStartFresh ||
+      launch.model !== expected.model ||
+      launch.effort !== expected.effort ||
+      launch.fastMode !== expected.fastMode
+    )
+      return acpErr.invalidState('Initial launch is no longer available');
+    // Claim synchronously. A duplicate release, resume or stale generation
+    // must never turn this into a second message.
+    delete record.pendingLaunch;
+    return this.sendPrompt({ ...input, prompt: { text: launch.text } });
   }
 
   private async activateEntry(
@@ -452,11 +573,7 @@ export class SessionManager {
         const state = cell.sessionState;
         if (
           state.transcript?.generation !== input.expectedIdle.generation ||
-          state.lifecycle !== 'ready' ||
-          state.isGenerating ||
-          state.queuedPrompts.length ||
-          state.pendingPermissions.length ||
-          state.returnedPrompts?.length ||
+          !isIdleForDispatch(state) ||
           lease.value.input.providerId !== input.expectedIdle.providerId ||
           acpModeKey(cell.config.options) !== input.expectedIdle.mode ||
           !matchesAcpSelection(cell.config.options, input.expectedIdle) ||
@@ -466,6 +583,8 @@ export class SessionManager {
           return acpErr.invalidState('The expected idle session or its configuration changed');
         }
       }
+      // A manual first turn also supersedes any abandoned staged assignment.
+      delete lease.value.pendingLaunch;
       this.lifecycle.recordInput(input.conversationId);
       const credentialId = lease.value.mcpCredentialId;
       if (credentialId && this.deps.activationMcp) {
@@ -676,15 +795,20 @@ export class SessionManager {
   async setOption(
     conversationId: string,
     configId: string,
-    value: string | boolean
+    value: string | boolean,
+    launchRecord?: SessionRecord
   ): Promise<Result<AcpSetOptionResult, AcpSetOptionError | AcpWakeFailure>> {
     const entry = this.retained.get(conversationId);
     if (!entry) return acpErr.conversationNotFound(conversationId);
     await entry.waitForEviction();
     if (!entry.isCurrent()) return acpErr.conversationNotFound(conversationId);
+    if (launchRecord && (entry.readyRecord() !== launchRecord || !entry.canStartFresh))
+      return acpErr.conversationNotFound(conversationId);
     const reapplyFailures: AcpSetOptionResult['reapplyFailures'] = [];
     if (entry.state === 'active') {
       const result = await entry.use(async (record) => {
+        if (launchRecord && (record !== launchRecord || !entry.canStartFresh))
+          return acpErr.conversationNotFound(conversationId);
         const result = await record.cell.setOption(configId, value);
         if (!result.success) return result;
         if (!entry.isCurrent()) return acpErr.conversationNotFound(conversationId);

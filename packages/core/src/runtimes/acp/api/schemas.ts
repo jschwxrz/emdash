@@ -36,6 +36,28 @@ export const expectedIdleSchema = z.object({
   /** Unverified adapter permissions require a human decision for this prompt. */
   confirmUntil: z.number().int().positive().optional(),
 });
+// A launch carries the first prompt to the worker before startup. The
+// desktop releases it only after checking the actual activation and mode.
+export const initialLaunchSchema = expectedIdleSchema
+  .pick({
+    model: true,
+    effort: true,
+    fastMode: true,
+  })
+  .extend({ promptId: z.uuid(), text: z.string().trim().min(1).max(128_000) });
+export type InitialLaunch = z.infer<typeof initialLaunchSchema>;
+export const preparedLaunchSchema = z.object({
+  promptId: z.uuid(),
+  generation: z.string(),
+  mode: z.string(),
+  entries: providerOptionValuesSchema,
+});
+export type PreparedLaunch = z.infer<typeof preparedLaunchSchema>;
+export const commitLaunchSchema = z.object({
+  conversationId: z.string(),
+  promptId: z.uuid(),
+  expectedIdle: expectedIdleSchema,
+});
 export type ExpectedIdle = z.infer<typeof expectedIdleSchema>;
 export const sendPromptCommandSchema = z.object({
   conversationId: z.string(),

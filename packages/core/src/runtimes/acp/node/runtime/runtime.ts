@@ -15,6 +15,7 @@ import type {
   AcpSessionStartMode,
   AcpTerminateError,
   HistoryPage,
+  InitialLaunch,
   PromptInput,
   PromptPlacement,
   SessionState,
@@ -72,9 +73,11 @@ export class AcpRuntime {
 
   startSession(
     input: AcpStartInput,
-    mode: AcpSessionStartMode
+    mode: AcpSessionStartMode,
+    launch?: InitialLaunch,
+    signal?: AbortSignal
   ): ReturnType<SessionManager['startSession']> {
-    return this.manager.startSession(input, mode);
+    return this.manager.startSession(input, mode, launch, signal);
   }
 
   /** Runtime-internal graceful stop (persists suspended intent); not exposed on the wire. */
