@@ -351,6 +351,13 @@
       "when": 1797235087452,
       "tag": "0049_cuddly_nightmare",
       "breakpoints": true
+    },
+    {
+      "idx": 50,
+      "version": "6",
+      "when": 1798627427876,
+      "tag": "0050_fluffy_jean_grey",
+      "breakpoints": true
     }
   ]
 }
