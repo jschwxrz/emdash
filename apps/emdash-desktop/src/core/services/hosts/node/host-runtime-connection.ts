@@ -88,6 +88,25 @@ export class HostRuntimeConnection {
         // Check the installed channel immediately before dispatch, including on broker
         // rebind. A handshake cached in a chat tab can outlive the daemon it described.
         const peer = this.currentHandshake;
+        if (peer && peer.agreedMinor < 8) {
+          if (
+            path === 'acp.startSession' &&
+            input &&
+            typeof input === 'object' &&
+            'launch' in input
+          ) {
+            // No prepared receipt means the desktop will configure and submit
+            // using the existing guarded procedures. Never send the text twice.
+            const { launch: _launch, ...legacy } = input;
+            return connection.call(path, legacy, options);
+          }
+          if (path === 'acp.commitLaunch')
+            return Promise.reject(
+              new WireError('CONTRACT_MISMATCH', 'The workspace server changed during startup.', {
+                delivery: 'not-sent',
+              })
+            );
+        }
         if (
           peer &&
           peer.agreedMinor < 7 &&

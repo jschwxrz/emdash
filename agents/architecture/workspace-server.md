@@ -155,8 +155,13 @@ The wire contract is versioned with a single [semver](https://semver.org) string
 [`packages/core/src/workspace-server/versions/index.ts`](../../packages/core/src/workspace-server/versions/index.ts):
 
 ```ts
-export const PROTOCOL_VERSION = '13.7.0';
+export const PROTOCOL_VERSION = '13.8.0';
 ```
+
+Protocol 13.8 adds an optional first assignment to ACP startup and an activation-bound
+`acp.commitLaunch` procedure. The desktop strips the assignment before sending a start
+to older peers and uses their existing configuration and prompt procedures. Reconnecting
+to a lower minor during a prepared launch invalidates that release.
 
 Protocol 13.7 preserves optional desktop prompt IDs in the initial ACP queue and
 disables Git checkout hooks when creating untrusted worktrees. Older peers can
