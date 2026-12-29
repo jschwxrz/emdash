@@ -5,7 +5,12 @@ import {
   type HostRef,
   type SerializedHostRef,
 } from '@emdash/core/primitives/host/api';
-import { acpErr, providerOptionValuesSchema } from '@emdash/core/runtimes/acp/api/client';
+import {
+  AcpSelectionError,
+  acpErr,
+  providerOptionValuesSchema,
+  type InitialLaunch,
+} from '@emdash/core/runtimes/acp/api/client';
 import { err, ok, type Result } from '@emdash/shared';
 import type { Scope } from '@emdash/shared/concurrency';
 import { createKeyedLanes } from '@emdash/shared/concurrency';
@@ -192,7 +197,8 @@ export function createConversationBackend(options: CreateConversationsWireContro
   async function startSession(
     { conversationId, mode }: { conversationId: string; mode: 'fresh' | 'resume' },
     meta: CallMeta,
-    guard?: () => Promise<void>
+    guard?: () => Promise<void>,
+    launch?: InitialLaunch
   ) {
     if (mode === 'fresh') {
       options.transcriptCache?.delete(conversationId);
@@ -206,7 +212,7 @@ export function createConversationBackend(options: CreateConversationsWireContro
         coordinator?.assertHost(conversationId, runtimeTarget.host);
       }
       const result = await client.acp.startSession(
-        { ...input, mode },
+        { ...input, mode, ...(launch && { launch }) },
         { ...callOptions(meta), timeoutMs: 0 }
       );
       if (result.success) {
@@ -258,7 +264,7 @@ export function createConversationBackend(options: CreateConversationsWireContro
     });
   }
 
-  const coordinator = options.scope
+  const coordinator: ReturnType<typeof startCoordinator> | undefined = options.scope
     ? startCoordinator(options, options.scope, {
         async create({ id, projectId, taskId, provider, title, options: selections }) {
           requireAttachedProjectOrThrow(options.projects, projectId);
@@ -272,9 +278,19 @@ export function createConversationBackend(options: CreateConversationsWireContro
             options: selections,
           });
         },
-        async start(conversationId, guard) {
-          const result = await startSession({ conversationId, mode: 'resume' }, {}, guard);
-          if (!result.success) throw new Error('Conversation could not start');
+        async start(conversationId, guard, launch, signal) {
+          const result = await startSession(
+            { conversationId, mode: 'resume' },
+            { signal },
+            guard,
+            launch
+          );
+          if (!result.success) {
+            if (result.error.type === 'invalid_state')
+              throw new AcpSelectionError(result.error.message);
+            throw new AcpSelectionError('Conversation could not start. No prompt was sent.');
+          }
+          return result.data;
         },
         async send(conversationId, promptId, text, expectedIdle, guard, delivery) {
           const result = await sendPrompt(
@@ -491,7 +507,20 @@ export function createConversationBackend(options: CreateConversationsWireContro
         }
         return result;
       },
-      startSession: (input, meta) => startSession(input, meta),
+      startSession: async (input, meta) => {
+        // Attach stays lightweight and can observe startup. The renderer
+        // joins the owner's launch instead of racing it with a default one.
+        const launch = coordinator?.waitForLaunch(input.conversationId);
+        if (launch) {
+          if (input.mode === 'fresh')
+            return acpErr.invalidState('Conversation is already starting.');
+          const sessionId = await launch;
+          return sessionId
+            ? ok({ sessionId })
+            : acpErr.invalidState('Conversation startup was interrupted.');
+        }
+        return startSession(input, meta);
+      },
       loadHistory: async (input, meta) => {
         const runtimeTarget = await target(input.conversationId);
         const result = await withConversationRuntime(

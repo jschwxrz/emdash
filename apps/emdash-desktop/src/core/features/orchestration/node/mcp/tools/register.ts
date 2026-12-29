@@ -1,4 +1,5 @@
 import { formatHostRef } from '@emdash/core/primitives/host/api';
+import { AcpSelectionError } from '@emdash/core/runtimes/acp/api/client';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { and, desc, eq, isNull } from 'drizzle-orm';
 import { z } from 'zod';
@@ -8,7 +9,6 @@ import { hostPathFromNative } from '@core/primitives/desktop-runtime/api';
 import { projects, orchestrationWatches as watches } from '@core/services/app-db/node/schema';
 import { conversationLink } from '../../../api/conversation-link';
 import { conversationScope } from '../../conversation-scope';
-import { SelectionError } from '../../policy';
 import { scopedTask, scopedTasks, destinations } from '../../task-scope';
 import { toolBackend } from '../backend';
 import { type ActionContext, ActionError, id, executeAction, mutations } from './actions';
@@ -46,7 +46,7 @@ export function registerTools(server: McpServer, ctx: ActionContext) {
               {
                 type: 'text' as const,
                 text:
-                  error instanceof ActionError || error instanceof SelectionError
+                  error instanceof ActionError || error instanceof AcpSelectionError
                     ? error.message
                     : 'Action unavailable. Check the active turn, scope, provider permissions and workspace. Retry only with the same request key.',
               },
