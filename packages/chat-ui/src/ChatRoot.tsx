@@ -601,6 +601,7 @@ export function ChatRoot(props: ChatRootProps) {
       kind: 'message',
       role: 'user',
       id: prompt.id,
+      promptId: prompt.id,
       seq: 0,
       text: prompt.text,
       attachments: prompt.attachments,
