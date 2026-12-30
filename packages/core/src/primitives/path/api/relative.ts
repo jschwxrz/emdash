@@ -1,45 +1,36 @@
 import { err, ok, type Result } from '@emdash/shared';
 import { invalidPath, type PathError } from './errors';
 import { normalizeSegmentStack, splitPosixInput } from './segments';
-import type { PortableRelativePath, UnicodeNormalization } from './types';
+import type { PortableRelativePath } from './types';
 
 export const ROOT_RELATIVE_PATH = '' as PortableRelativePath;
 
-export type ParseRelativeOptions = Readonly<{
-  unicodeNormalization?: UnicodeNormalization;
-}>;
+export type ParsePortableRelativePathOptions = {
+  /** Reads two leading backslashes as part of a file name instead of as a UNC prefix. */
+  allowLeadingBackslashes?: boolean;
+};
 
 export function parsePortableRelativePath(
   input: string,
-  options: ParseRelativeOptions = {}
+  options: ParsePortableRelativePathOptions = {}
 ): Result<PortableRelativePath, PathError> {
   if (input.includes('\0')) return err(invalidPath(input, 'Path contains a null byte'));
-  if (input.startsWith('/')) return err(invalidPath(input, 'Path must be relative'));
-  if (/^[A-Za-z]:[/\\]/u.test(input)) return err(invalidPath(input, 'Path must be relative'));
-  if (input.startsWith('//') || input.startsWith('\\\\')) {
-    return err(invalidPath(input, 'Path must be relative'));
-  }
+  if (hasRootPrefix(input, options)) return err(invalidPath(input, 'Path must be relative'));
 
-  const normalization = options.unicodeNormalization ?? 'preserve';
   const segments = normalizeSegmentStack(splitPosixInput(input), input, {
-    normalization,
+    normalization: 'preserve',
     allowBackslash: true,
-    allowRootEscape: false,
   });
   if (!segments.success) return segments;
-  return ok(segments.data.join('/') as PortableRelativePath);
+  const normalized = segments.data.join('/');
+  // Resolving `./` or `a/../` can move a drive or UNC prefix to the front.
+  if (hasRootPrefix(normalized, options)) return err(invalidPath(input, 'Path must be relative'));
+  return ok(normalized as PortableRelativePath);
 }
 
-export function tryParsePortableRelativePath(
-  input: string,
-  options: ParseRelativeOptions = {}
-): PortableRelativePath | null {
-  const parsed = parsePortableRelativePath(input, options);
-  return parsed.success ? parsed.data : null;
-}
-
-export function formatPortableRelativePath(path: PortableRelativePath): string {
-  return path;
+function hasRootPrefix(path: string, options: ParsePortableRelativePathOptions): boolean {
+  if (path.startsWith('/') || /^[A-Za-z]:[/\\]/u.test(path)) return true;
+  return !options.allowLeadingBackslashes && path.startsWith('\\\\');
 }
 
 export function joinPortableRelativePath(
@@ -66,17 +57,4 @@ export function portableRelativePathDirname(
   if (parts.length === 0) return null;
   if (parts.length === 1) return ROOT_RELATIVE_PATH;
   return parts.slice(0, -1).join('/') as PortableRelativePath;
-}
-
-export function portableRelativePathParent(
-  path: PortableRelativePath
-): PortableRelativePath | null {
-  return portableRelativePathDirname(path);
-}
-
-export function portableRelativePathEquals(
-  a: PortableRelativePath,
-  b: PortableRelativePath
-): boolean {
-  return a === b;
 }

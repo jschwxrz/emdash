@@ -1,6 +1,6 @@
 {
   "name": "@emdash/emdash-desktop",
-  "version": "1.2.23",
+  "version": "1.2.34",
   "description": "A cross-platform Electron app that orchestrates multiple coding agents in parallel",
   "keywords": [
     "claude",
@@ -20,8 +20,8 @@
   "scripts": {
     "dev": "node ../../tooling/scripts/ensure-packages-built.mjs && LOG_LEVEL=debug EMDASH_LOG_FILE=.emdash-logs/emdash.log electron-vite dev",
     "dev:debug": "node ../../tooling/scripts/ensure-packages-built.mjs && VITE_LOG_LEVEL=debug LOG_LEVEL=debug EMDASH_LOG_FILE=.emdash-logs/emdash.log electron-vite dev",
-    "dev:main": "node ../../tooling/scripts/ensure-packages-built.mjs && electron-vite dev --watch main",
-    "dev:renderer": "node ../../tooling/scripts/ensure-packages-built.mjs && electron-vite dev --watch renderer",
+    "dev:main": "node ../../tooling/scripts/ensure-packages-built.mjs && electron-vite dev --watch",
+    "dev:renderer": "node ../../tooling/scripts/ensure-packages-built.mjs && electron-vite dev --rendererOnly",
     "doctor": "tsx scripts/doctor.ts",
     "boot:bench": "tsx scripts/boot-bench.ts",
     "db:generate": "tsx scripts/db-generate.ts",
@@ -43,7 +43,7 @@
     "rebuild": "electron-rebuild -f --only=better-sqlite3",
     "clean": "rm -rf node_modules dist",
     "reset": "pnpm run clean && pnpm install",
-    "lint": "node --test ../../tooling/oxlint/rules/*.test.js ../../tooling/oxlint/scripts/*.test.mjs && oxlint .",
+    "lint": "node --test ../../tooling/oxlint/rules/*.test.js && oxlint .",
     "format": "oxfmt",
     "format:check": "oxfmt --check",
     "typecheck": "tsgo --noEmit -p tsconfig.browser.json && tsgo --noEmit -p tsconfig.node.json && tsgo --noEmit -p scripts/release/tsconfig.json"
@@ -181,9 +181,6 @@
           },
           {
             "env": "VITE_BUILD"
-          },
-          {
-            "env": "VITE_FEEDBACK_RELAY_URL"
           },
           {
             "env": "VITE_WAITLIST_API_URL"

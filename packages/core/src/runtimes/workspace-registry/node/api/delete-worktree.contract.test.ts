@@ -1,9 +1,7 @@
-import { execFileSync } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { ManualClock } from '@emdash/shared/testing';
-import { remote, snapshot } from '@emdash/wire/state';
 import { createTestWire, type TestWire } from '@emdash/wire/testing';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { TempStoreHandle } from '#primitives/sqlite-store/api';
@@ -21,41 +19,20 @@ import {
   type WorkspaceRegistryDb,
 } from '#runtimes/workspace-registry/node/persistence/store';
 import { WorkspaceRegistryRuntime } from '#runtimes/workspace-registry/node/runtime';
+import { approveCurrentTeamConfig } from '#runtimes/workspace-registry/node/team-config-test-support';
 import { LocalAttachmentStore } from '#services/attachments/node/local-attachment-store';
+import {
+  git,
+  makeRepo,
+  readRecords,
+  readScriptOutput,
+  TEST_USER_ENV,
+} from '../registry-test-support';
 import { createWorkspaceRegistryController } from './controller';
-
-const TEST_USER_ENV = Object.fromEntries(
-  Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined)
-);
 
 // Contract-seam tests for deleteWorktree (ADR 0005): one call that deactivates
 // (sessions + teardown), force-removes the artifact, optionally deletes the branch, and
 // unregisters — with no host-side dirty/unpushed refusals, and idempotent on absent ids.
-
-function git(cwd: string, ...args: string[]): string {
-  return execFileSync('git', args, {
-    cwd,
-    encoding: 'utf8',
-    env: {
-      ...process.env,
-      GIT_AUTHOR_NAME: 'Test',
-      GIT_AUTHOR_EMAIL: 'test@example.com',
-      GIT_COMMITTER_NAME: 'Test',
-      GIT_COMMITTER_EMAIL: 'test@example.com',
-      GIT_TERMINAL_PROMPT: '0',
-    },
-  }).trim();
-}
-
-async function makeRepo(root: string, name: string): Promise<string> {
-  const repoPath = path.join(root, name);
-  await fs.mkdir(repoPath, { recursive: true });
-  git(repoPath, 'init', '--initial-branch=main');
-  await fs.writeFile(path.join(repoPath, 'README.md'), `# ${name}\n`);
-  git(repoPath, 'add', '.');
-  git(repoPath, 'commit', '-m', 'initial');
-  return repoPath;
-}
 
 describe('workspace registry deleteWorktree', () => {
   let root: string;
@@ -95,18 +72,11 @@ describe('workspace registry deleteWorktree', () => {
     scriptsWire.dispose();
     scriptsRuntime.dispose();
     handle.close();
-    await fs.rm(root, { recursive: true, force: true });
+    await fs.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   });
 
   async function listRecords() {
-    const records = remote(workspaceRegistryContract.records, wire.client.records);
-    const model = records(undefined);
-    try {
-      await model.states.list.refresh();
-      return snapshot(model.states.list).value ?? {};
-    } finally {
-      await records.dispose();
-    }
+    return readRecords(wire.client);
   }
 
   async function createWorktree(repositoryId: string, name: string) {
@@ -129,6 +99,7 @@ describe('workspace registry deleteWorktree', () => {
       JSON.stringify({ scripts: { teardown: 'echo teardown >> ../teardown-log' } })
     );
     await wire.client.createWorkspace({ workspaceId: 'ws-repo', path: repoPath });
+    await approveCurrentTeamConfig(wire.client, 'ws-repo');
     const worktree = await createWorktree('ws-repo', 'active');
     const activated = await wire.client.activateWorkspace({ workspaceId: 'wt-active' });
     expect(activated.success).toBe(true);
@@ -140,7 +111,7 @@ describe('workspace registry deleteWorktree', () => {
     expect(deleted).toEqual({ success: true, data: undefined });
 
     expect(killedPaths).toContain(worktree.path);
-    await expect(fs.readFile(path.join(root, 'teardown-log'), 'utf8')).resolves.toBe('teardown\n');
+    await expect(readScriptOutput(path.join(root, 'teardown-log'))).resolves.toBe('teardown\n');
     await expect(fs.stat(worktree.path)).rejects.toThrow();
     expect(git(repoPath, 'worktree', 'list')).not.toContain('active');
     expect((await listRecords())['wt-active']).toBeUndefined();
@@ -166,6 +137,87 @@ describe('workspace registry deleteWorktree', () => {
     const branches = git(repoPath, 'branch', '--list');
     expect(branches).toContain('branch-keep');
     expect(branches).not.toContain('branch-drop');
+  });
+
+  it('deletes the branch it created, never the one checked out there now', async () => {
+    const repoPath = await makeRepo(root, 'repo');
+    await wire.client.createWorkspace({ workspaceId: 'ws-repo', path: repoPath });
+    const worktree = await createWorktree('ws-repo', 'switched');
+    git(repoPath, 'branch', 'precious');
+    git(worktree.path, 'checkout', 'precious');
+    git(worktree.path, 'commit', '--allow-empty', '-m', 'work to keep');
+    const precious = git(repoPath, 'rev-parse', 'precious');
+    // The observed branch follows the checkout; it must not be used either.
+    await wire.client.refresh({ workspaceId: worktree.id });
+
+    expect(
+      await wire.client.deleteWorktree({ workspaceId: worktree.id, deleteBranch: true })
+    ).toEqual({ success: true, data: undefined });
+    expect(git(repoPath, 'rev-parse', 'precious')).toBe(precious);
+    expect(git(repoPath, 'branch', '--list', 'branch-switched')).toBe('');
+  });
+
+  it('keeps the created branch when another worktree has it checked out', async () => {
+    const repoPath = await makeRepo(root, 'repo');
+    await wire.client.createWorkspace({ workspaceId: 'ws-repo', path: repoPath });
+    const worktree = await createWorktree('ws-repo', 'moved');
+    git(worktree.path, 'checkout', '--detach');
+    git(repoPath, 'worktree', 'add', path.join(root, 'elsewhere'), 'branch-moved');
+
+    expect(
+      await wire.client.deleteWorktree({ workspaceId: worktree.id, deleteBranch: true })
+    ).toEqual({ success: true, data: undefined });
+    expect(git(repoPath, 'branch', '--list', 'branch-moved')).toContain('branch-moved');
+    expect((await listRecords())[worktree.id]).toBeUndefined();
+  });
+
+  it('a record without its creation deletes only the branch the caller names', async () => {
+    const repoPath = await makeRepo(root, 'repo');
+    await wire.client.createWorkspace({ workspaceId: 'ws-repo', path: repoPath });
+    for (const name of ['unnamed', 'named']) {
+      const at = path.join(root, name);
+      git(repoPath, 'worktree', 'add', '-b', name, at, 'main');
+      await wire.client.createWorkspace({ workspaceId: `ws-${name}`, path: at });
+    }
+
+    for (const input of [
+      { workspaceId: 'ws-unnamed', deleteBranch: true },
+      { workspaceId: 'ws-named', deleteBranch: true, branch: 'named' },
+    ]) {
+      expect((await wire.client.deleteWorktree(input)).success).toBe(true);
+    }
+    expect(git(repoPath, 'branch', '--list', 'unnamed')).toContain('unnamed');
+    expect(git(repoPath, 'branch', '--list', 'named')).toBe('');
+  });
+
+  it('refuses a path replaced by a link to a sibling worktree, before teardown', async () => {
+    const repoPath = await makeRepo(root, 'repo');
+    await fs.writeFile(
+      path.join(repoPath, '.emdash.json'),
+      JSON.stringify({ scripts: { teardown: 'echo teardown >> ../teardown-log' } })
+    );
+    await wire.client.createWorkspace({ workspaceId: 'ws-repo', path: repoPath });
+    await approveCurrentTeamConfig(wire.client, 'ws-repo');
+    const replaced = await createWorktree('ws-repo', 'replaced');
+    const sibling = await createWorktree('ws-repo', 'sibling');
+    await fs.writeFile(path.join(sibling.path, 'unsaved.txt'), 'keep');
+    await fs.rm(replaced.path, { recursive: true });
+    await fs.symlink(sibling.path, replaced.path, 'junction');
+
+    expect(
+      await wire.client.deleteWorktree({ workspaceId: replaced.id, deleteBranch: true })
+    ).toMatchObject({
+      success: false,
+      error: { stage: 'remove', class: 'terminal', message: expect.stringContaining('a link') },
+    });
+    expect(await fs.readFile(path.join(sibling.path, 'unsaved.txt'), 'utf8')).toBe('keep');
+    await expect(fs.stat(path.join(root, 'teardown-log'))).rejects.toThrow();
+
+    await fs.unlink(replaced.path);
+    expect(
+      await wire.client.deleteWorktree({ workspaceId: replaced.id, deleteBranch: true })
+    ).toEqual({ success: true, data: undefined });
+    expect(await fs.readFile(path.join(sibling.path, 'unsaved.txt'), 'utf8')).toBe('keep');
   });
 
   it('a branch that is already gone satisfies deleteBranch', async () => {
@@ -267,6 +319,7 @@ describe('workspace registry deleteWorktree', () => {
         })
       );
       await wire.client.createWorkspace({ workspaceId: 'ws-repo', path: repoPath });
+      await approveCurrentTeamConfig(wire.client, 'ws-repo');
       const worktree = await createWorktree('ws-repo', 'cold');
       if (action !== 'never-activated') {
         expect((await wire.client.activateWorkspace({ workspaceId: 'wt-cold' })).success).toBe(
@@ -278,9 +331,7 @@ describe('workspace registry deleteWorktree', () => {
         expect((await wire.client.deactivateWorkspace({ workspaceId: 'wt-cold' })).success).toBe(
           true
         );
-        await expect(fs.readFile(path.join(root, 'teardown-log'), 'utf8')).resolves.toBe(
-          'teardown\n'
-        );
+        await expect(readScriptOutput(path.join(root, 'teardown-log'))).resolves.toBe('teardown\n');
         rebuildRuntime();
       }
       expect(
@@ -290,9 +341,7 @@ describe('workspace registry deleteWorktree', () => {
         data: undefined,
       });
       await expect(fs.stat(worktree.path)).rejects.toThrow();
-      await expect(fs.readFile(path.join(root, 'teardown-log'), 'utf8')).resolves.toBe(
-        'teardown\n'
-      );
+      await expect(readScriptOutput(path.join(root, 'teardown-log'))).resolves.toBe('teardown\n');
     }
   );
 
@@ -300,9 +349,10 @@ describe('workspace registry deleteWorktree', () => {
     const repoPath = await makeRepo(root, 'repo');
     await fs.writeFile(
       path.join(repoPath, '.emdash.json'),
-      JSON.stringify({ scripts: { teardown: 'echo attempted >> ../teardown-log; exit 9' } })
+      JSON.stringify({ scripts: { teardown: 'echo attempted >> ../teardown-log && exit 9' } })
     );
     await wire.client.createWorkspace({ workspaceId: 'ws-repo', path: repoPath });
+    await approveCurrentTeamConfig(wire.client, 'ws-repo');
     const worktree = await createWorktree('ws-repo', 'cold-failure');
     await wire.client.activateWorkspace({ workspaceId: worktree.id });
     rebuildRuntime();
@@ -317,19 +367,18 @@ describe('workspace registry deleteWorktree', () => {
     expect(
       (await wire.client.deleteWorktree({ workspaceId: worktree.id, deleteBranch: false })).success
     ).toBe(true);
-    await expect(fs.readFile(path.join(root, 'teardown-log'), 'utf8')).resolves.toBe('attempted\n');
+    await expect(readScriptOutput(path.join(root, 'teardown-log'))).resolves.toBe('attempted\n');
   });
 
   it('removes an already vanished worktree without trying to run a script there', async () => {
     const repoPath = await makeRepo(root, 'repo');
-    await wire.client.createWorkspace({ workspaceId: 'ws-repo', path: repoPath });
-    const worktree = await createWorktree('ws-repo', 'vanished');
     await fs.writeFile(
-      path.join(worktree.path, '.emdash.json'),
-      JSON.stringify({
-        scripts: { teardown: 'exit 9' },
-      })
+      path.join(repoPath, '.emdash.json'),
+      JSON.stringify({ scripts: { teardown: 'exit 9' } })
     );
+    await wire.client.createWorkspace({ workspaceId: 'ws-repo', path: repoPath });
+    await approveCurrentTeamConfig(wire.client, 'ws-repo');
+    const worktree = await createWorktree('ws-repo', 'vanished');
     await wire.client.refresh({ workspaceId: worktree.id });
     await wire.client.activateWorkspace({ workspaceId: worktree.id });
     await fs.rm(worktree.path, { recursive: true, force: true });
@@ -344,7 +393,12 @@ describe('workspace registry deleteWorktree', () => {
     await createWorktree('ws-repo', 'stuck');
     // The owning repository vanishes while the worktree directory remains: removal has
     // no repository to prune from and cannot converge without user intervention.
-    await fs.rm(repoPath, { recursive: true, force: true });
+    await fs.rm(repoPath, {
+      recursive: true,
+      force: true,
+      maxRetries: 10,
+      retryDelay: 50,
+    });
 
     await clock.advanceBy(2_000);
     const deleted = await wire.client.deleteWorktree({
@@ -414,9 +468,10 @@ describe('workspace registry deleteWorktree', () => {
     const repoPath = await makeRepo(root, 'repo');
     await fs.writeFile(
       path.join(repoPath, '.emdash.json'),
-      JSON.stringify({ scripts: { teardown: 'echo torn down >&2; exit 9' } })
+      JSON.stringify({ scripts: { teardown: 'echo torn down >&2 && exit 9' } })
     );
     await wire.client.createWorkspace({ workspaceId: 'ws-repo', path: repoPath });
+    await approveCurrentTeamConfig(wire.client, 'ws-repo');
     const worktree = await createWorktree('ws-repo', 'torn');
     expect((await wire.client.activateWorkspace({ workspaceId: 'wt-torn' })).success).toBe(true);
 
@@ -452,6 +507,7 @@ describe('workspace registry deleteWorktree', () => {
       JSON.stringify({ scripts: { teardown: 'exit 3' } })
     );
     await wire.client.refresh({ workspaceId: 'ws-repo' });
+    await approveCurrentTeamConfig(wire.client, 'ws-repo');
     expect((await wire.client.activateWorkspace({ workspaceId: 'ws-repo' })).success).toBe(true);
 
     const deleted = await wire.client.deleteWorkspace({ workspaceId: 'ws-repo' });
@@ -476,6 +532,7 @@ describe('workspace registry deleteWorktree', () => {
       JSON.stringify({ scripts: { teardown: 'echo teardown >> ../repo-teardown-log' } })
     );
     await wire.client.refresh({ workspaceId: 'ws-repo' });
+    await approveCurrentTeamConfig(wire.client, 'ws-repo');
     const activated = await wire.client.activateWorkspace({ workspaceId: 'ws-repo' });
     expect(activated.success).toBe(true);
 
@@ -483,7 +540,7 @@ describe('workspace registry deleteWorktree', () => {
     expect(deleted).toEqual({ success: true, data: undefined });
 
     expect(killedPaths).toContain(repoPath);
-    await expect(fs.readFile(path.join(root, 'repo-teardown-log'), 'utf8')).resolves.toBe(
+    await expect(readScriptOutput(path.join(root, 'repo-teardown-log'))).resolves.toBe(
       'teardown\n'
     );
     // Unregister never touches the artifact.

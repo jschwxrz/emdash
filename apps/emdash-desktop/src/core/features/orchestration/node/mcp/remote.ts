@@ -6,7 +6,7 @@ import type { EmdashMcpServer } from './http-server';
 
 type Binding = {
   active: boolean;
-  agreedMinor: number;
+  restrictedWorktrees: boolean;
   daemonId: string;
   proof: string;
   peer: WireTransport;
@@ -58,7 +58,7 @@ export function bindRemoteMcp(
       proof,
       peer,
       active: false,
-      agreedMinor: handshake.agreedMinor,
+      restrictedWorktrees: handshake.server.capabilities?.restrictedWorktrees === true,
       stop: () => {
         disconnect();
         stop();
@@ -76,9 +76,10 @@ export function bindRemoteMcp(
       });
   });
   return {
-    isBound: (id: string, minimumMinor = 5) => {
+    isBound: (id: string) => bindings.get(id)?.active === true,
+    supportsRestrictedWorktree: (id: string) => {
       const binding = bindings.get(id);
-      return !!binding?.active && binding.agreedMinor >= minimumMinor;
+      return !!binding?.active && binding.restrictedWorktrees;
     },
     dispose: () => {
       ready();

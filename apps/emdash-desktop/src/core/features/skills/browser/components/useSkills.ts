@@ -1,8 +1,13 @@
-import type { HostRef } from '@emdash/core/primitives/host/api';
-import { mergeSkillsInstalledState, type CatalogIndex } from '@emdash/core/primitives/skills/api';
+import { hostRefEquals, type HostRef } from '@emdash/core/primitives/host/api';
+import {
+  mergeSkillsInstalledState,
+  resolveSkillUninstallFolder,
+  type CatalogIndex,
+  type CatalogSkill,
+} from '@emdash/core/primitives/skills/api';
 import { useToast } from '@emdash/ui/react/primitives';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useCallback, useMemo } from 'react';
+import { useMemo } from 'react';
 import { getCatalogClient } from '@core/features/catalog/api/browser/client';
 import { log } from '@core/primitives/logging/browser/logger';
 import { useDebounce } from '@core/primitives/react-hooks/browser/useDebounce';
@@ -50,7 +55,7 @@ export function useSkills({ host, searchQuery = '' }: { host: HostRef; searchQue
     },
   });
 
-  const refresh = useCallback(() => refreshMutation.mutate(), [refreshMutation]);
+  const refresh = () => refreshMutation.mutate();
 
   const installMutation = useMutation({
     mutationFn: async (skillId: string) => {
@@ -78,26 +83,26 @@ export function useSkills({ host, searchQuery = '' }: { host: HostRef; searchQue
     },
   });
 
-  const install = useCallback(
-    async (skillId: string): Promise<boolean> => {
-      try {
-        await installMutation.mutateAsync(skillId);
-        return true;
-      } catch {
-        return false;
-      }
-    },
-    [installMutation]
-  );
+  const install = async (skillId: string): Promise<boolean> => {
+    try {
+      await installMutation.mutateAsync(skillId);
+      return true;
+    } catch {
+      return false;
+    }
+  };
 
   const uninstallMutation = useMutation({
-    mutationFn: async (skillId: string) => {
-      const skill =
-        catalog?.skills.find((candidate) => candidate.id === skillId) ??
-        installedLiveSkills.find(
-          (candidate) => candidate.id === skillId || candidate.installId === skillId
+    mutationFn: async (target: { host: HostRef; skill: CatalogSkill }) => {
+      // The list and the host can change while the user confirms.
+      const name = hostRefEquals(target.host, host)
+        ? resolveSkillUninstallFolder(target.skill, installedLiveSkills)
+        : null;
+      if (name === null) {
+        throw new Error(
+          `"${target.skill.displayName}" has changed or is no longer installed. Nothing was removed.`
         );
-      const name = skill?.installId ?? skillId;
+      }
       const skillsClient = await getSkillsClient();
       const result = await skillsClient.remove({ host, name });
       if (!result.success) throw new Error(result.error.message);
@@ -115,17 +120,15 @@ export function useSkills({ host, searchQuery = '' }: { host: HostRef; searchQue
     },
   });
 
-  const uninstall = useCallback(
-    async (skillId: string): Promise<boolean> => {
-      try {
-        await uninstallMutation.mutateAsync(skillId);
-        return true;
-      } catch {
-        return false;
-      }
-    },
-    [uninstallMutation]
-  );
+  /** Uninstalls the installation `skill` was listed as, not whichever one now has its id. */
+  const uninstall = async (skill: CatalogSkill): Promise<boolean> => {
+    try {
+      await uninstallMutation.mutateAsync({ host, skill });
+      return true;
+    } catch {
+      return false;
+    }
+  };
 
   const skillShQuery = useDebounce(searchQuery.trim(), 300);
   const { data: skillShSkills = [], isFetching: isSearchingSkillSh } = useQuery({
@@ -191,8 +194,6 @@ export function useSkills({ host, searchQuery = '' }: { host: HostRef; searchQue
     catalog,
     isLoading,
     isRefreshing: refreshMutation.isPending,
-    searchQuery,
-    filteredSkills,
     installedSkills,
     recommendedSkills,
     skillShSearchSkills,

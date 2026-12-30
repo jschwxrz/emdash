@@ -1,3 +1,4 @@
+import { EmptyState } from '@emdash/ui/react/components';
 import {
   CollectionToolbar,
   CollectionView,
@@ -16,10 +17,6 @@ import {
   createPromptLibraryListView,
   type PromptLibraryListViewModel,
 } from './prompt-library-list-model';
-
-function createPromptId() {
-  return globalThis.crypto?.randomUUID?.() ?? `prompt-${Date.now()}`;
-}
 
 /** Row content (two-line text + tiered actions) — the CollectionView shell owns interaction. */
 function PromptRow({
@@ -94,23 +91,23 @@ export function PromptLibraryView() {
     value: promptLibrary,
     update: updatePromptLibrary,
     isLoading: isPromptLibraryLoading,
+    loadError,
+    reload,
     isSaving: isPromptLibrarySaving,
   } = usePromptLibrary();
   const openPromptModal = useOpenModal('promptModal');
   const openConfirm = useOpenModal('confirmActionModal');
 
-  const isDisabled = isPromptLibraryLoading || isPromptLibrarySaving;
+  const isDisabled = isPromptLibraryLoading || isPromptLibrarySaving || loadError !== null;
 
-  // The prompt-library hook swallows query errors (optimistic updates roll
-  // back instead), so only data and loading are mirrored into the view. While
-  // loading, `value` is a fresh `[]` each render — pass undefined instead so
-  // the snapshot stays stable.
+  // Without loaded prompts, `value` is a fresh `[]` each render — pass undefined
+  // instead so the snapshot stays stable.
   const source = useQueryListSource(
     {
-      data: isPromptLibraryLoading ? undefined : promptLibrary,
+      data: isPromptLibraryLoading || loadError ? undefined : promptLibrary,
       isLoading: isPromptLibraryLoading,
-      isError: false,
-      error: null,
+      isError: loadError !== null,
+      error: loadError,
     },
     (rows: PromptLibraryPrompt[]) => rows
   );
@@ -129,7 +126,7 @@ export function PromptLibraryView() {
   const createPrompt = () => {
     void openPromptModal().then((outcome) => {
       if (!outcome.success) return;
-      upsertPrompt({ id: createPromptId(), ...outcome.data }, 'Prompt added');
+      upsertPrompt({ id: crypto.randomUUID(), ...outcome.data }, 'Prompt added');
     });
   };
 
@@ -180,6 +177,20 @@ export function PromptLibraryView() {
           onItemClick={(prompt) => {
             if (!isDisabled) editPrompt(prompt);
           }}
+          errorSlot={
+            loadError ? (
+              <EmptyState
+                bare
+                label="Could not load prompts."
+                description={loadError.message}
+                action={
+                  <Button variant="secondary" size="sm" onClick={() => void reload()}>
+                    Retry
+                  </Button>
+                }
+              />
+            ) : undefined
+          }
           emptySlot={<PromptsEmptyState hasPrompts={promptLibrary.length > 0} />}
         />
       </view.Root>

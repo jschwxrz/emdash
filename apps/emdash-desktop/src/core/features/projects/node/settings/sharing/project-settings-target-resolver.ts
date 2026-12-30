@@ -22,12 +22,6 @@ export type ProjectSettingsResolvedTarget = ProjectSettingsWriteTargetOption & {
   configPath: string;
 };
 
-function stripTarget(target: ProjectSettingsWriteTargetOption): ProjectSettingsWriteTarget {
-  if (target.type === 'project') return { type: 'project' };
-  if (target.type === 'task') return { type: 'task', taskId: target.taskId };
-  return { type: 'workspace', workspaceId: target.workspaceId };
-}
-
 export function stripResolvedTarget(
   target: ProjectSettingsResolvedTarget
 ): ProjectSettingsWriteTargetOption {
@@ -55,16 +49,9 @@ async function resolveTaskTarget(
   task: TaskTargetRow
 ): Promise<ProjectSettingsResolvedTarget | null> {
   let targetPath: string | null = null;
-  let files: FilesClientScope | null = null;
-  let configPath: string | null = null;
 
   if (task.workspaceId) {
-    const identity = await workspaceIdentity.resolve(task.workspaceId);
-    if (identity) {
-      targetPath = identity.path;
-      files = filesClientScope(project.files.client, identity.path);
-      configPath = project.configPathForDirectory(identity.path);
-    }
+    targetPath = (await workspaceIdentity.resolve(task.workspaceId))?.path ?? null;
   }
 
   const provisionedBranch = getProvisionedWorkspaceBranch({
@@ -78,7 +65,6 @@ async function resolveTaskTarget(
   }
   if (!targetPath) return null;
   if (targetPath === project.repoPath) return null;
-  const resolvedFiles = files ?? project.files;
 
   return {
     type: 'task',
@@ -86,8 +72,8 @@ async function resolveTaskTarget(
     label: task.name,
     path: targetPath,
     ...(task.workspaceId ? { sourceWorkspaceId: task.workspaceId } : {}),
-    files: resolvedFiles,
-    configPath: configPath ?? project.configPathForDirectory(targetPath),
+    files: filesClientScope(project.files.client, targetPath),
+    configPath: project.configPathForDirectory(targetPath),
   };
 }
 
@@ -149,7 +135,7 @@ export async function resolveProjectSettingsTarget(
   resolvedTargets: ProjectSettingsResolvedTarget[]
 ): Promise<ProjectSettingsResolvedTarget | null> {
   const target = resolvedTargets.find(
-    (candidate) => targetKey(stripTarget(candidate)) === targetKey(request.target)
+    (candidate) => targetKey(candidate) === targetKey(request.target)
   );
   if (target) return target;
 

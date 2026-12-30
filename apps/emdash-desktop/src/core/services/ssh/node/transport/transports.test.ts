@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
+import * as sshConfig from '../config/resolve-ssh-config';
 import {
   buildProxyJumpArgs,
   childToDuplex,
@@ -94,6 +95,10 @@ describe('buildProxyJumpArgs', () => {
     expect(buildProxyJumpArgs(jumpSpec, 'dest.internal', 22)).toEqual(expectedArgs);
   });
 
+  it('brackets an IPv6 destination in the -W argument', () => {
+    expect(buildProxyJumpArgs('bastion', '2001:db8::1', 22)).toContainEqual('[2001:db8::1]:22');
+  });
+
   it.each(['-oProxyCommand=evil', 'alice@-bad-host', 'good,-bad', 'bastion:-22'])(
     'rejects option-like or invalid jump specs: %s',
     (jumpSpec) => {
@@ -121,6 +126,27 @@ describe('spawnProxyJump', () => {
     ]);
     transport.cleanup();
     expect(child.killSignals).toContain('SIGTERM');
+  });
+
+  it('uses the resolved Windows ssh executable for ProxyJump', () => {
+    const platform = vi.spyOn(process, 'platform', 'get').mockReturnValue('win32');
+    const executable = vi
+      .spyOn(sshConfig, 'resolveWindowsSshExecutable')
+      .mockReturnValue('C:\\Windows\\System32\\OpenSSH\\ssh.exe');
+    const calls: string[] = [];
+    const child = fakeChild();
+
+    try {
+      spawnProxyJump('bastion', 'dest.internal', 22, (command) => {
+        calls.push(command);
+        return child;
+      });
+    } finally {
+      executable.mockRestore();
+      platform.mockRestore();
+    }
+
+    expect(calls).toEqual(['C:\\Windows\\System32\\OpenSSH\\ssh.exe']);
   });
 });
 

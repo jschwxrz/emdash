@@ -8,8 +8,9 @@ import {
   Tooltip,
 } from '@emdash/ui/react/primitives';
 import { useQuery } from '@tanstack/react-query';
-import { ExternalLink, ImageIcon, Info, Paperclip, XIcon } from 'lucide-react';
+import { ImageIcon, Info, Paperclip, XIcon } from 'lucide-react';
 import React, { useCallback, useState } from 'react';
+import { useAccountSession } from '@core/features/account/api/browser/useAccount';
 import { useAccounts } from '@core/features/integrations/api/browser/use-provider-accounts';
 import { getUpdateStore } from '@core/features/updates/contributions/app-stores';
 import { useModalController } from '@core/manifests/browser/modal-api';
@@ -18,12 +19,10 @@ import { ConfirmButton } from '@core/primitives/keybindings/browser/confirm-butt
 import { defineModal } from '@core/primitives/modals/react';
 import { useAttachments } from '@core/primitives/react-hooks/browser/use-attachments';
 import { cn } from '@core/primitives/styling/browser/cn';
-import { EMDASH_ISSUES_NEW_URL } from '@core/primitives/urls/api/urls';
+import { FEEDBACK_IMAGE_TYPES, selectFeedbackImages } from './feedback-limits';
+import { FeedbackSignIn } from './feedback-sign-in';
+import { GitHubIssueLink } from './github-issue-link';
 import { useFeedbackSubmit } from './use-feedback-submit';
-
-type FeedbackModalArgs = {
-  blurb?: string;
-};
 
 function AttachmentThumbnail({
   name,
@@ -52,8 +51,9 @@ function AttachmentThumbnail({
   );
 }
 
-export function FeedbackModal({ blurb }: FeedbackModalArgs) {
+export function FeedbackModal() {
   const controller = useModalController('feedbackModal');
+  const { data: session } = useAccountSession();
   const [includeDiagnosticLogs, setIncludeDiagnosticLogs] = useState(false);
   const { data: githubAccounts } = useAccounts('github');
   const githubLogin = githubAccounts?.find((account) => account.isDefault)?.login;
@@ -64,21 +64,6 @@ export function FeedbackModal({ blurb }: FeedbackModalArgs) {
     staleTime: Infinity,
   });
   const {
-    attachments,
-    isDraggingOver,
-    fileInputRef,
-    removeAttachment,
-    openFilePicker,
-    handleFileInputChange,
-    handlePaste,
-    handleDrop,
-    handleDragOver,
-    handleDragEnter,
-    handleDragLeave,
-    reset: resetAttachments,
-  } = useAttachments();
-
-  const {
     feedbackDetails,
     setFeedbackDetails,
     contactEmail,
@@ -86,6 +71,7 @@ export function FeedbackModal({ blurb }: FeedbackModalArgs) {
     submitting,
     errorMessage,
     contactEmailError,
+    setErrorMessage,
     clearError,
     clearContactEmailError,
     handleSubmit,
@@ -101,24 +87,62 @@ export function FeedbackModal({ blurb }: FeedbackModalArgs) {
     },
   });
 
-  const handleFormSubmit = useCallback(
-    async (event: React.FormEvent<HTMLFormElement>) => {
-      event.preventDefault();
-      const loadDiagnosticLog = includeDiagnosticLogs
-        ? async () => {
-            const attachment = await (await getHostClient()).getDiagnosticLogAttachment();
-            return new File([attachment.content], attachment.filename, {
-              type: attachment.mimeType,
-            });
-          }
-        : undefined;
-      await handleSubmit(
-        attachments.map((attachment) => attachment.file),
-        loadDiagnosticLog
-      );
+  const selectFiles = useCallback(
+    (files: File[], attachedCount: number) => {
+      const { accepted, error } = selectFeedbackImages(files, attachedCount, includeDiagnosticLogs);
+      setErrorMessage(error);
+      return accepted;
     },
-    [handleSubmit, attachments, includeDiagnosticLogs]
+    [includeDiagnosticLogs, setErrorMessage]
   );
+  const {
+    attachments,
+    isDraggingOver,
+    fileInputRef,
+    removeAttachment,
+    openFilePicker,
+    handleFileInputChange,
+    handlePaste,
+    handleDrop,
+    handleDragOver,
+    handleDragEnter,
+    handleDragLeave,
+    reset: resetAttachments,
+  } = useAttachments({ selectFiles });
+
+  const handleFormSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const loadDiagnosticLog = includeDiagnosticLogs
+      ? async () => {
+          const attachment = await (await getHostClient()).getDiagnosticLogAttachment();
+          return new File([attachment.content], attachment.filename, {
+            type: attachment.mimeType,
+          });
+        }
+      : undefined;
+    await handleSubmit(
+      attachments.map((attachment) => attachment.file),
+      loadDiagnosticLog
+    );
+  };
+
+  const header = (
+    <Dialog.Header>
+      <div className="flex flex-col gap-1">
+        <Dialog.Title>Feedback</Dialog.Title>
+      </div>
+    </Dialog.Header>
+  );
+
+  // The draft lives in this component, so it survives signing in again after a session expires.
+  if (!session?.isSignedIn) {
+    return (
+      <>
+        {header}
+        <FeedbackSignIn notice={errorMessage} onSignedIn={clearError} />
+      </>
+    );
+  }
 
   return (
     <div
@@ -136,12 +160,7 @@ export function FeedbackModal({ blurb }: FeedbackModalArgs) {
           </div>
         </div>
       )}
-      <Dialog.Header>
-        <div className="flex flex-col gap-1">
-          <Dialog.Title>Feedback</Dialog.Title>
-          {blurb ? <Dialog.Description className="text-xs">{blurb}</Dialog.Description> : null}
-        </div>
-      </Dialog.Header>
+      {header}
       <Dialog.Body>
         <form id="feedback-form" className="space-y-4 pt-0.5" onSubmit={handleFormSubmit}>
           <div className="space-y-1.5">
@@ -196,7 +215,10 @@ export function FeedbackModal({ blurb }: FeedbackModalArgs) {
               <label className="flex items-center gap-2 text-sm">
                 <Checkbox
                   checked={includeDiagnosticLogs}
-                  onCheckedChange={(checked) => setIncludeDiagnosticLogs(Boolean(checked))}
+                  onCheckedChange={(checked) => {
+                    setIncludeDiagnosticLogs(Boolean(checked));
+                    if (errorMessage) clearError();
+                  }}
                   disabled={submitting}
                 />
                 <span className="min-w-0">Include diagnostic logs</span>
@@ -206,7 +228,7 @@ export function FeedbackModal({ blurb }: FeedbackModalArgs) {
                   <Tooltip.Trigger>
                     <button
                       type="button"
-                      className="text-muted-foreground mt-1 inline-flex size-4 items-center justify-center hover:text-foreground"
+                      className="mt-1 inline-flex size-4 items-center justify-center text-muted-foreground hover:text-foreground"
                       aria-label="More information about diagnostic logs"
                     >
                       <Info className="size-3.5" aria-hidden="true" />
@@ -219,20 +241,12 @@ export function FeedbackModal({ blurb }: FeedbackModalArgs) {
               </Tooltip.Provider>
             </div>
 
-            <a
-              href={EMDASH_ISSUES_NEW_URL}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="text-muted-foreground inline-flex items-center gap-1 text-xs hover:text-foreground"
-            >
-              <span>Open Github Issue instead</span>
-              <ExternalLink className="size-3" aria-hidden="true" />
-            </a>
+            <GitHubIssueLink />
 
             <input
               ref={fileInputRef}
               type="file"
-              accept="image/*"
+              accept={FEEDBACK_IMAGE_TYPES.join(',')}
               className="hidden"
               multiple
               onChange={handleFileInputChange}
@@ -250,7 +264,10 @@ export function FeedbackModal({ blurb }: FeedbackModalArgs) {
                     key={attachment.id}
                     name={attachment.file.name}
                     previewUrl={attachment.previewUrl}
-                    onRemove={() => removeAttachment(index)}
+                    onRemove={() => {
+                      removeAttachment(index);
+                      if (errorMessage) clearError();
+                    }}
                     disabled={submitting}
                   />
                 ))}
@@ -259,7 +276,7 @@ export function FeedbackModal({ blurb }: FeedbackModalArgs) {
           </div>
 
           {errorMessage ? (
-            <p className="text-destructive text-sm" role="alert">
+            <p className="text-sm text-destructive" role="alert">
               {errorMessage}
             </p>
           ) : null}

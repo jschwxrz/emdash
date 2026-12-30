@@ -1,5 +1,5 @@
 import type { Logger } from '@emdash/shared/logger';
-import { nativePathIdentityKey } from '#primitives/path/api';
+import { pathIdentityKey } from '#primitives/path/api';
 import type { AgentPluginHost } from '#services/agent-plugins/api/plugins';
 import type { PluginScope } from '#services/agent-plugins/api/plugins/capabilities/plugins';
 import { createLocalPluginFs } from '#services/agent-plugins/api/plugins/helpers';
@@ -107,10 +107,14 @@ export class AgentHookInstaller {
         providerId: params.providerId,
         roots,
         isInstalled: async () =>
-          everyAsync(roots, (root) => behavior.getHooksInstalled(createLocalPluginFs(root))),
+          everyAsync(roots, (root) =>
+            behavior.getHooksInstalled(
+              createLocalPluginFs(root, { followLinks: descriptor.scope === 'global' })
+            )
+          ),
         install: async () => {
           for (const root of roots) {
-            const fs = createLocalPluginFs(root);
+            const fs = createLocalPluginFs(root, { followLinks: descriptor.scope === 'global' });
             if (!(await behavior.getHooksInstalled(fs))) {
               await behavior.writeHooks(fs, []);
             }
@@ -128,7 +132,7 @@ export class AgentHookInstaller {
       if (!root) return null;
       const scope: PluginScope =
         descriptor.scope === 'global' ? { kind: 'global' } : { kind: 'workspace', path: root };
-      const fs = createLocalPluginFs(root);
+      const fs = createLocalPluginFs(root, { followLinks: descriptor.scope === 'global' });
       return {
         providerId: params.providerId,
         roots: [root],
@@ -174,14 +178,6 @@ export class AgentHookInstaller {
       release();
       if (this.rootLocks.get(identity) === tail) this.rootLocks.delete(identity);
     }
-  }
-}
-
-function pathIdentityKey(path: string): string {
-  try {
-    return nativePathIdentityKey(path);
-  } catch {
-    return `raw:${path}`;
   }
 }
 

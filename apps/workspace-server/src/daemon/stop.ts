@@ -11,14 +11,13 @@ export type StopDaemonResult = {
 };
 
 export type StopDaemonError = {
-  type: 'signal' | 'timeout' | 'identity';
+  type: 'signal' | 'timeout' | 'identity' | 'io';
   message: string;
 };
 
 export type StopDaemonOptions = {
   socketPath?: string;
   timeoutMs?: number;
-  retryMs?: number;
   signaler?: ProcessSignaler;
   readCommand?: ReadDaemonCommand;
   probe?: (
@@ -36,8 +35,11 @@ export async function stopDaemon(
   const pid = await readPidFile(paths.pidPath);
 
   if (!pid.success) {
-    await removePidFile(paths.pidPath);
-    return ok({ status: 'not-running' as const, paths });
+    if (pid.error.type === 'missing' || pid.error.type === 'invalid') {
+      await removePidFile(paths.pidPath);
+      return ok({ status: 'not-running' as const, paths });
+    }
+    return err({ type: 'io', message: pid.error.message });
   }
 
   const notRunning = async () => {
@@ -79,7 +81,6 @@ async function waitForStopped(
   options: StopDaemonOptions,
   deadline: number
 ): Promise<Result<void, StopDaemonError>> {
-  const retryMs = options.retryMs ?? 50;
   const sleep = options.sleep ?? defaultSleep;
 
   while (Date.now() <= deadline) {
@@ -89,7 +90,7 @@ async function waitForStopped(
     if (!isProcessAlive(pid, signaler) && !health.success) {
       return ok();
     }
-    await sleep(Math.min(retryMs, Math.max(0, deadline - Date.now())));
+    await sleep(Math.min(50, Math.max(0, deadline - Date.now())));
   }
 
   return err({ type: 'timeout', message: `Timed out stopping workspace daemon pid ${pid}` });

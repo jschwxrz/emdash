@@ -21,13 +21,12 @@ import {
 } from '@emdash/wire/state';
 import { computed, makeObservable, observable, runInAction } from 'mobx';
 import {
-  checkoutSelector,
   getSourceControlClient,
   gitFilePath,
 } from '@core/features/source-control/api/browser/client';
 import { getGitRepositoryStore } from '@core/features/source-control/api/browser/stores/source-control-selectors';
 import type { ProviderAccountRef } from '@core/primitives/provider-accounts/api';
-import { runDesktopLiveJob } from '@core/primitives/wire/browser/run-live-job';
+import { runLiveJob } from '@core/primitives/wire/api/run-live-job';
 import { getPullRequestsRuntimeClient } from '@core/services/pull-requests/api/client';
 import { getPrNumber } from '@core/services/pull-requests/api/repository';
 import { sourceControlContract } from '../../api';
@@ -62,6 +61,9 @@ export class GitCheckoutStore {
   private startPromise: Promise<void> | null = null;
   private started = false;
   private syncError: string | null = null;
+  /** Errors of the live states after startup; each clears with that state's next good value. */
+  private statusError: string | null = null;
+  private headError: string | null = null;
   private statusData: CheckoutStatusState | null = null;
   private headData: CheckoutHeadState | null = null;
   private changesMetadata: Cell<CheckoutChangesState> | null = null;
@@ -85,6 +87,8 @@ export class GitCheckoutStore {
       GitCheckoutStore,
       | 'model'
       | 'syncError'
+      | 'statusError'
+      | 'headError'
       | 'statusData'
       | 'headData'
       | 'stagedChanges'
@@ -93,6 +97,8 @@ export class GitCheckoutStore {
     >(this, {
       model: observable.ref,
       syncError: observable,
+      statusError: observable,
+      headError: observable,
       statusData: observable.ref,
       headData: observable.ref,
       stagedChanges: observable.ref,
@@ -108,6 +114,7 @@ export class GitCheckoutStore {
       error: computed,
       statusIssue: computed,
       isPublished: computed,
+      upstreamGone: computed,
       remotesKnown: computed,
       remotesLoading: computed,
       aheadCount: computed,
@@ -127,14 +134,6 @@ export class GitCheckoutStore {
     void this.ensureStarted();
   }
 
-  async resync(): Promise<void> {
-    await this.ensureStarted();
-    const model = this.model;
-    if (!model) return;
-    await Promise.all([model.states.status.refresh(), model.states.head.refresh()]);
-    await this.refreshDiffMetadata();
-  }
-
   async retry(): Promise<void> {
     this.changesRequest += 1;
     this.resetRefreshes();
@@ -146,6 +145,8 @@ export class GitCheckoutStore {
       this.model = null;
       this.startPromise = null;
       this.syncError = null;
+      this.statusError = null;
+      this.headError = null;
       this.statusData = null;
       this.headData = null;
       this.changesMetadata = null;
@@ -232,16 +233,17 @@ export class GitCheckoutStore {
 
   /** Only a failed status read makes file membership unknown. Diff metadata is optional. */
   get statusIssue(): string | undefined {
-    if (this.status?.kind === 'error') return 'Git status unavailable';
+    if (this.status?.kind === 'error' || this.statusError !== null) return 'Git status unavailable';
     if (this.status?.kind === 'too-many-files') return TOO_MANY_FILES_MSG;
     return undefined;
   }
 
   get error(): string | undefined {
     const status = this.status;
+    if (this.statusError !== null) return this.statusError;
     if (status?.kind === 'too-many-files') return TOO_MANY_FILES_MSG;
     if (status?.kind === 'error') return status.message;
-    return this.syncError ?? undefined;
+    return this.headError ?? this.syncError ?? undefined;
   }
 
   get branchName(): string | null {
@@ -280,6 +282,21 @@ export class GitCheckoutStore {
     const head = this.head;
     if (!head || head.kind === 'detached') return false;
     return head.upstream.kind === 'remote';
+  }
+
+  /**
+   * True when a push would recreate this branch's upstream: the branch tracks a same-named
+   * remote branch that has no tracking ref, and pushes go to that same remote.
+   *
+   * The push remote is unknown while remotes load, and null for a deleted pinned remote or a
+   * repository without remotes. A push then targets something else or fails, so none count.
+   */
+  get upstreamGone(): boolean {
+    const head = this.head;
+    if (head?.kind !== 'branch' || head.upstream.kind !== 'remote') return false;
+    const { mergeRef, remote, tracking } = head.upstream;
+    if (tracking.kind !== 'unresolved' || mergeRef !== head.ref) return false;
+    return getGitRepositoryStore(this.projectId)?.pushRemote?.name === remote;
   }
 
   get aheadCount(): number {
@@ -366,14 +383,10 @@ export class GitCheckoutStore {
     const client = await getSourceControlClient();
     const remote = repository?.pushRemote?.name;
     const pushedHead = this.pullRequestHead(repository);
-    const result = await runDesktopLiveJob(
-      sourceControlContract.checkout.push,
-      client.checkout.push,
-      {
-        ...checkoutSelector(this.workspaceId),
-        options: remote ? { remote } : undefined,
-      }
-    );
+    const result = await runLiveJob(sourceControlContract.checkout.push, client.checkout.push, {
+      workspaceId: this.workspaceId,
+      options: remote ? { remote } : undefined,
+    });
     if (result.success) this.refreshPullRequestsAfterPush(pushedHead);
     return result;
   }
@@ -397,11 +410,11 @@ export class GitCheckoutStore {
     const model = await this.requireModel();
     const client = await getSourceControlClient();
     const pushedHead = this.pullRequestHead(repository);
-    const result = await runDesktopLiveJob(
+    const result = await runLiveJob(
       sourceControlContract.checkout.publish,
       client.checkout.publish,
       {
-        ...checkoutSelector(this.workspaceId),
+        workspaceId: this.workspaceId,
         remote,
         credentialAccount,
       }
@@ -463,11 +476,9 @@ export class GitCheckoutStore {
 
   async pull() {
     const client = await getSourceControlClient();
-    return runDesktopLiveJob(
-      sourceControlContract.checkout.pull,
-      client.checkout.pull,
-      checkoutSelector(this.workspaceId)
-    );
+    return runLiveJob(sourceControlContract.checkout.pull, client.checkout.pull, {
+      workspaceId: this.workspaceId,
+    });
   }
 
   private get status(): CheckoutStatusState | null {
@@ -508,7 +519,7 @@ export class GitCheckoutStore {
         scope,
         lingerMs: 15_000,
       });
-      const model = checkoutRemote(checkoutSelector(this.workspaceId));
+      const model = checkoutRemote({ workspaceId: this.workspaceId });
       const changesMetadata = cell(emptyCheckoutChangesState());
       const baseChanges = derived(() =>
         projectCheckoutChanges(snapshot(model.states.status).value, snapshot(changesMetadata).value)
@@ -539,6 +550,12 @@ export class GitCheckoutStore {
             setHead: (head) => {
               this.headData = head;
               this.revision += 1;
+            },
+            setStatusError: (error) => {
+              this.statusError = error;
+            },
+            setHeadError: (error) => {
+              this.headError = error;
             },
           }),
         { timeoutMs: CHECKOUT_MODEL_STARTUP_TIMEOUT_MS }
@@ -620,7 +637,7 @@ export class GitCheckoutStore {
     }
     const request = ++this.changesRequest;
     const client = await getSourceControlClient();
-    const selector = checkoutSelector(this.workspaceId);
+    const selector = { workspaceId: this.workspaceId };
     const [stagedResult, unstagedResult] = await Promise.all([
       client.checkout.getChangedFiles({ ...selector, target: { kind: 'staged-vs-head' } }),
       client.checkout.getChangedFiles({ ...selector, target: { kind: 'working-vs-index' } }),
@@ -676,12 +693,19 @@ async function settleMutation<
   return invocation.result;
 }
 
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 function waitForCheckoutModel(
   model: CheckoutRemoteMember,
   scope: Scope,
   handlers: {
     setStatus(status: CheckoutStatusState): void;
     setHead(head: CheckoutHeadState): void;
+    /** Report a live error once the model has started, and null when the state is good again. */
+    setStatusError(error: string | null): void;
+    setHeadError(error: string | null): void;
   }
 ): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -699,9 +723,12 @@ function waitForCheckoutModel(
       (current) => {
         runInAction(() => {
           if (current.status === 'error') {
-            reject(current.error);
+            if (resolved) handlers.setStatusError(errorMessage(current.error));
+            else reject(current.error);
             return;
           }
+          // Loading again after an error still carries the old value.
+          if (current.status !== 'loading') handlers.setStatusError(null);
           if (!current.value) return;
           handlers.setStatus(current.value);
           hasStatus = true;
@@ -715,9 +742,11 @@ function waitForCheckoutModel(
       (current) => {
         runInAction(() => {
           if (current.status === 'error') {
-            reject(current.error);
+            if (resolved) handlers.setHeadError(errorMessage(current.error));
+            else reject(current.error);
             return;
           }
+          if (current.status !== 'loading') handlers.setHeadError(null);
           if (!current.value) return;
           handlers.setHead(current.value);
           hasHead = true;

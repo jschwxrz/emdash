@@ -13,7 +13,6 @@ import type {
 import { err, ok, type Result } from '@emdash/shared';
 import { createScope } from '@emdash/shared/concurrency';
 import { waitFor } from '@emdash/shared/testing';
-import { WireError } from '@emdash/wire/rpc';
 import { cell, observe, remote, snapshot, whenReady } from '@emdash/wire/state';
 import { createTestWire } from '@emdash/wire/testing';
 import { describe, expect, it, vi } from 'vitest';
@@ -26,10 +25,6 @@ import { getProjectPathStatus } from './operations/project-path-status';
 import { createProjectsWireController } from './wire-controller';
 
 describe('Projects Wire attachments', () => {
-  it('does not expose renderer-driven Project opening', () => {
-    expect(projectsWireContract).not.toHaveProperty('openProject');
-  });
-
   it('leases tracked attachment state and forwards recovery through Projects ownership', async () => {
     const state = cell<ProjectAttachmentState>({
       kind: 'attached',
@@ -330,27 +325,6 @@ describe('Projects Wire repository trust', () => {
         safeDirectory: '/workspace',
       });
       expect(local.git.trustRepository).not.toHaveBeenCalled();
-    } finally {
-      await dispose();
-    }
-  });
-
-  it('explains when the workspace server is too old to trust repositories', async () => {
-    const { remote, wire, dispose } = setup();
-    remote.git.trustRepository.mockRejectedValueOnce(
-      new WireError('UNKNOWN_PROCEDURE', "Unknown procedure 'git.trustRepository'")
-    );
-    try {
-      await expect(
-        wire.client.trustRepository({
-          host: sshHost,
-          path: '/workspace',
-          safeDirectory: '/workspace',
-        })
-      ).resolves.toEqual({
-        success: false,
-        error: { type: 'unsupported', message: expect.stringContaining('too old') },
-      });
     } finally {
       await dispose();
     }

@@ -3,7 +3,7 @@
  * names, including `__proto__` and `constructor`, any field values) and every config file the user
  * already has:
  * - writing the servers and reading them back gives the same canonical servers (agents that reject
- *   `oauth: false` leave it out);
+ *   `oauth: false` leave it out, and Prime Agent keeps only whether OAuth is on);
  * - the user's other settings in the file survive the write;
  * - removing one server removes exactly that server and keeps everything else;
  * - writing the same servers twice leaves the same file;
@@ -13,15 +13,26 @@
  * - dfe6d6936e (#3483) prototype-chain lookups: removing an absent `__proto__` server rewrote files
  * - b39949b266 (#3059) Prime Agent dropped canonical fields (`oauth`, `cwd`, `timeout`) on write
  * - 324c9305c0 (#2641) OpenCode wrote every MCP server as enabled, re-enabling disabled ones
+ * - cee9e971b5 (#4046) Bob read `oauth: false` back as `{ enabled: false }`
+ * - 408955a213 Prime Agent wrote `oauth: { enabled: false, ... }` as `oauth: true`
  */
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import {
   mcpServerToRegistration,
   registrationToMcpServer,
   type McpServer,
 } from '@emdash/core/primitives/mcp/api';
+import { AgentConfigRuntime } from '@emdash/core/runtimes/agent-config/node';
+import { AgentPluginHost } from '@emdash/core/services/agent-plugins/api/plugins';
 import type { PluginFs } from '@emdash/core/services/agent-plugins/api/plugins';
+import { createLocalPluginFs } from '@emdash/core/services/agent-plugins/api/plugins/helpers';
+import type { IExecutionContext } from '@emdash/core/services/exec/api';
+import { createScope } from '@emdash/shared/concurrency';
+import { noopLogger } from '@emdash/shared/logger';
 import fc from 'fast-check';
-import { parse as parseTOML } from 'smol-toml';
+import { parse as parseTOML, stringify as stringifyTOML } from 'smol-toml';
 import { describe, expect, it } from 'vitest';
 import { pluginRegistry } from '../registry';
 
@@ -41,14 +52,10 @@ function memoryFs(initial: Record<string, string> = {}) {
   return { fs, store, writes };
 }
 
-/** Left out until their adapters keep every field: Qwen (HTTP servers) and Bob (`oauth`). */
-const KNOWN_LIVE = new Set(['qwen', 'bob']);
-
-const adapters = pluginRegistry
+const allMcpAdapters = pluginRegistry
   .getAll()
   .filter((plugin) => plugin.capabilities.mcp.kind === 'supported' && plugin.behavior.mcp)
-  .map((plugin) => plugin.metadata.id)
-  .filter((id) => !KNOWN_LIVE.has(id));
+  .map((plugin) => plugin.metadata.id);
 
 /** Agents that reject `oauth: false`, so their adapters leave the opt-out out. */
 const OAUTH_FALSE_DROPPED = new Set(['codex', 'claude', 'droid']);
@@ -79,7 +86,10 @@ const httpServer = fc.record(
     headers: stringMap,
     enabled: fc.boolean(),
     timeout: fc.integer({ min: 1, max: 600_000 }),
-    oauth: fc.constant(false as const),
+    oauth: fc.oneof(
+      fc.constant(false as const),
+      fc.record({ enabled: fc.boolean(), clientId: text }, { requiredKeys: [] })
+    ),
   },
   { requiredKeys: ['url'] }
 );
@@ -117,10 +127,19 @@ function parseFile(path: string, content: string): Record<string, unknown> {
 
 /** The servers an adapter is expected to read back after writing `servers`. */
 function expected(id: string, servers: McpServer[]): McpServer[] {
-  if (!OAUTH_FALSE_DROPPED.has(id)) return canonical(servers);
   return canonical(
-    servers.map(({ oauth, ...server }) => (oauth === false ? server : { ...server, oauth }))
+    servers.map((server) => ({ ...server, oauth: expectedOauth(id, server.oauth) }))
   );
+}
+
+function expectedOauth(id: string, oauth: McpServer['oauth']): McpServer['oauth'] {
+  if (oauth === undefined) return undefined;
+  if (oauth === false) return OAUTH_FALSE_DROPPED.has(id) ? undefined : false;
+  // Prime Agent stores a boolean, so only on or off survives.
+  if (id === 'prime-agent') return oauth.enabled === false ? false : {};
+  // Bob writes `oauth: false` as `{ enabled: false }`, so exactly that object reads back as false.
+  if (id === 'bob' && oauth.enabled === false && Object.keys(oauth).length === 1) return false;
+  return oauth;
 }
 
 function canonical(servers: Array<{ name: string } & Record<string, unknown>>): McpServer[] {
@@ -160,8 +179,131 @@ function userFile(path: string, settings: Record<string, unknown>): string {
   return `${JSON.stringify(settings, null, 2)}\n`;
 }
 
+async function filesUnder(root: string): Promise<string[]> {
+  const entries = await readdir(root, { withFileTypes: true });
+  const files: string[] = [];
+  for (const entry of entries) {
+    const absolute = path.join(root, entry.name);
+    if (entry.isDirectory()) files.push(...(await filesUnder(absolute)));
+    else files.push(absolute);
+  }
+  return files;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object';
+}
+
+function findServerMap(value: unknown): Record<string, Record<string, unknown>> | undefined {
+  if (!isRecord(value)) return undefined;
+  if (isRecord(value.local) && isRecord(value.docs)) {
+    return value as Record<string, Record<string, unknown>>;
+  }
+  for (const child of Object.values(value)) {
+    const found = findServerMap(child);
+    if (found) return found;
+  }
+  return undefined;
+}
+
 describe('MCP config adapters', () => {
-  it.each(adapters)('%s round-trips servers and keeps the rest of the file', async (id) => {
+  it('keeps colliding outer keys distinct through AgentConfigRuntime and AgentPluginHost', async () => {
+    const home = await mkdtemp(path.join(tmpdir(), 'emdash-mcp-runtime-'));
+    const scope = createScope({ label: 'mcp-config-key-regression', logger: noopLogger });
+    const exec = {
+      exec: async () => ({ stdout: '', stderr: '' }),
+      execStreaming: async () => ({ exitCode: 0 }),
+      dispose: () => {},
+    } as unknown as IExecutionContext;
+    const host = new AgentPluginHost({
+      scope,
+      registry: pluginRegistry,
+      exec,
+      dependencies: {
+        resolve: async (id) => ({
+          success: true as const,
+          data: {
+            id,
+            command: 'fake-agent',
+            path: '/opt/fake-agent',
+            realpath: '/opt/fake-agent',
+            source: { kind: 'auto' as const },
+          },
+        }),
+      },
+      fs: createLocalPluginFs(home),
+      env: async () => ({ HOME: home, PATH: '/bin' }),
+      homeDir: home,
+      platform: 'linux',
+    });
+    const runtime = new AgentConfigRuntime({
+      scope,
+      agentHost: host,
+      ptySpawner: {
+        spawn: () => {
+          throw new Error('not used');
+        },
+      },
+      logger: noopLogger,
+      platform: 'linux',
+    });
+
+    try {
+      for (const id of allMcpAdapters) {
+        await rm(home, { recursive: true, force: true });
+        await mkdir(home, { recursive: true });
+        const written = await host.writeMcpServers(id, [
+          { name: 'local', transport: 'stdio', command: 'node' },
+          {
+            name: 'docs',
+            transport: 'http',
+            type: 'http',
+            url: 'https://old.example/mcp',
+          },
+        ]);
+        expect(written.success).toBe(true);
+        const configFiles = await filesUnder(home);
+        expect(configFiles.length).toBeGreaterThan(0);
+        const configPath = configFiles.find((file) => /\.(json|toml)$/.test(file));
+        expect(configPath).toBeDefined();
+        const original = await readFile(configPath!, 'utf8');
+        const parsed = parseFile(configPath!, original);
+        const serverMap = findServerMap(parsed);
+        expect(serverMap).toBeDefined();
+        serverMap!.local.name = 'docs';
+        serverMap!.docs.name = '';
+        await writeFile(
+          configPath!,
+          configPath!.endsWith('.toml')
+            ? stringifyTOML(parsed as Record<string, unknown>)
+            : JSON.stringify(parsed, null, 2) + '\n'
+        );
+
+        const listed = await runtime.mcp.refresh();
+        const docs = listed.find((server) => server.name === 'docs');
+        expect(docs?.providers).toEqual([id]);
+        const saved = await runtime.mcp.saveServer({
+          ...docs!,
+          url: 'https://new.example/mcp',
+          providers: [id],
+        });
+        expect(saved.success).toBe(true);
+        const reread = await host.readMcpServers(id);
+        expect(reread.success).toBe(true);
+        expect(reread.success && reread.data.map((server) => server.name)).toEqual([
+          'local',
+          'docs',
+        ]);
+        expect(reread.success && reread.data.find((server) => server.name === 'docs')?.url).toBe(
+          'https://new.example/mcp'
+        );
+      }
+    } finally {
+      await runtime.dispose();
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+  it.each(allMcpAdapters)('%s round-trips servers and keeps the rest of the file', async (id) => {
     const plugin = pluginRegistry.get(id)!;
     const capability = plugin.capabilities.mcp;
     if (capability.kind !== 'supported') return;

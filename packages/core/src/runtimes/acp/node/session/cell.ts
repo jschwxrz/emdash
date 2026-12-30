@@ -7,6 +7,11 @@ import type {
 import type { Result } from '@emdash/shared';
 import { ok, toSerializedError } from '@emdash/shared';
 import { redactSecrets } from '@emdash/shared/logger';
+import {
+  runWithTimeout,
+  TimeoutError,
+  type RunWithTimeoutOptions,
+} from '@emdash/shared/scheduling';
 import type {
   AcpCancelTurnError,
   AcpPermissionRequest,
@@ -50,7 +55,10 @@ import {
   SessionMachine,
   type SessionMachineContext,
 } from '#runtimes/acp/node/machine/machine';
-import { createMachineEffectDriver, type MachineEffectDriver } from '../machine/primitive';
+import {
+  createMachineEffectDriver,
+  type MachineEffectDriver,
+} from '../machine/primitive/machine-effects';
 import type { PromptAcceptance, SessionCellDeps, SessionPromptResult } from './cell-deps';
 import { PermissionBroker } from './permission-broker';
 import { RawAcpLog, type RawAcpEvent } from './raw-log';
@@ -68,6 +76,9 @@ export type SessionConfigCatalog =
       config: Pick<SessionConfigState, 'options'>;
     };
 
+/** How long the agent may take to answer one option change, unless the caller sets a limit. */
+export const OPTION_TIMEOUT_MS = 60_000;
+
 export class SessionCell {
   readonly machine: SessionMachine;
   readonly transcript: AcpTranscriptParser;
@@ -78,7 +89,6 @@ export class SessionCell {
   readonly mcpStartupFailures = new Map<string, string>();
   private readonly permissions = new PermissionBroker();
   private handoffRequest: string | undefined;
-  private _acpSessionId: string;
   private configCatalogState: SessionConfigCatalog['kind'] = 'pending';
   private quiesceTimer: ReturnType<typeof setTimeout> | null = null;
   /** Queued prompts dequeued after the connection closed: they never reached the agent. */
@@ -98,9 +108,10 @@ export class SessionCell {
   private readonly effectDriver: MachineEffectDriver<Effect>;
   private preparedPromptEffects: Effect[] | null = null;
   private disposed = false;
+  private optionRequests = 0;
+  private lastAnsweredOption = 0;
 
   constructor(private readonly deps: SessionCellDeps) {
-    this._acpSessionId = deps.acpSessionId;
     this.machine = new SessionMachine(deps.conversationId);
     this.transcript = new AcpTranscriptParser({ conversationId: deps.conversationId });
     this.subagents = new SubagentTranscripts(
@@ -136,7 +147,7 @@ export class SessionCell {
   }
 
   get acpSessionId(): string {
-    return this._acpSessionId;
+    return this.deps.acpSessionId;
   }
 
   get sessionGone(): boolean {
@@ -145,11 +156,6 @@ export class SessionCell {
 
   get finalHistory() {
     return this.finalHistoryValue;
-  }
-
-  setAcpSessionId(sessionId: string): void {
-    this._acpSessionId = sessionId;
-    this.rawLog.setAcpSessionId(sessionId);
   }
 
   get sessionState(): SessionState {
@@ -513,9 +519,14 @@ export class SessionCell {
     return response;
   }
 
+  /**
+   * Changes one option at the agent. An agent that does not answer within `limits` fails the
+   * change; if it answers later, the session still shows the configuration it reports.
+   */
   async setOption(
     configId: string,
-    value: string | boolean
+    value: string | boolean,
+    limits: RunWithTimeoutOptions = { timeoutMs: OPTION_TIMEOUT_MS }
   ): Promise<Result<void, AcpSetOptionError>> {
     const option = this.config.options?.find((item) => item.id === configId);
     if (!option || !acceptsProviderValue(option, value)) {
@@ -529,22 +540,37 @@ export class SessionCell {
       ['invalid_state', 'set_config_failed']
     );
     if (!allowed.success) return allowed;
-    if (!this.deps.agent.setSessionConfigOption) {
+    const { agent } = this.deps;
+    if (!agent.setSessionConfigOption) {
       return acpErr.setConfigFailed({
         name: 'UnsupportedOption',
         message: 'Agent does not support configuration updates',
       });
     }
+    const request = {
+      sessionId: this.acpSessionId,
+      configId,
+      ...(typeof value === 'boolean' ? { type: 'boolean', value } : { value }),
+    } satisfies SetSessionConfigOptionRequest;
     try {
-      const response = await this.deps.agent.setSessionConfigOption({
-        sessionId: this.acpSessionId,
-        configId,
-        ...(typeof value === 'boolean' ? { type: 'boolean', value } : { value }),
-      } satisfies SetSessionConfigOptionRequest);
-      this.seedTranscriptMeta({ configOptions: response.configOptions });
+      await runWithTimeout(async () => {
+        const order = ++this.optionRequests;
+        const response = await agent.setSessionConfigOption!(request);
+        if (this.disposed) throw new Error('The agent session has ended.');
+        // Each answer carries the whole catalog, so a late one must not replace a newer one.
+        if (order < this.lastAnsweredOption) return;
+        this.lastAnsweredOption = order;
+        this.seedTranscriptMeta({ configOptions: response.configOptions });
+      }, limits);
       return ok();
     } catch (error) {
-      return acpErr.setConfigFailed(toSerializedError(error));
+      return acpErr.setConfigFailed(
+        toSerializedError(
+          error instanceof TimeoutError
+            ? new Error('The agent did not answer the option change in time.')
+            : error
+        )
+      );
     }
   }
 
@@ -1014,7 +1040,7 @@ export class SessionCell {
 
   /**
    * The last state of each subagent before this cell goes away: its row with any open run
-   * marked `unknown` (no longer observed), its config and its committed transcript position.
+   * marked `unknown` (no longer observed) and its config.
    */
   subagentFinalSnapshots(): Array<{
     sessionId: string;

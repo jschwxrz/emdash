@@ -20,6 +20,8 @@ export interface CachedProfile {
 
 export interface SignInResult {
   user: AccountUser;
+  /** Why the provider token could not be stored. The Emdash session was saved. */
+  providerTokenWarning?: string;
 }
 
 export interface LinkProviderAccountResult {
@@ -49,6 +51,17 @@ export interface RenewedProviderToken {
   expiresAt?: number;
 }
 
+export interface FeedbackAttachment {
+  filename: string;
+  mimeType: string;
+  bytes: Uint8Array;
+}
+
+export interface FeedbackSubmission {
+  content: string;
+  files: FeedbackAttachment[];
+}
+
 export interface SignInExchange {
   sessionToken: string;
   user: AccountUser;
@@ -59,5 +72,3 @@ export interface SessionSnapshot {
   token: string | null;
   profile: CachedProfile | null;
 }
-
-export type SessionValidationResult = 'valid' | 'invalid' | 'unknown';

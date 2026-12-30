@@ -2,12 +2,10 @@ import { useCommands } from '@components/contexts/CommandsContext';
 import { useStreamAnimation } from '@components/contexts/StreamContext';
 import { useTheme } from '@components/contexts/ThemeContext';
 import { BlockFrame } from '@components/engine/block-frame';
-import {
-  MentionAtIcon,
-  MentionFileIcon,
-  MentionIssueIcon,
-  MentionSymbolIcon,
-} from '@components/primitives/icons';
+import { MentionAtIcon } from '@components/primitives/icons/MentionAtIcon';
+import { MentionFileIcon } from '@components/primitives/icons/MentionFileIcon';
+import { MentionIssueIcon } from '@components/primitives/icons/MentionIssueIcon';
+import { MentionSymbolIcon } from '@components/primitives/icons/MentionSymbolIcon';
 import type { BulletLayout, LineLayout, ProseLaidOut } from '@core/layout/layout-types';
 import { mentionDisplayText } from '@core/markdown/document';
 import type { InlineMention, InlineRun } from '@core/markdown/document';
@@ -26,6 +24,8 @@ import {
   pline,
   pquoteRail,
   quoteRailBar,
+  strikeFragment,
+  strikeLinkFragment,
 } from './prose.css';
 import { streamWord } from '@styles/effects.css';
 
@@ -41,6 +41,7 @@ type CompactTextRun = {
 
 type CompactCodeRun = {
   readonly kind: 'code';
+  readonly href?: string;
 };
 
 type CompactBreakRun = {
@@ -97,7 +98,9 @@ function toCompactRun(run: InlineRun): CompactRun {
       href: run.href !== undefined ? detachString(run.href) : undefined,
     };
   }
-  if (run.kind === 'code') return CODE_RUN;
+  if (run.kind === 'code') {
+    return run.href === undefined ? CODE_RUN : { kind: 'code', href: detachString(run.href) };
+  }
   if (run.kind === 'break') return BREAK_RUN;
   return {
     kind: 'mention',
@@ -122,6 +125,7 @@ function compactRunMatches(compact: CompactRun, run: InlineRun | undefined): boo
       compact.href === run.href
     );
   }
+  if (compact.kind === 'code' && run.kind === 'code') return compact.href === run.href;
   if (compact.kind === 'mention' && run.kind === 'mention') {
     return (
       compact.label === run.label &&
@@ -153,8 +157,9 @@ function fragKey(run: CompactRun, variant: string): string {
 }
 
 function fragVisualClass(run: CompactRun, variant: string): string {
-  if (['h1', 'h2', 'h3', 'h4', 'h5', 'h6'].includes(variant)) return '';
-  if (run.kind === 'code') return inlineCodeChip;
+  const strike = run.kind === 'text' && run.strike ? strikeFragment : '';
+  if (['h1', 'h2', 'h3', 'h4', 'h5', 'h6'].includes(variant)) return strike;
+  if (run.kind === 'code') return run.href ? `${inlineCodeChip} ${linkFragment}` : inlineCodeChip;
   if (run.kind === 'mention') {
     const mention = run;
     // Slash-command chips use a dedicated style.
@@ -164,8 +169,10 @@ function fragVisualClass(run: CompactRun, variant: string): string {
     if (mention.mentionKind) return mentionChipByKind[mention.mentionKind] ?? mentionChip;
     return mentionPlain;
   }
-  if (run.kind === 'text' && run.href) return linkFragment;
-  return '';
+  if (run.kind === 'text' && run.href) {
+    return strike ? `${linkFragment} ${strikeLinkFragment}` : linkFragment;
+  }
+  return strike;
 }
 
 // ── Word-splitting for streaming animation ────────────────────────────────────
@@ -261,7 +268,7 @@ function ProseFragment(props: {
   const visualCls = fragVisualClass(run, props.variant);
   const cls = visualCls ? `${moduleCls} ${visualCls}` : moduleCls;
 
-  if (run.kind === 'text' && run.href) {
+  if ((run.kind === 'text' || run.kind === 'code') && run.href) {
     const href = run.href;
     const classification = () => commands().classifyLink?.(href);
 
@@ -465,6 +472,7 @@ function ProseBullet(props: { bullet: BulletLayout }) {
       style={{
         left: `${props.bullet.x}px`,
         top: `${props.bullet.top}px`,
+        transform: props.bullet.alignEnd ? 'translate(-100%, -50%)' : undefined,
         'user-select': 'none',
       }}
       aria-hidden="true"
@@ -671,8 +679,8 @@ export function Prose(props: ProseProps) {
           lineWords += wc;
         }
 
-        // Also reuse if the previous frame had a cached wordCount of 0 (e.g. from
-        // non-streaming) or had identical content with no streaming spans needed.
+        // Also reuse the previous line when neither frame needs streaming spans
+        // and the content is identical.
         if (
           prev !== undefined &&
           prev.fragWordOffsets === undefined &&

@@ -1,7 +1,7 @@
-import { readdir, readFile, stat } from 'node:fs/promises';
+import { lstat, readdir, readFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { listGitWorktrees, shortBranchName, type GitWorktreeListEntry } from '#primitives/git/api';
-import type { BoundExec } from '#services/exec/api';
+import { ExecError, type BoundExec } from '#services/exec/api';
 import { isLeadingDashRef, type WorkspaceGitObservations } from '../../api/schemas';
 import type { RegistryGitContext } from '../git-context';
 
@@ -44,10 +44,6 @@ export type ObserveWorkspaceGitOptions = {
   untrackedCache?: UntrackedLinesCache;
   untrackedByteBudget?: number;
   /** Per-scan-cycle cache; absent = resolve per workspace (single-workspace scans). */
-  remoteUrlCache?: RemoteUrlCache;
-};
-
-export type ObserveWorkspaceGitRefsOptions = {
   remoteUrlCache?: RemoteUrlCache;
 };
 
@@ -123,12 +119,11 @@ export async function observeWorkspaceGit(
     const untrackedAdded = await countUntrackedLines(workspacePath, status.untracked, options);
     const tracked = await readTrackedDiffStats(exec);
     const diffStats =
-      tracked === null && untrackedAdded === null
+      tracked === null
         ? null
-        : {
-            added: (tracked?.added ?? 0) + (untrackedAdded ?? 0),
-            deleted: tracked?.deleted ?? 0,
-          };
+        : untrackedAdded === null
+          ? { added: tracked.added, deleted: tracked.deleted }
+          : { added: tracked.added + untrackedAdded, deleted: tracked.deleted };
     return {
       branch,
       dirty: status.dirty,
@@ -155,8 +150,7 @@ export async function observeWorkspaceGit(
 export async function observeWorkspaceGitRefs(
   git: RegistryGitContext,
   workspacePath: string,
-  previous: WorkspaceGitObservations | null,
-  options: ObserveWorkspaceGitRefsOptions = {}
+  previous: WorkspaceGitObservations | null
 ): Promise<WorkspaceGitObservations | null> {
   await git.locks.whenUnlocked(workspacePath);
   const exec = git.exec(workspacePath);
@@ -166,7 +160,7 @@ export async function observeWorkspaceGitRefs(
       readHeadOid(exec),
       readDivergence(exec),
     ]);
-    const identity = await readBranchIdentity(exec, branch, options.remoteUrlCache);
+    const identity = await readBranchIdentity(exec, branch);
     return {
       branch,
       dirty: previous?.dirty ?? false,
@@ -221,7 +215,7 @@ type BranchIdentity = {
 async function readBranchIdentity(
   exec: BoundExec,
   branch: string | null,
-  remoteUrlCache: RemoteUrlCache | undefined
+  remoteUrlCache?: RemoteUrlCache
 ): Promise<BranchIdentity> {
   if (branch === null) return { upstream: null, prBreadcrumb: null };
   let stdout: string;
@@ -315,8 +309,17 @@ async function readTrackedDiffStats(
       maxBuffer: STATUS_MAX_BUFFER,
     }));
   } catch {
-    // Unborn HEAD: no tracked baseline; untracked counting carries the additions.
-    return { added: 0, deleted: 0 };
+    // An unborn repository has no tracked baseline. Other failures leave the
+    // tracked component unavailable so callers do not report false zeroes.
+    try {
+      await exec.exec(['rev-parse', '--verify', '-q', 'HEAD'], {
+        timeoutMs: EXEC_TIMEOUT_MS,
+        maxBuffer: STATUS_MAX_BUFFER,
+      });
+    } catch (error) {
+      return isUnbornHeadFailure(error) ? { added: 0, deleted: 0 } : null;
+    }
+    return null;
   }
   let added = 0;
   let deleted = 0;
@@ -327,6 +330,10 @@ async function readTrackedDiffStats(
     deleted += parseNumstatValue(rawDeleted);
   }
   return { added, deleted };
+}
+
+function isUnbornHeadFailure(error: unknown): boolean {
+  return error instanceof ExecError && error.exitCode === 1;
 }
 
 function parseNumstatValue(value: string | undefined): number {
@@ -356,7 +363,12 @@ async function countUntrackedLines(
   let bytesRead = 0;
   for (const relativePath of untracked) {
     try {
-      const info = await stat(join(workspacePath, relativePath));
+      const info = await lstat(join(workspacePath, relativePath));
+      if (info.isSymbolicLink()) {
+        cache?.set(relativePath, { size: info.size, mtimeMs: info.mtimeMs, lines: 1 });
+        added += 1;
+        continue;
+      }
       if (!info.isFile()) continue;
 
       const hit = cache?.get(relativePath);

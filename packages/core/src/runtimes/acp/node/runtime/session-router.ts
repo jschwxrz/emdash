@@ -316,8 +316,15 @@ export class SessionRouter implements InboundRouter {
     return {
       claim: (acpSessionId, conversationId) => {
         const routed = this.register(processOwner, acpSessionId, conversationId);
-        const own = ended ? [] : state.held.filter(([, p]) => p.sessionId === acpSessionId);
-        state.held = state.held.filter((update) => !own.includes(update));
+        const own: typeof state.held = [];
+        if (!ended) {
+          const remaining: typeof state.held = [];
+          for (const update of state.held) {
+            if (update[1].sessionId === acpSessionId) own.push(update);
+            else remaining.push(update);
+          }
+          state.held = remaining;
+        }
         end();
         if (routed) for (const [c, p, e] of own) this.onSessionUpdate(c, p, e);
         return routed;
@@ -353,13 +360,6 @@ export class SessionRouter implements InboundRouter {
     const route = this.childRoutes.get(processOwner)?.get(claim.childSessionId);
     if (route?.conversationId !== conversationId || route.claim?.token !== claim.token) return;
     route.claim = null;
-  }
-
-  /** Children announced into `conversationId` that have not reported `idle`. */
-  activeChildSessionIds(processOwner: string, conversationId: string): string[] {
-    return [...(this.childRoutes.get(processOwner) ?? [])]
-      .filter(([, route]) => route.conversationId === conversationId && route.active)
-      .map(([childSessionId]) => childSessionId);
   }
 
   childTranscriptRoute(

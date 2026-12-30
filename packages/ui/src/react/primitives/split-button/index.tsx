@@ -11,12 +11,9 @@
  */
 
 import { DropdownMenu } from '@react/primitives/dropdown-menu';
-import { controlVariants } from '@styles/recipes/control';
 import { cx } from '@styles/utilities/cx';
 import { ChevronDownIcon } from 'lucide-react';
-// Relative type import: the dts emitter rewrites `@styles/*` type imports to a
-// dangling relative path, silently degrading the variant prop types.
-import type { ControlVariantProps } from '../../../styles/recipes/control';
+import * as React from 'react';
 import {
   Button,
   resolveButtonControlVariant,
@@ -24,22 +21,20 @@ import {
   type ButtonVariant,
 } from '../button';
 import * as styles from './split-button.css';
-
-export type SplitButtonOptionTone = 'neutral' | 'accept' | 'reject';
+import { controlVariants } from '@styles/recipes/control.css';
 
 export type SplitButtonOption = {
   id: string;
   label: string;
   /** Secondary muted text rendered under the label in the option menu. */
   description?: string;
-  /**
-   * Visual tone hint rendered as a small color dot before the label.
-   * Defaults to 'neutral' when omitted.
-   */
-  tone?: SplitButtonOptionTone;
 };
 
-export interface SplitButtonProps {
+/**
+ * Other div props (and the ref) go to the root, so a Tooltip.Trigger can render a SplitButton.
+ * `aria-disabled` goes to both segments: they stay hoverable and focusable but do nothing.
+ */
+export interface SplitButtonProps extends Omit<React.ComponentPropsWithoutRef<'div'>, 'children'> {
   options: SplitButtonOption[];
   /**
    * Id of the currently selected option shown on the primary face.
@@ -68,7 +63,6 @@ export interface SplitButtonProps {
   icon?: React.ReactNode;
   size?: ButtonProps['size'];
   variant?: ButtonVariant;
-  tone?: ControlVariantProps['tone'];
   /** Stretch to the container width; the face grows and truncates. */
   fullWidth?: boolean;
   className?: string;
@@ -82,29 +76,34 @@ export interface SplitButtonProps {
 
 // ── SplitButton ───────────────────────────────────────────────────────────────
 
-export function SplitButton({
-  options,
-  selectedId,
-  onSelectedChange,
-  onAction,
-  commitOnSelect = true,
-  disabled = false,
-  loading = false,
-  loadingLabel,
-  icon,
-  size = 'xs',
-  variant = 'primary',
-  tone = 'neutral',
-  fullWidth = false,
-  className,
-  menuClassName,
-}: SplitButtonProps) {
+export const SplitButton = React.forwardRef<HTMLDivElement, SplitButtonProps>(function SplitButton(
+  {
+    options,
+    selectedId,
+    onSelectedChange,
+    onAction,
+    commitOnSelect = true,
+    disabled = false,
+    loading = false,
+    loadingLabel,
+    icon,
+    size = 'xs',
+    variant = 'primary',
+    fullWidth = false,
+    className,
+    menuClassName,
+    'aria-disabled': ariaDisabled,
+    ...rootProps
+  },
+  ref
+) {
   const selectedOption =
     (selectedId ? options.find((o) => o.id === selectedId) : undefined) ?? options[0];
-  const controlVariant = resolveButtonControlVariant({ variant, tone, size });
+  const controlVariant = resolveButtonControlVariant({ variant, tone: 'neutral', size });
   const hasFilledSegment =
     variant === 'primary' || variant === 'destructive' || variant === 'secondary';
   const isDisabled = disabled || loading;
+  const isInert = ariaDisabled === true || ariaDisabled === 'true';
   const faceLabel = loading ? (loadingLabel ?? selectedOption?.label) : selectedOption?.label;
 
   const handleMenuSelect = (option: SplitButtonOption) => {
@@ -113,28 +112,35 @@ export function SplitButton({
   };
 
   return (
-    <div className={cx(styles.splitButtonRoot, fullWidth && styles.splitButtonRootFull, className)}>
-      {/* Primary face — fires the currently selected option */}
+    <div
+      {...rootProps}
+      ref={ref}
+      className={cx(styles.splitButtonRoot, fullWidth && styles.splitButtonRootFull, className)}
+    >
       <Button
         variant={variant}
         size={size}
-        tone={tone}
         disabled={isDisabled}
         className={cx(styles.splitButtonFace, fullWidth && styles.splitButtonFaceFull)}
         title={selectedOption?.label}
+        aria-disabled={ariaDisabled}
         onClick={() => {
-          if (selectedOption) onAction(selectedOption.id);
+          if (selectedOption && !isInert) onAction(selectedOption.id);
         }}
       >
         {icon}
         <span className={styles.splitButtonLabel}>{faceLabel ?? ''}</span>
       </Button>
 
-      {/* Chevron trigger — opens the option menu */}
-      <DropdownMenu.Root>
+      <DropdownMenu.Root
+        onOpenChange={(open, eventDetails) => {
+          if (open && isInert) eventDetails.cancel();
+        }}
+      >
         <DropdownMenu.Trigger
           disabled={isDisabled}
           aria-label="More options"
+          aria-disabled={ariaDisabled}
           className={cx(
             controlVariants({ ...controlVariant, icon: true }),
             styles.splitButtonChevronFace,
@@ -161,4 +167,4 @@ export function SplitButton({
       </DropdownMenu.Root>
     </div>
   );
-}
+});

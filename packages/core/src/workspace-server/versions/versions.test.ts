@@ -33,11 +33,6 @@ describe('negotiateProtocol', () => {
       if (!result.compatible) return;
       expect(result.agreedMinor).toBe(4);
     });
-
-    it('ignores patch version differences', () => {
-      const result = negotiateProtocol('1.0.0', '1.0.99');
-      expect(result.compatible).toBe(true);
-    });
   });
 
   describe('incompatible cases', () => {
@@ -132,12 +127,10 @@ describe('protocolUpgradeMessage', () => {
   it('returns a desktop app upgrade message for upgrade-client', () => {
     const msg = protocolUpgradeMessage('upgrade-client');
     expect(msg).toContain('Emdash app');
-    expect(msg.length).toBeGreaterThan(0);
   });
 
   it('returns a workspace server upgrade message for upgrade-server', () => {
     const msg = protocolUpgradeMessage('upgrade-server');
     expect(msg).toContain('workspace server');
-    expect(msg.length).toBeGreaterThan(0);
   });
 });

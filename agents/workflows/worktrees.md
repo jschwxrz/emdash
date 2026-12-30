@@ -26,6 +26,15 @@
 - when a stale git registration (worktree directory deleted out-of-band) blocks the requested
   path or branch, `inspect` runs `git worktree prune`; locked registrations are kept, and
   working-tree files are never deleted (removing by path could hit a concurrent recreation)
+- a failed creation rolls back only what that attempt provably made. The worktree is added with
+  `git worktree add --lock --reason <attempt>` and unlocked as the last step, so it is recognized
+  even when a `post-checkout` hook fails the add; the branch is deleted only while it still points
+  at the commit it was created at and no worktree uses it (an empty `--no-checkout` worktree holds
+  it during the delete, so nobody can check it out meanwhile). Without that proof the debris stays:
+  Git before 2.33 (no `--reason`), or a checkout failure, where Git removes the worktree but
+  keeps the new branch. Reusing a worktree clears a lock left by an interrupted creation
+- `fetchBranch` fetches into a private `refs/emdash/create/<uuid>` ref and then creates the branch
+  only if it does not exist; a branch somebody else created meanwhile is reused unchanged
 - deleting a worktree the registry created finishes a removal git left half done (admin entry
   gone, directory and its `.git` file still there): the directory is removed only after the
   checks in `leftoverRemovalRefusal` pass (no overlap with the repository, a listed worktree or
@@ -33,6 +42,9 @@
   it; scan bounded); a refusal says what was found. Registered or adopted worktrees are never
   removed this way. The Workspaces delete dialog states a worktree's uncommitted changes, or
   that a worktree Git cannot read may hold some
+- the Delete task dialog reads its stakes again on every opening. A worktree whose status was never
+  observed counts as unknown, not clean, and the dialog says so; if the check itself fails it
+  offers Retry and keeps the worktree
 - newly created task branches use `git worktree add --no-track`; the selected base ref is a
   starting point, not the branch's upstream
 - gitignored files named in `preservePatterns` are copied from the repository into the new
@@ -63,6 +75,21 @@
   concurrent callers and cached for 5 minutes; a workspace nested inside another one measured in
   the same request counts only in its own row; closing the view cancels walks still running
 
+## Historical CoW benchmark
+
+The throwaway CoW worktree prototype measured these scenarios on APFS in August 2026.
+The shipped creation pipeline uses the simpler worktree flow described above.
+
+| Scenario | Total | Notes |
+|---|---:|---|
+| Baseline `git worktree add` | 0.6–1.6s | no node_modules — dependencies need a full install |
+| Full snapshot, `cp -cR` engine | 58s | userspace per-file clone is the bottleneck |
+| Full snapshot, `clonefile(2)` engine | 8.1s | kernel-recursive directory clone; Git plumbing is about 1s |
+| Full snapshot, clonefile plus copied-index/checkStat=minimal | 9.6s | refresh improves but reset pays the cost back |
+| Hybrid worktree plus clonefile of node_modules | 4.3s | no index tricks, clone only ignored artifacts |
+
+The measurements established that the hybrid approach was fastest and simplest.
+
 ## `.emdash.json`
 
 `.emdash.json` stores optional shareable project settings. Supported runtime keys:
@@ -74,6 +101,9 @@
 - `scripts.teardown`
 - `shellSetup` (per-workspace override of the host-settings default; the per-project DB
   field was retired)
+
+The `scripts.*` commands and `shellSetup` run only after approval on each host; see
+[Team Command Approval](../architecture/settings.md#team-command-approval).
 
 Base project settings are DB-backed Project Settings, not runtime `.emdash.json` keys:
 

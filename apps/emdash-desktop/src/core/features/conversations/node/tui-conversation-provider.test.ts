@@ -39,7 +39,7 @@ describe('TuiConversationProvider', () => {
     expect(resume).not.toHaveBeenCalled();
   });
 
-  it.each(['antigravity', 'codex', 'prime-agent'])(
+  it.each(['antigravity', 'codex', 'cursor', 'prime-agent'])(
     'routes native-id provider %s to the runtime resume path when a native id exists',
     async (providerId) => {
       const provider = createProvider();
@@ -66,6 +66,8 @@ describe('TuiConversationProvider', () => {
     { providerId: 'antigravity', sessionId: 'conversation-1' },
     { providerId: 'codex', sessionId: undefined },
     { providerId: 'codex', sessionId: 'conversation-1' },
+    { providerId: 'cursor', sessionId: undefined },
+    { providerId: 'cursor', sessionId: 'conversation-1' },
     { providerId: 'prime-agent', sessionId: undefined },
     { providerId: 'prime-agent', sessionId: 'conversation-1' },
   ])(
@@ -172,6 +174,7 @@ describe('TuiConversationProvider', () => {
               },
             },
             tmux: false,
+            teamConfigBlocked: false,
             env: {},
           }),
       },
@@ -182,6 +185,36 @@ describe('TuiConversationProvider', () => {
     expect(start).toHaveBeenCalledWith(expect.objectContaining({ trustWorkspace: false }));
   });
 
+  it.each([
+    { autoApprove: false, trusted: false },
+    { autoApprove: true, trusted: true },
+  ])(
+    'does not auto-trust while team commands await approval (autoApprove: $autoApprove)',
+    async ({ autoApprove, trusted }) => {
+      const provider = createProvider({
+        autoTrustWorktrees: true,
+        launchContextSource: {
+          resolve: async () =>
+            ok({
+              workspace: {
+                workspaceId: 'workspace-1',
+                projectId: 'project-1',
+                host: { type: 'local', id: 'local' } as const,
+                path: '/workspace',
+              },
+              tmux: false,
+              teamConfigBlocked: true,
+              env: {},
+            }),
+        },
+      });
+
+      await provider.ensureSession({ conversation: conversation({ autoApprove }), mode: 'start' });
+
+      expect(start).toHaveBeenCalledWith(expect.objectContaining({ trustWorkspace: trusted }));
+    }
+  );
+
   it('resolves mutable task launch context immediately before each fresh start', async () => {
     let launchContext = {
       workspace: {
@@ -191,6 +224,7 @@ describe('TuiConversationProvider', () => {
         path: '/workspace',
       },
       tmux: false,
+      teamConfigBlocked: false,
       shellSetup: 'source old-profile',
       env: {
         CLAUDE_CONFIG_DIR: '/tmp/claude-old',
@@ -269,6 +303,7 @@ function createProvider(
               path: '/workspace',
             },
             tmux: false,
+            teamConfigBlocked: false,
             env: {},
           }),
       },

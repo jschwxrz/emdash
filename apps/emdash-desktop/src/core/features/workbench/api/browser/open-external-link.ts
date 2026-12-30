@@ -1,3 +1,4 @@
+import { normalizeTerminalHttpUrl } from '@emdash/core/services/preview-detection/api';
 import { toast } from '@emdash/ui/react/primitives';
 import { getTaskComposition } from '@core/features/workbench/api/browser/task-composition-selectors';
 import { openModal } from '@core/manifests/browser/modal-api';
@@ -7,16 +8,21 @@ import {
 } from '@core/primitives/desktop-host/browser/host-client';
 import { modalStore } from '@core/primitives/modals/react/modal-store';
 import { getNavigation } from '@core/primitives/navigation/browser/navigation-selectors';
-import { normalizeExternalHttpUrl } from './external-url';
 
 const HTTP_URL_PATTERN = /^https?:\/\//i;
+const MAILTO_URL_PATTERN = /^mailto:/i;
 
 /** Returns a function that closes this confirmation if it is still open. */
 export function confirmOpenExternalLink(
   url: string,
   onError?: (error: unknown) => void
 ): () => void {
-  const normalizedUrl = normalizeExternalHttpUrl(url);
+  const normalizedUrl = normalizeTerminalHttpUrl(url);
+
+  if (MAILTO_URL_PATTERN.test(normalizedUrl)) {
+    void Promise.resolve(openExternal(normalizedUrl)).catch((error) => onError?.(error));
+    return () => {};
+  }
 
   if (!HTTP_URL_PATTERN.test(normalizedUrl)) {
     return () => {};

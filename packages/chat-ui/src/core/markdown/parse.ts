@@ -23,16 +23,11 @@
 import type {
   BlockContent,
   DefinitionContent,
-  Heading,
-  Image,
-  InlineCode,
-  Link,
+  FootnoteDefinition,
+  FootnoteReference,
   ListItem,
-  Parent,
   PhrasingContent,
   Root,
-  TableCell,
-  TableRow,
 } from 'mdast';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
@@ -61,7 +56,7 @@ import { remarkResolveReferences } from './remark-resolve-references';
 
 // ── Shared processor instance ────────────────────────────────────────────────
 //
-// Built once at module scope. Per-call data (providers, uri, messageId, startN)
+// Built once at module scope. Per-call data (providers, uri)
 // is threaded through the VFile's `data` field so this instance is stateless.
 
 const processor = unified()
@@ -80,11 +75,11 @@ function phrasingsToRuns(
 ): InlineRun[] {
   const runs: InlineRun[] = [];
 
-  for (const rawNode of nodes) {
+  for (const node of nodes) {
     // MdastMention nodes are injected by the remarkInlineMentions plugin and
     // are not in the standard PhrasingContent union — handle them first.
-    if ((rawNode as { type: string }).type === 'mention') {
-      const m = rawNode as unknown as MdastMention;
+    if ((node as { type: string }).type === 'mention') {
+      const m = node as unknown as MdastMention;
       // Slash commands keep their '/name' label; file/issue mentions use the
       // short display name (m.name) when available, falling back to label.
       const displayLabel = m.tone === 'command' ? m.label : (m.name ?? m.label);
@@ -101,8 +96,6 @@ function phrasingsToRuns(
       } satisfies InlineMention);
       continue;
     }
-
-    const node = rawNode as PhrasingContent;
 
     switch (node.type) {
       case 'html':
@@ -128,37 +121,26 @@ function phrasingsToRuns(
       }
 
       case 'inlineCode': {
-        runs.push({ kind: 'code', text: (node as InlineCode).value } satisfies ICode);
+        runs.push({
+          kind: 'code',
+          text: node.value,
+          ...(opts.href !== undefined && { href: opts.href }),
+        } satisfies ICode);
         break;
       }
 
       case 'strong': {
-        runs.push(
-          ...phrasingsToRuns((node as Parent).children as PhrasingContent[], {
-            ...opts,
-            bold: true,
-          })
-        );
+        runs.push(...phrasingsToRuns(node.children, { ...opts, bold: true }));
         break;
       }
 
       case 'emphasis': {
-        runs.push(
-          ...phrasingsToRuns((node as Parent).children as PhrasingContent[], {
-            ...opts,
-            italic: true,
-          })
-        );
+        runs.push(...phrasingsToRuns(node.children, { ...opts, italic: true }));
         break;
       }
 
       case 'delete': {
-        runs.push(
-          ...phrasingsToRuns((node as Parent).children as PhrasingContent[], {
-            ...opts,
-            strike: true,
-          })
-        );
+        runs.push(...phrasingsToRuns(node.children, { ...opts, strike: true }));
         break;
       }
 
@@ -169,18 +151,17 @@ function phrasingsToRuns(
       }
 
       case 'link': {
-        const link = node as Link;
-        runs.push(
-          ...phrasingsToRuns(link.children as PhrasingContent[], { ...opts, href: link.url })
-        );
+        runs.push(...phrasingsToRuns(node.children, { ...opts, href: node.url }));
         break;
       }
 
       case 'image': {
-        // Images inside prose are treated as inline text (alt text); the slot path
-        // for block-level images is handled in blockToBlocks via the 'image' mdast type.
-        const img = node as Image;
-        runs.push({ kind: 'text', text: img.alt || '[image]', href: img.url } satisfies InlineText);
+        // Images inside prose are treated as inline text (alt text).
+        runs.push({
+          kind: 'text',
+          text: node.alt || '[image]',
+          href: node.url,
+        } satisfies InlineText);
         break;
       }
 
@@ -190,7 +171,7 @@ function phrasingsToRuns(
       // column for long expressions. Newlines are flattened because prose
       // fragments render with `white-space: pre` and breaks are explicit runs.
       case 'inlineMath': {
-        const source = (node as { value: string }).value.replace(/\s*\n\s*/g, ' ');
+        const source = node.value.replace(/\s*\n\s*/g, ' ');
         runs.push({
           kind: 'text',
           text: `$$${source}$$`,
@@ -202,8 +183,20 @@ function phrasingsToRuns(
         break;
       }
 
+      case 'footnoteReference': {
+        runs.push({
+          kind: 'text',
+          text: footnoteMarker(node),
+          bold: opts.bold,
+          italic: opts.italic,
+          strike: opts.strike,
+          href: opts.href,
+        } satisfies InlineText);
+        break;
+      }
+
       default:
-        // Ignore unknown inline node types (footnote references, …)
+        // Ignore unknown inline node types
         break;
     }
   }
@@ -237,6 +230,25 @@ function mergeAdjacentTextRuns(runs: InlineRun[]): InlineRun[] {
   return merged;
 }
 
+/** Longest number that fits into the indent of a list item, such as `100.`. */
+const MAX_MARKER_LENGTH = 4;
+
+/** Puts a list number or footnote marker into the text, where the margin has no place for it. */
+function withInlineNumber(marker: string, runs: InlineRun[]): InlineRun[] {
+  return [{ kind: 'text', text: `${marker} ` }, ...runs];
+}
+
+/** The same text marks a footnote's reference and the start of its note. */
+function footnoteMarker(node: FootnoteReference | FootnoteDefinition): string {
+  return `[${node.label ?? node.identifier}]`;
+}
+
+/** Checkbox of a task list item (`- [x]`), undefined for other items. */
+function taskCheckbox(item: ListItem): string | undefined {
+  if (typeof item.checked !== 'boolean') return undefined;
+  return item.checked ? '☑' : '☐';
+}
+
 // ── mdast node → Block[] ────────────────────────────────────────────────────
 
 function blockToBlocks(
@@ -262,8 +274,7 @@ function blockToBlocks(
     }
 
     case 'paragraph': {
-      const parent = node as Parent;
-      const runs = phrasingsToRuns(parent.children as PhrasingContent[]);
+      const runs = phrasingsToRuns(node.children);
       if (runs.length > 0) {
         blocks.push({
           kind: 'prose',
@@ -277,9 +288,8 @@ function blockToBlocks(
     }
 
     case 'heading': {
-      const h = node as Heading;
-      const variant = `h${h.depth}` as ProseVariant;
-      const runs = phrasingsToRuns(h.children as PhrasingContent[]);
+      const variant = `h${node.depth}` as ProseVariant;
+      const runs = phrasingsToRuns(node.children);
       if (runs.length > 0) {
         blocks.push({
           kind: 'prose',
@@ -292,32 +302,43 @@ function blockToBlocks(
     }
 
     case 'blockquote': {
-      for (const child of (node as Parent).children) {
-        blocks.push(...blockToBlocks(child as BlockContent, messageId, counter, depth + 1, true));
+      for (const child of node.children) {
+        blocks.push(...blockToBlocks(child, messageId, counter, depth + 1, true));
       }
       break;
     }
 
     case 'list': {
-      const list = node as Parent;
-      for (const child of list.children) {
-        const item = child as ListItem;
-        for (const itemChild of (item as Parent).children) {
+      let number = node.start ?? 1;
+      for (const item of node.children) {
+        const checkbox = taskCheckbox(item);
+        let marker = node.ordered ? `${number++}.` : checkbox;
+        for (const itemChild of item.children) {
           if (itemChild.type === 'paragraph') {
-            const runs = phrasingsToRuns((itemChild as Parent).children as PhrasingContent[]);
+            const runs = phrasingsToRuns(itemChild.children);
+            if (node.ordered && checkbox && itemChild === item.children[0]) {
+              runs.unshift({ kind: 'text', text: `${checkbox} ` });
+            }
             if (runs.length > 0) {
+              const inline = marker !== undefined && marker.length > MAX_MARKER_LENGTH;
               blocks.push({
                 kind: 'prose',
                 id: nextId(),
                 variant: 'list-item',
-                runs,
+                runs: inline && marker ? withInlineNumber(marker, runs) : runs,
                 depth,
+                ...(marker !== undefined && { marker: inline ? '' : marker }),
               } satisfies ProseBlock);
+              marker = '';
             }
           } else {
-            blocks.push(
-              ...blockToBlocks(itemChild as BlockContent, messageId, counter, depth + 1, false)
-            );
+            const inner = blockToBlocks(itemChild, messageId, counter, depth + 1, false);
+            const [first] = inner;
+            if (marker && itemChild.type === 'heading' && first?.kind === 'prose') {
+              first.runs = withInlineNumber(marker, first.runs);
+              marker = '';
+            }
+            blocks.push(...inner);
           }
         }
       }
@@ -344,15 +365,13 @@ function blockToBlocks(
     }
 
     case 'table': {
-      const tableNode = node as Parent;
-      const allRows = tableNode.children.map((row) =>
-        (row as TableRow).children.map((cell) => {
-          const cellNode = cell as TableCell & Parent;
+      const allRows = node.children.map((row) =>
+        row.children.map((cell) =>
           // Table cell text is plain: @mentions and /commands become their label text
-          return phrasingsToRuns(cellNode.children as PhrasingContent[])
+          phrasingsToRuns(cell.children)
             .map((r) => ('text' in r ? r.text : 'label' in r ? r.label : ''))
-            .join('');
-        })
+            .join('')
+        )
       );
       const [header = [], ...rows] = allRows;
       blocks.push({
@@ -369,6 +388,27 @@ function blockToBlocks(
         kind: 'rule',
         id: nextId(),
       } satisfies RuleBlock);
+      break;
+    }
+
+    case 'footnoteDefinition': {
+      const marker = footnoteMarker(node);
+      const inner = node.children.flatMap((child) =>
+        blockToBlocks(child, messageId, counter, depth, inQuote)
+      );
+      const [first] = inner;
+      if (first?.kind === 'prose' && first.marker === undefined) {
+        first.runs = mergeAdjacentTextRuns(withInlineNumber(marker, first.runs));
+      } else {
+        blocks.push({
+          kind: 'prose',
+          id: nextId(),
+          variant: inQuote ? 'quote' : 'body',
+          runs: [{ kind: 'text', text: marker }],
+          depth,
+        } satisfies ProseBlock);
+      }
+      blocks.push(...inner);
       break;
     }
 
@@ -401,16 +441,9 @@ function blockToBlocks(
  * Parse a markdown string into a stable `Block[]` that both the measurement
  * engine and block renderer components consume.
  *
- * The unified pipeline (remarkParse → remarkGfm → remarkMath →
- * remarkInlineMentions) runs first, folding `@[label](target)` links and
- * splitting `@bare` / `/command` text spans into `MdastMention` nodes. The
- * resulting mdast tree is then compiled to `Block[]` by `blockToBlocks`.
- *
  * Block IDs are in the form `${messageId}#${index}` where `index` is the
  * position in the flat block list produced by the parse. IDs are stable as
- * long as the full text is re-parsed (not incrementally mutated). A streaming
- * message is kept as a single prose unit until `finalizeTurn()` freezes the
- * text and re-parses with the complete content.
+ * long as the full text is re-parsed (not incrementally mutated).
  *
  * @param messageId       - Stable item id used as the block-id prefix.
  * @param markdown        - Raw markdown string to parse.
@@ -435,7 +468,7 @@ export function parseMarkdownToBlocks(
 ): Block[] {
   if (!markdown.trim()) return [];
 
-  const data: ParseData = { messageId, startN, uri, mentionProvider, commandProvider };
+  const data: ParseData = { uri, mentionProvider, commandProvider };
   const file = new VFile({ value: markdown, data: data as unknown as Record<string, unknown> });
 
   // Parse the markdown into an mdast tree, then run transforms (including

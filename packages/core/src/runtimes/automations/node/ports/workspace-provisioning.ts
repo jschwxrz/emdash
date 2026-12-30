@@ -9,7 +9,6 @@ import {
   hostFileRef,
   nativePathIdentityKey,
   parseNativeAbsolute,
-  parseAbsolute,
   POSIX_PATH_PROFILE,
   WIN32_PATH_PROFILE,
   type HostAbsolutePath,
@@ -226,8 +225,8 @@ async function findRecordAtPath(
 ): Promise<WorkspaceRecord | undefined> {
   const keys = new Set<string>();
   for (const candidate of paths) {
-    addPathIdentity(keys, candidate);
-    addPathIdentity(keys, await realpathSafe(candidate));
+    keys.add(pathIdentity(candidate));
+    keys.add(pathIdentity(await realpathSafe(candidate)));
   }
   for (const record of Object.values(records ?? {})) {
     if (
@@ -238,10 +237,6 @@ async function findRecordAtPath(
     }
   }
   return undefined;
-}
-
-function addPathIdentity(keys: Set<string>, candidate: string): void {
-  keys.add(pathIdentity(candidate));
 }
 
 function pathIdentity(candidate: string): string {
@@ -518,13 +513,8 @@ function parentPath(path: HostAbsolutePath): HostAbsolutePath {
   return { ...path, segments: path.segments.slice(0, -1) };
 }
 
-function parseNativePath(native: string): HostAbsolutePath {
-  const parsed = parseAbsolute(native, {
-    profile: {
-      style: /^[A-Za-z]:[\\/]/u.test(native) ? 'win32' : 'posix',
-      unicodeNormalization: 'preserve',
-    },
-  });
+export function parseNativePath(native: string): HostAbsolutePath {
+  const parsed = parseNativeAbsolute(native);
   if (!parsed.success) throw new Error(parsed.error.message);
   return parsed.data;
 }

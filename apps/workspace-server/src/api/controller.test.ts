@@ -1,3 +1,4 @@
+import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
@@ -5,7 +6,7 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { parseNativeAbsolute } from '@emdash/core/primitives/path/api';
 import type { TerminalShellResolver } from '@emdash/core/primitives/terminal-shell/api';
-import { acpApiContract, type AcpApiContract } from '@emdash/core/runtimes/acp/api';
+import { acpApiContract } from '@emdash/core/runtimes/acp/api';
 import { filesContract } from '@emdash/core/runtimes/files/api';
 import { createFilesController, FilesRuntime } from '@emdash/core/runtimes/files/node';
 import { gitContract } from '@emdash/core/runtimes/git/api';
@@ -422,44 +423,14 @@ function forwardedAcpStart() {
   };
 }
 
-function createFakeAcpClient(): ContractClient<AcpApiContract> {
-  const liveSource = {
-    snapshot: async () => ({ version: 0, data: null }),
-    attach: async () => () => {},
-    asLiveSource: () => null,
-  };
-  const liveModel = (def: unknown) => ({
-    kind: 'liveModelClientHandle' as const,
-    def,
-    state: () => liveSource,
-    mutate: async () => ok(undefined),
-  });
-  const liveLog = (def: unknown) => ({
-    kind: 'liveLogClientHandle' as const,
-    def,
-    handle: () => liveSource,
-  });
-
+function createFakeAcpClient() {
   return {
-    attach: vi.fn(),
+    ...createTestRuntimeClients().acp,
     startSession: vi.fn(async () => ok({ sessionId: 'acp-session-1' })),
     terminate: vi.fn(),
     commitLaunch: vi.fn(async () => ok({ queued: false })),
     sendPrompt: vi.fn(async () => ok({ queued: false })),
-    editQueuedPrompt: vi.fn(),
-    deleteQueuedPrompt: vi.fn(),
-    changeQueuePromptOrder: vi.fn(),
-    cancelTurn: vi.fn(),
-    setOption: vi.fn(),
-    resolvePermission: vi.fn(),
-    exportAcpTranscript: vi.fn(),
-    exportRawAcpLog: vi.fn(),
-    loadHistory: vi.fn(),
-    sessions: liveModel(workspaceWireContract.acp.sessions),
-    session: liveModel(workspaceWireContract.acp.session),
-    subagent: liveModel(workspaceWireContract.acp.subagent),
-    terminalOutput: liveLog(workspaceWireContract.acp.terminalOutput),
-  } as unknown as ContractClient<AcpApiContract>;
+  };
 }
 
 describe('runtime domain forwarding', () => {
@@ -492,7 +463,7 @@ describe('runtime domain forwarding', () => {
     const terminalsRuntime = new TerminalsRuntime({
       spawner,
       userEnv: async () => ({}),
-      shellResolver,
+      createShellResolver: () => shellResolver,
     });
     const terminals = createTestWire(
       terminalsContract,
@@ -637,7 +608,7 @@ describe('createWorkspaceWireController', () => {
       {
         appVersion: '1.2.3',
         daemonId: 'daemon-test',
-        startedAt: Date.now(),
+        startedAt: Date.now() - 60_000,
       }
     );
 
@@ -648,7 +619,9 @@ describe('createWorkspaceWireController', () => {
       version: '1.2.3',
       protocolVersion: PROTOCOL_VERSION,
     });
-    expect((result as { uptimeMs: number }).uptimeMs).toBeGreaterThanOrEqual(0);
+    const { uptimeMs } = result as { uptimeMs: number };
+    expect(uptimeMs).toBeGreaterThanOrEqual(60_000);
+    expect(uptimeMs).toBeLessThan(120_000);
   });
 
   it('initializes compatible clients with the negotiated minor version', async () => {
@@ -677,6 +650,7 @@ describe('createWorkspaceWireController', () => {
           appVersion: '1.2.3',
           daemonId: 'daemon-test',
           startedAt: 100,
+          capabilities: { preparedAcpLaunch: true, restrictedWorktrees: true },
         },
       },
     });
@@ -769,14 +743,8 @@ describe('createWorkspaceWireController', () => {
   });
 });
 
-function listen(server: net.Server, host: string, port: number): Promise<void> {
-  return new Promise((resolve, reject) => {
-    server.once('error', reject);
-    server.listen({ host, port }, () => {
-      server.removeListener('error', reject);
-      resolve();
-    });
-  });
+async function listen(server: net.Server, host: string, port: number): Promise<void> {
+  await once(server.listen({ host, port }), 'listening');
 }
 
 function closeServer(server: net.Server): Promise<void> {

@@ -1,5 +1,5 @@
 import type { PendingLease, Result, Unsubscribe } from '@emdash/shared';
-import { markDownloadFileOpen, type BlobSource, type WireFile } from './blob-channel';
+import { concatBytes, markDownloadFileOpen, type BlobSource, type WireFile } from './blob-channel';
 import type { LiveSource } from './channel';
 import type {
   Contract,
@@ -272,13 +272,17 @@ function limitUploadFile(file: WireFile, maxSize: number | undefined): WireFile 
         chunks.push(chunk);
         total += chunk.byteLength;
       }
-      const out = new Uint8Array(total);
-      let offset = 0;
-      for (const chunk of chunks) {
-        out.set(chunk, offset);
-        offset += chunk.byteLength;
-      }
-      return out;
+      return concatBytes(chunks, total);
+    },
+    async file() {
+      const data = await this.bytes();
+      return {
+        ...file,
+        stream: async function* () {
+          yield data;
+        },
+        arrayBuffer: async () => data.slice().buffer,
+      };
     },
   };
 }

@@ -2,12 +2,13 @@ import { err, ok } from '@emdash/shared';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { nativePathFromHost } from '@core/primitives/desktop-runtime/api';
 import type { ShareableProjectSettings } from '@core/primitives/project-settings/api';
-import { filesClientScope, type FilesClientScope } from '@core/services/runtime-broker/node/files';
+import type { FilesClientScope } from '@core/services/runtime-broker/node/files';
 import {
   getProjectSettingsWriteTargets,
   resolveAllProjectSettingsTargets,
 } from './project-settings-target-resolver';
 import { shareProjectSettingsToConfig } from './share-project-settings-to-config';
+import { createFs, repoPath } from './testing';
 
 const mocks = vi.hoisted(() => ({
   select: vi.fn(),
@@ -16,10 +17,6 @@ const mocks = vi.hoisted(() => ({
 
 const db = { select: mocks.select } as never;
 const workspaceIdentity = { resolve: mocks.workspaceGet } as never;
-
-vi.mock('../utils', () => ({
-  resolveWorkspace: vi.fn().mockReturnValue(null),
-}));
 
 vi.mock('@emdash/shared/logger', () => {
   const log = {
@@ -33,65 +30,7 @@ vi.mock('@emdash/shared/logger', () => {
   return { log };
 });
 
-const repoPath = '/repo';
 const configPath = `${repoPath}/.emdash.json`;
-
-function createMemoryFileSystem(initialFiles: Record<string, string> = {}) {
-  const files = new Map(
-    Object.entries(initialFiles).map(([filePath, content]) => [
-      filePath.startsWith('/') ? filePath : `${repoPath}/${filePath}`,
-      content,
-    ])
-  );
-  const exists = vi.fn(async (filePath: string) => ok({ exists: files.has(filePath) }));
-  const readText = vi.fn(async (filePath: string) => {
-    const content = files.get(filePath);
-    if (content === undefined) {
-      return err({
-        type: 'not-found' as const,
-        path: filePath,
-      });
-    }
-    return ok({
-      content,
-      truncated: false,
-      totalSize: Buffer.byteLength(content),
-      etag: 'test-etag',
-    });
-  });
-  const writeText = vi.fn(async (filePath: string, content: string) => {
-    files.set(filePath, content);
-    return ok({ bytesWritten: Buffer.byteLength(content) });
-  });
-  const clientReadText = vi.fn(({ path }: { path: Parameters<typeof nativePathFromHost>[0] }) =>
-    readText(nativePathFromHost(path))
-  );
-  const writeFile = vi.fn(
-    ({ path, content }: { path: Parameters<typeof nativePathFromHost>[0]; content: string }) =>
-      writeText(nativePathFromHost(path), content).then((result) =>
-        result.success ? ok(undefined) : result
-      )
-  );
-  const scope = filesClientScope(
-    {
-      fs: {
-        exists: ({ path }: { path: Parameters<typeof nativePathFromHost>[0] }) =>
-          exists(nativePathFromHost(path)),
-        readText: clientReadText,
-        writeFile,
-      },
-    } as never,
-    repoPath
-  );
-  return Object.assign(scope, {
-    exists,
-    readText,
-    writeText,
-    content(filePath: string) {
-      return files.get(filePath) ?? files.get(`${repoPath}/${filePath}`);
-    },
-  });
-}
 
 function joinPath(...parts: string[]): string {
   return parts.join('/').replace(/\/+/g, '/');
@@ -109,7 +48,6 @@ function projectFixture(files: FilesClientScope, overrides: Record<string, unkno
     projectConfigPath: configPath,
     resolveProjectPath: (relativePath: string) => joinPath(repoPath, relativePath),
     configPathForDirectory,
-    defaultWorkspaceType: { kind: 'local' },
     ...overrides,
   };
 }
@@ -125,7 +63,7 @@ describe('shareProjectSettingsToConfig', () => {
   });
 
   it('writes selected shareable project settings to .emdash.json', async () => {
-    const fileSystem = createMemoryFileSystem();
+    const fileSystem = createFs({});
     const write = fileSystem.writeText;
     const localSettings = {
       preservePatterns: ['.env', '.env.local'],
@@ -143,7 +81,11 @@ describe('shareProjectSettingsToConfig', () => {
 
     expect(result).toEqual({
       success: true,
-      data: ['preservePatterns', 'scripts.setup', 'scripts.run'],
+      data: {
+        fields: ['preservePatterns', 'scripts.setup', 'scripts.run'],
+        commands: { setup: 'pnpm install', run: 'pnpm dev' },
+        keptCommands: {},
+      },
     });
     expect(write).toHaveBeenCalledWith(
       configPath,
@@ -162,7 +104,7 @@ describe('shareProjectSettingsToConfig', () => {
   });
 
   it('writes supplied personal settings and returns exactly the written fields', async () => {
-    const fileSystem = createMemoryFileSystem();
+    const fileSystem = createFs({});
     const result = await shareProjectSettingsToConfig(
       projectTarget(fileSystem),
       ['preservePatterns', 'scripts.prepare', 'scripts.run'],
@@ -174,7 +116,11 @@ describe('shareProjectSettingsToConfig', () => {
 
     expect(result).toEqual({
       success: true,
-      data: ['preservePatterns', 'scripts.prepare', 'scripts.run'],
+      data: {
+        fields: ['preservePatterns', 'scripts.prepare', 'scripts.run'],
+        commands: { prepare: 'pnpm install', run: 'pnpm dev' },
+        keptCommands: {},
+      },
     });
     expect(JSON.parse(fileSystem.content('.emdash.json') ?? '{}')).toEqual({
       preservePatterns: [],
@@ -183,7 +129,7 @@ describe('shareProjectSettingsToConfig', () => {
   });
 
   it('preserves existing config fields when sharing a later script field to the same target', async () => {
-    const fileSystem = createMemoryFileSystem();
+    const fileSystem = createFs({});
     let shareableSettings: ShareableProjectSettings = {
       preservePatterns: ['.env', '.env.local'],
     };
@@ -209,7 +155,7 @@ describe('shareProjectSettingsToConfig', () => {
   });
 
   it('only returns fields that were actually written to .emdash.json', async () => {
-    const fileSystem = createMemoryFileSystem({
+    const fileSystem = createFs({
       '.emdash.json': JSON.stringify({ preservePatterns: ['.env'] }),
     });
     const write = fileSystem.writeText;
@@ -220,16 +166,43 @@ describe('shareProjectSettingsToConfig', () => {
       { preservePatterns: ['.env.local'] }
     );
 
-    expect(result).toEqual({ success: true, data: ['preservePatterns'] });
+    expect(result).toEqual({
+      success: true,
+      data: { fields: ['preservePatterns'], commands: {}, keptCommands: {} },
+    });
     expect(write).toHaveBeenCalledWith(
       configPath,
       `${JSON.stringify({ preservePatterns: ['.env.local'] }, null, 2)}\n`
     );
   });
 
-  it('returns an error when the filesystem reports an unsuccessful write', async () => {
-    const fileSystem = createMemoryFileSystem();
-    vi.mocked(fileSystem.client.fs.writeFile).mockResolvedValue(
+  it('reports commands that were already in the file separately from the shared ones', async () => {
+    const fileSystem = createFs({
+      '.emdash.json': JSON.stringify({
+        shellSetup: 'source theirs',
+        scripts: { prepare: 'theirs', run: 'old' },
+      }),
+    });
+    const result = await shareProjectSettingsToConfig(projectTarget(fileSystem), ['scripts.run'], {
+      scripts: { run: 'mine' },
+    });
+
+    expect(result).toMatchObject({
+      success: true,
+      data: {
+        commands: { prepare: 'theirs', run: 'mine', shellSetup: 'source theirs' },
+        keptCommands: { prepare: 'theirs', shellSetup: 'source theirs' },
+      },
+    });
+    if (result.success) expect(result.data.keptCommands).not.toHaveProperty('run');
+  });
+
+  it.each([
+    ['upload', {}],
+    ['writeFile', { '.emdash.json': '{}' }],
+  ] as const)('returns an error when %s is unsuccessful', async (method, initialFiles) => {
+    const fileSystem = createFs(initialFiles);
+    vi.mocked(fileSystem.client.fs[method]).mockResolvedValue(
       err({ type: 'io' as const, path: '.emdash.json', message: 'permission denied' })
     );
 
@@ -249,7 +222,7 @@ describe('shareProjectSettingsToConfig', () => {
   });
 
   it('returns the read/parse failure when existing .emdash.json cannot be parsed', async () => {
-    const fileSystem = createMemoryFileSystem({ '.emdash.json': '{ invalid json' });
+    const fileSystem = createFs({ '.emdash.json': '{ invalid json' });
     const result = await shareProjectSettingsToConfig(
       projectTarget(fileSystem),
       ['preservePatterns'],
@@ -269,7 +242,7 @@ describe('shareProjectSettingsToConfig', () => {
   });
 
   it('does not overwrite an existing .emdash.json when the read is truncated', async () => {
-    const fileSystem = createMemoryFileSystem({ '.emdash.json': '{"shellSetup":' });
+    const fileSystem = createFs({ '.emdash.json': '{"shellSetup":' });
     vi.mocked(fileSystem.client.fs.readText).mockResolvedValue(
       ok({
         content: '{"shellSetup":',
@@ -294,9 +267,9 @@ describe('shareProjectSettingsToConfig', () => {
     expect(fileSystem.writeText).not.toHaveBeenCalled();
   });
 
-  it('includes task worktrees from git branch discovery, not only active workspaces', async () => {
+  it('shares to a task worktree found through git', async () => {
     const findTaskWorktree = vi.fn().mockResolvedValue('/external/worktrees/task-one');
-    const projectFs = createMemoryFileSystem();
+    const projectFs = createFs({});
     const project = projectFixture(projectFs, {
       findTaskWorktree,
     });
@@ -327,11 +300,13 @@ describe('shareProjectSettingsToConfig', () => {
           }),
         }),
       });
-    const targets = getProjectSettingsWriteTargets(
-      await resolveAllProjectSettingsTargets(db, workspaceIdentity, project as never)
+    const resolved = await resolveAllProjectSettingsTargets(
+      db,
+      workspaceIdentity,
+      project as never
     );
 
-    expect(targets).toEqual([
+    expect(getProjectSettingsWriteTargets(resolved)).toEqual([
       {
         type: 'project',
         label: 'Repo Name',
@@ -347,10 +322,20 @@ describe('shareProjectSettingsToConfig', () => {
       },
     ]);
     expect(findTaskWorktree).toHaveBeenCalledWith('refs/heads/emdash/task-one');
+
+    const target = resolved[1]!;
+    expect(nativePathFromHost(target.files.root)).toBe('/external/worktrees/task-one');
+    const shared = await shareProjectSettingsToConfig(target, ['scripts.run'], {
+      scripts: { run: 'pnpm dev' },
+    });
+    expect(shared.success).toBe(true);
+    expect(
+      JSON.parse(projectFs.content('/external/worktrees/task-one/.emdash.json') ?? '{}')
+    ).toMatchObject({ scripts: { run: 'pnpm dev' } });
   });
 
   it('excludes task targets that use the project root working directory', async () => {
-    const projectRootFs = createMemoryFileSystem({
+    const projectRootFs = createFs({
       '.emdash.json': JSON.stringify({ scripts: { run: 'root run' } }),
       '/home/dev/emdash/worktrees/repo/task-two/.emdash.json': JSON.stringify({
         scripts: { run: 'worktree run' },
@@ -435,7 +420,7 @@ describe('shareProjectSettingsToConfig', () => {
 
   it('skips task target resolution when the project row no longer exists', async () => {
     const findTaskWorktree = vi.fn();
-    const projectFs = createMemoryFileSystem();
+    const projectFs = createFs({});
     const project = projectFixture(projectFs, {
       findTaskWorktree,
     });

@@ -1,6 +1,7 @@
+import { nativePathIdentityKey, stableNativePathDisplay } from '@emdash/core/primitives/path/api';
 import type { WorkspaceRecords } from '@emdash/core/runtimes/workspace-registry/api';
 import { isDeepEqual } from '@emdash/shared';
-import { and, eq, getTableColumns, inArray, isNull, sql } from 'drizzle-orm';
+import { and, eq, getTableColumns, inArray, isNull, or, sql } from 'drizzle-orm';
 import {
   createWorkspaceRegistry,
   isAnnotatedWorkspace,
@@ -11,14 +12,10 @@ import {
   type WorkspaceObservation,
   type WorkspaceRegistry,
 } from '@core/features/workspaces/api/node/registry';
-import {
-  stableWorkspacePathDisplay,
-  workspacePathIdentityKey,
-} from '@core/features/workspaces/api/workspace-path-identity';
 import type { AppDb, DrizzleTx } from '@core/services/app-db/node/db';
 import { appDbPokes } from '@core/services/app-db/node/pokes';
 import { type WorkspaceRow } from '@core/services/app-db/node/schema';
-import { loadWorkspaceAnnotations } from './workspace-annotations';
+import { loadAutomationWorkspaceIds, loadWorkspaceAnnotations } from './workspace-annotations';
 
 export interface ApplyWorkspaceRegistrySnapshotInput {
   db: AppDb;
@@ -35,6 +32,8 @@ export interface ApplyWorkspaceRegistrySnapshotResult {
   untracked: number;
   /** Tombstoned rows whose host record this delivery confirmed gone (ADR 0006). */
   purgedTombstones: number;
+  /** Untracked rows hard-deleted because this delivery confirmed their host record gone. */
+  purged: number;
 }
 
 export class WorkspaceIdentityConflictError extends Error {
@@ -55,7 +54,7 @@ export class WorkspaceIdentityConflictError extends Error {
     return [
       this.host.location,
       this.host.sshConnectionId ?? 'local',
-      workspacePathIdentityKey(this.path),
+      nativePathIdentityKey(this.path),
       this.incomingId,
       this.conflictingId,
     ].join('\u0000');
@@ -67,8 +66,10 @@ export class WorkspaceIdentityConflictError extends Error {
  * `records` delivery applies as a single idempotent transaction through the registry
  * sole-writer verbs — refresh matches by id, adopt unknowns, sweep unmatched rows
  * through the missing rules. Observations (the git block, create outcome, runtime
- * overlay included) overwrite wholesale; annotations are never touched. Callers must
- * only invoke this after a successful read: an unreachable host sweeps nothing.
+ * overlay included) overwrite wholesale; annotations are never touched. Untracked rows
+ * that the snapshot no longer lists are then deleted (see `purgeConfirmedGoneRows`).
+ * Callers must only invoke this after a successful read: an unreachable host sweeps
+ * nothing.
  */
 export async function applyWorkspaceRegistrySnapshot(
   input: ApplyWorkspaceRegistrySnapshotInput
@@ -89,7 +90,7 @@ function applyWorkspaceRegistrySnapshotTx(
   now: string
 ): ApplyWorkspaceRegistrySnapshotResult {
   const observedAt = input.observedAt ?? Date.now();
-  const hostRows = loadLiveHostRows(tx, input.host);
+  const { live: hostRows, untracked: untrackedHostRows } = loadHostRows(tx, input.host);
   const hostRowsById = new Map(hostRows.map((row) => [row.id, row]));
   assertNoIdentityConflicts(input.host, hostRows, input.records);
   releaseMovedPaths(tx, hostRows, input.records);
@@ -99,6 +100,7 @@ function applyWorkspaceRegistrySnapshotTx(
     markedMissing: 0,
     untracked: 0,
     purgedTombstones: 0,
+    purged: 0,
   };
 
   const recordList = Object.values(input.records);
@@ -122,11 +124,11 @@ function applyWorkspaceRegistrySnapshotTx(
       ),
       path:
         existing?.path !== undefined && existing.path !== null
-          ? stableWorkspacePathDisplay(existing.path, record.path)
+          ? stableNativePathDisplay(existing.path, record.path)
           : record.path,
     };
     if (existing === undefined) {
-      const adopted = registry.adopt(
+      registry.adopt(
         {
           id: record.id,
           type: input.host.location === 'remote' ? 'project-ssh' : 'local',
@@ -137,14 +139,6 @@ function applyWorkspaceRegistrySnapshotTx(
         { pathChecked: true }
       );
       counts.adopted += 1;
-      hostRowsById.set(record.id, {
-        ...adopted,
-        storedObservedJson: OBSERVED_JSON_COLUMNS.reduce(
-          (mask, column, index) =>
-            adopted[column] === null || adopted[column] === undefined ? mask : mask | (1 << index),
-          0
-        ),
-      });
       continue;
     }
     if (observationUnchanged(existing, observation)) continue;
@@ -157,6 +151,7 @@ function applyWorkspaceRegistrySnapshotTx(
     row.deletionTombstone === null && row.config === null ? [row.id] : []
   );
   const annotations = loadWorkspaceAnnotations(tx, annotationCandidateIds);
+  const purgeCandidates = untrackedHostRows.filter((row) => !seen.has(row.id));
 
   for (const row of unmatchedRows) {
     // Purge-on-mirror-confirmed-gone (ADR 0006): the delivery is the host's full
@@ -164,7 +159,7 @@ function applyWorkspaceRegistrySnapshotTx(
     // deletion completed (or the record never existed). The untrack is the purge;
     // annotation never keeps a row the user already deleted visible as missing.
     if (row.deletionTombstone !== null) {
-      registry.untrack([row.id], now, undefined, tx);
+      registry.untrack([row.id], now, tx);
       counts.purgedTombstones += 1;
       continue;
     }
@@ -181,12 +176,75 @@ function applyWorkspaceRegistrySnapshotTx(
       }
     } else {
       // Pure mirror entries follow the mirror.
-      registry.untrack([row.id], now, undefined, tx);
+      registry.untrack([row.id], now, tx);
       counts.untracked += 1;
+      purgeCandidates.push(row);
     }
   }
 
+  counts.purged = purgeConfirmedGoneRows(tx, registry, purgeCandidates);
   return counts;
+}
+
+// SQLite caps bound parameters per statement; the purge binds its id lists in chunks.
+const PURGE_ID_CHUNK_SIZE = 500;
+
+/**
+ * Deletes untracked rows whose record this host's snapshot no longer lists. An untracked
+ * row only stops sync from adopting again a record that the host still lists; once the
+ * full snapshot confirms the record is gone, the row guards nothing and is removed. Rows
+ * stay when a task (archived included), a project (soft-deleted included) or an automation
+ * still names them, or when a row that stays still names them as its parent. Rows with a
+ * deletion tombstone never reach this point: `loadHostRows` leaves them to ADR 0006.
+ */
+function purgeConfirmedGoneRows(
+  tx: DrizzleTx,
+  registry: WorkspaceRegistry,
+  candidates: readonly Pick<WorkspaceRow, 'id'>[]
+): number {
+  if (candidates.length === 0) return 0;
+  const purgeIds = new Set(candidates.map((row) => row.id));
+  for (const ids of chunks([...purgeIds], PURGE_ID_CHUNK_SIZE)) {
+    const annotations = loadWorkspaceAnnotations(tx, ids);
+    for (const id of annotations.taskWorkspaceIds) purgeIds.delete(id);
+    for (const id of annotations.projectRepositoryWorkspaceIds) purgeIds.delete(id);
+  }
+  for (const id of loadAutomationWorkspaceIds(tx, [...purgeIds])) purgeIds.delete(id);
+
+  const children: { id: string; parentId: string | null }[] = [];
+  for (const ids of chunks([...purgeIds], PURGE_ID_CHUNK_SIZE)) {
+    children.push(
+      ...tx
+        .select({ id: workspaces.id, parentId: workspaces.parentId })
+        .from(workspaces)
+        .where(inArray(workspaces.parentId, ids))
+        .all()
+    );
+  }
+  // A parent stays while any child that stays points at it; keeping one parent can keep
+  // its own parent too, so repeat until nothing changes.
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const child of children) {
+      if (child.parentId === null || purgeIds.has(child.id)) continue;
+      if (purgeIds.delete(child.parentId)) changed = true;
+    }
+  }
+
+  let purged = 0;
+  for (const ids of chunks([...purgeIds], PURGE_ID_CHUNK_SIZE)) {
+    purged += registry.purge(ids, tx);
+  }
+  return purged;
+}
+
+function chunks<T>(items: readonly T[], size: number): T[][] {
+  const result: T[][] = [];
+  for (let start = 0; start < items.length; start += size) {
+    result.push(items.slice(start, start + size));
+  }
+  return result;
 }
 
 /**
@@ -206,8 +264,7 @@ function releaseMovedPaths(
   const movedIds = rows.flatMap((row) => {
     const incomingPath = incomingPathById.get(row.id);
     return incomingPath !== undefined &&
-      (row.path === null ||
-        workspacePathIdentityKey(incomingPath) !== workspacePathIdentityKey(row.path))
+      (row.path === null || nativePathIdentityKey(incomingPath) !== nativePathIdentityKey(row.path))
       ? [row.id]
       : [];
   });
@@ -230,7 +287,7 @@ const OBSERVED_JSON_COLUMNS = [
 
 type HostRow = WorkspaceRow & {
   /** Bit i is set when OBSERVED_JSON_COLUMNS[i] holds a non-NULL stored value. */
-  storedObservedJson?: number;
+  storedObservedJson: number;
 };
 
 const storedObservedJsonMask = sql<number>`(${sql.join(
@@ -247,24 +304,37 @@ function observationUnchanged(existing: HostRow, observation: WorkspaceObservati
     if (!isDeepEqual(stored, value)) return false;
     const jsonIndex = (OBSERVED_JSON_COLUMNS as readonly string[]).indexOf(key);
     // An undecodable stored value equals nothing: write the observation over it.
-    return !(
-      stored === null &&
-      jsonIndex >= 0 &&
-      (existing.storedObservedJson ?? 0) & (1 << jsonIndex)
-    );
+    return !(stored === null && jsonIndex >= 0 && existing.storedObservedJson & (1 << jsonIndex));
   });
 }
 
-function loadLiveHostRows(tx: DrizzleTx, host: WorkspaceHostIdentity): HostRow[] {
+/**
+ * One read of this host's rows: the live rows the snapshot converges, and the untracked
+ * rows without a deletion tombstone that the purge may remove.
+ */
+function loadHostRows(
+  tx: DrizzleTx,
+  host: WorkspaceHostIdentity
+): { live: HostRow[]; untracked: HostRow[] } {
   const hostIdentity =
     host.sshConnectionId === null
       ? isNull(workspaces.sshConnectionId)
       : eq(workspaces.sshConnectionId, host.sshConnectionId);
-  return tx
+  const rows = tx
     .select({ ...getTableColumns(workspaces), storedObservedJson: storedObservedJsonMask })
     .from(workspaces)
-    .where(and(liveWorkspaces(), eq(workspaces.location, host.location), hostIdentity))
+    .where(
+      and(
+        or(liveWorkspaces(), isNull(workspaces.deletionTombstone)),
+        eq(workspaces.location, host.location),
+        hostIdentity
+      )
+    )
     .all();
+  const live: HostRow[] = [];
+  const untracked: HostRow[] = [];
+  for (const row of rows) (row.untrackedAt === null ? live : untracked).push(row);
+  return { live, untracked };
 }
 
 const UNKNOWN_ID_CHUNK_SIZE = 500;
@@ -305,7 +375,7 @@ function assertNoIdentityConflicts(
   const rowById = new Map(rows.map((row) => [row.id, row]));
   for (const row of rows) {
     if (row.path === null) continue;
-    const key = workspacePathIdentityKey(row.path);
+    const key = nativePathIdentityKey(row.path);
     let owners = ownersByPath.get(key);
     if (!owners) {
       owners = new Set();
@@ -318,12 +388,12 @@ function assertNoIdentityConflicts(
   for (const record of Object.values(records)) {
     const previous = rowById.get(record.id);
     if (previous?.path) {
-      ownersByPath.get(workspacePathIdentityKey(previous.path))?.delete(record.id);
+      ownersByPath.get(nativePathIdentityKey(previous.path))?.delete(record.id);
     }
   }
   const incomingOwnerByPath = new Map<string, string>();
   for (const record of Object.values(records)) {
-    const pathKey = workspacePathIdentityKey(record.path);
+    const pathKey = nativePathIdentityKey(record.path);
     const incomingConflict = incomingOwnerByPath.get(pathKey);
     if (incomingConflict !== undefined && incomingConflict !== record.id) {
       throw new WorkspaceIdentityConflictError(host, record.path, record.id, incomingConflict);
@@ -332,7 +402,7 @@ function assertNoIdentityConflicts(
     const inPlaceUnchanged =
       previous?.path !== null &&
       previous?.path !== undefined &&
-      stableWorkspacePathDisplay(previous.path, record.path) === previous.path;
+      stableNativePathDisplay(previous.path, record.path) === previous.path;
     if (!inPlaceUnchanged) {
       const existingOwners = ownersByPath.get(pathKey);
       if (existingOwners) {

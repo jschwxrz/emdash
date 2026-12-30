@@ -73,13 +73,11 @@ const BASE_KEYS = new Set([
 const ALLOWLIST = new Set([
   'active_view',
   'active_main_panel',
-  'active_right_panel',
   'focused_region',
   'view',
   'from_view',
   'to_view',
   'main_panel',
-  'right_panel',
   'trigger',
   'event_ts_ms',
   'session_id',
@@ -96,14 +94,6 @@ const ALLOWLIST = new Set([
   'is_draft',
   'exit_code',
   'setting',
-  'severity',
-  'component',
-  'action',
-  'user_action',
-  'operation',
-  'endpoint',
-  'session_errors',
-  'error_timestamp',
   'schema_version',
   'provider',
   'source',
@@ -115,7 +105,6 @@ const ALLOWLIST = new Set([
   'account_id',
   'enabled',
   'app',
-  'applied_migrations_bucket',
   'recovered',
   'date',
   'timezone',
@@ -155,7 +144,7 @@ const ALLOWLIST = new Set([
   'long_task_total_ms',
   'inp_ms',
 ]);
-const ALLOWED = ['view', 'trigger', 'project_id', 'task_id', 'severity', 'action', 'exit_code'];
+const ALLOWED = ['view', 'trigger', 'project_id', 'task_id', 'exit_code'];
 const UNKNOWN = ['email', 'path', 'prompt', 'token', 'cwd'];
 const EVENTS = ['task_created', 'task_deleted', 'project_added', 'setting_changed', 'app_closed'];
 

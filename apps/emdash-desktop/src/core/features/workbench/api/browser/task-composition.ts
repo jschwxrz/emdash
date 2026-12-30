@@ -181,6 +181,7 @@ export class TaskComposition {
         );
       },
     });
+    this.paneLayout.prepareHydration();
     this._disposers.push(
       getNavigation().attachParticipant(taskRef, new TaskNavigationParticipant(this.paneLayout))
     );
@@ -304,19 +305,27 @@ export class TaskComposition {
 
   private async hydrateAndSeedPaneLayout(): Promise<void> {
     if (this._paneHydrated) return;
-    // Load the conversation list and persisted task memento in parallel. As soon as
-    // the saved pane layout arrives, prefetch its active ACP chat's cached transcript
-    // while the conversation list finishes loading.
-    const spacePrefetch = this.space.ready.then(() => {
-      const rawLayout = this._rawPaneLayoutHandle?.value;
-      const activeAcpId = rawLayout ? findActiveAcpConversationId(rawLayout) : null;
-      if (activeAcpId) prefetchAcpCachedHistory(activeAcpId);
-    });
-    await Promise.all([this._conversations.list.load(), spacePrefetch]);
-    await this.paneLayout.hydrate();
-    this._paneHydrated = true;
+    this.paneLayout.prepareHydration();
+    let restored: boolean;
+    try {
+      // Load the conversation list and persisted task memento in parallel. As soon as
+      // the saved pane layout arrives, prefetch its active ACP chat's cached transcript
+      // while the conversation list finishes loading.
+      const spacePrefetch = this.space.ready.then(() => {
+        const rawLayout = this._rawPaneLayoutHandle?.value;
+        const activeAcpId = rawLayout ? findActiveAcpConversationId(rawLayout) : null;
+        if (activeAcpId) prefetchAcpCachedHistory(activeAcpId);
+      });
+      await Promise.all([this._conversations.list.load(), spacePrefetch]);
+      restored = await this.paneLayout.hydrate();
+      this._paneHydrated = true;
+    } catch (error) {
+      this.paneLayout.releasePendingOpens();
+      throw error;
+    }
 
-    if (this.paneLayout.focusedPane.tabOrder.length !== 0) return;
+    // A stored layout wins even when it is empty: the user closed every tab.
+    if (restored || this.paneLayout.focusedPane.tabOrder.length !== 0) return;
     runInAction(() => {
       for (const [id, store] of this._conversations.conversations) {
         if (!store.isInitialConversation) continue;
@@ -343,6 +352,7 @@ export class TaskComposition {
       workspaceSshConnectionId: sshConnectionId,
     } = this._taskStore;
     if (this._taskStore.state !== 'provisioned' || workspaceId !== this.workspaceId || !path) {
+      this.paneLayout.releasePendingOpens();
       this.suspend();
       this.releaseWorkspace();
       return;
@@ -397,21 +407,25 @@ export class TaskComposition {
     workspace: WorkspaceStore,
     workspaceId: string
   ): Promise<void> {
-    this.previewServers = new PreviewServerStore({
+    const previewServers = new PreviewServerStore({
       projectId: this.projectId,
       workspaceId,
       connectionId: workspace.sshConnectionId,
       hostAccess: this._terminals.hostAccess,
     });
-    this.previewServers.start();
+    this.previewServers = previewServers;
+    previewServers.start();
 
     try {
       await this.hydrateAndSeedPaneLayout();
     } catch (error) {
       log.error('Failed to hydrate task pane layout:', error);
     }
-    if (this._workspace !== workspace || this._acquiredWorkspaceId !== workspaceId) {
+    // `suspend` drops the preview servers, so another instance (or none) means this run is stale.
+    // `initialize` did nothing while it was pending: start over for the current workspace.
+    if (this.previewServers !== previewServers) {
       this._initializing = false;
+      this.initialize();
       return;
     }
     const gitCheckout = workspace.get(gitCheckoutStoreToken);

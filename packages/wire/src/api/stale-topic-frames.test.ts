@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events';
 import type { Unsubscribe } from '@emdash/shared';
+import { deferred } from '@emdash/shared/testing';
 import { describe, expect, it, vi } from 'vitest';
 import { LiveLogSource } from '../live/log/source';
 import { ReplicaLog } from '../live/replica/log';
@@ -177,17 +178,6 @@ function expectHeldFrame(
   expect(h.pair.serverToClient.queue).toContainEqual(
     expect.objectContaining({ kind, topic, attachId: id })
   );
-}
-
-function deferred<T>(): {
-  promise: Promise<T>;
-  resolve(value: T): void;
-} {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((resolvePromise) => {
-    resolve = resolvePromise;
-  });
-  return { promise, resolve };
 }
 
 describe('stale topic frames', () => {
@@ -666,22 +656,6 @@ describe('topic attachment compatibility', () => {
     }
   });
 
-  it('accepts an unstamped detach from an old client', async () => {
-    const h = harness();
-    try {
-      const detach = await h.connection.attach(topic, () => {});
-      const attachId = attachIdAt(h, 0);
-      detach();
-      expect(h.pair.clientToServer.sent).toContainEqual({ kind: 'detach', topic, attachId });
-
-      await h.connection.attach(topic, () => {});
-      h.pair.client.post({ kind: 'detach', topic });
-      expect(h.subscriptions[1].active).toBe(false);
-    } finally {
-      h.close();
-    }
-  });
-
   it('does not share a live topic between two connections on one transport', async () => {
     const h = harness();
     const second = connect(h.pair.client, { callTimeoutMs: 0 });
@@ -794,7 +768,6 @@ describe('topic attachment compatibility', () => {
 });
 
 describe('no regression: detach ordering', () => {
-  // These guard existing detach behaviour, not the stale-frame fix.
   it('preserves B when A is detached before a held attach for B', async () => {
     const h = harness();
     try {

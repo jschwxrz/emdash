@@ -1,7 +1,6 @@
 import {
   initialSessionConfigState,
   planStateSchema,
-  sessionUsageSchema,
   sessionConfigStateSchema,
   sessionMcpServerSchema,
   sessionStateSchema,
@@ -19,7 +18,6 @@ import { createScope, type Scope } from '@emdash/shared/concurrency';
 import { TimeoutError, runWithTimeout } from '@emdash/shared/scheduling';
 import { ReplicaLog, ReplicaState, createLineLogStore } from '@emdash/wire/live';
 import { WireError, type LiveClientHandle } from '@emdash/wire/rpc';
-import { observe, whenReady, type Readable } from '@emdash/wire/state';
 import { observable, runInAction } from 'mobx';
 import { z } from 'zod';
 import {
@@ -50,7 +48,6 @@ type RemoteValueState<T> = {
   readonly ready: Promise<void>;
   current(): T;
   onChange(cb: (value: T) => void): Unsubscribe;
-  dispose(): Promise<void>;
 };
 
 export function asValueSource<T>(replica: RemoteValueState<T>): LiveValueSource<T> {
@@ -90,7 +87,6 @@ export class AcpPromptDeliveryUnknownError extends Error {
 export class AcpLiveSession {
   readonly sessionState: RemoteValueState<SessionState>;
   readonly config: RemoteValueState<z.infer<typeof sessionConfigStateSchema>>;
-  readonly usage: RemoteValueState<z.infer<typeof sessionUsageSchema> | null>;
   readonly plan: RemoteValueState<z.infer<typeof planStateSchema> | null>;
   readonly terminals: RemoteValueState<TerminalState[]>;
   readonly mcpServers: RemoteValueState<Array<z.infer<typeof sessionMcpServerSchema>>>;
@@ -103,6 +99,7 @@ export class AcpLiveSession {
   private readonly usableState = observable.box(false);
   private validation = 0;
   private readonly refreshStates: () => Promise<void>;
+  private readonly refreshSessionState: () => Promise<void>;
 
   get usable(): boolean {
     return this.usableState.get();
@@ -130,12 +127,6 @@ export class AcpLiveSession {
       this.scope,
       initialSessionConfigState
     );
-    const usage = replicaValueState(
-      client.session.state(key, 'usage'),
-      sessionUsageSchema.nullable(),
-      this.scope,
-      null
-    );
     const plan = replicaValueState(
       client.session.state(key, 'plan'),
       planStateSchema.nullable(),
@@ -156,12 +147,12 @@ export class AcpLiveSession {
     );
     this.sessionState = state;
     this.config = config;
-    this.usage = usage;
     this.plan = plan;
     this.terminals = terminals;
     this.mcpServers = mcpServers;
+    this.refreshSessionState = () => state.refresh();
     this.refreshStates = async () => {
-      for (const ancillary of [config, usage, plan, terminals, mcpServers]) {
+      for (const ancillary of [config, plan, terminals, mcpServers]) {
         void ancillary.refresh().catch(() => {});
       }
       await state.refresh();
@@ -241,6 +232,11 @@ export class AcpLiveSession {
       this.hasProviderSessionValue = true;
     }
     return result;
+  }
+
+  /** Reads the session state from the host again: a pushed update may still be on its way. */
+  refreshState(): Promise<void> {
+    return withTimeout(this.refreshSessionState(), 'Timed out refreshing ACP session state');
   }
 
   loadHistory(before?: number, limit = 50) {
@@ -325,7 +321,16 @@ export class AcpLiveSession {
       onFlush: (listener) => store.onFlush(listener),
     };
     this.terminalLogs.set(terminalId, { replica, output });
-    await replica.ready;
+    try {
+      await replica.ready;
+    } catch (error) {
+      // Its log catches up only if more output arrives. Let the next caller load it afresh.
+      if (this.terminalLogs.get(terminalId)?.replica === replica) {
+        this.terminalLogs.delete(terminalId);
+      }
+      void replica.dispose();
+      throw error;
+    }
     if (this.disposed) void replica.dispose();
     return output;
   }
@@ -375,7 +380,6 @@ export function replicaValueState<T>(
     },
     current: () => value.get() as T,
     onChange: (cb) => changes.subscribe(cb),
-    dispose: () => scope.dispose(),
     refresh() {
       refreshing ??= (async () => {
         try {
@@ -396,53 +400,6 @@ export function replicaValueState<T>(
       return refreshing;
     },
   };
-}
-
-export function remoteValueState<T>(
-  source: Readable<T | undefined>,
-  schema: z.ZodType<T>,
-  parentScope: Scope
-): RemoteValueState<T> {
-  const scope = parentScope.child('remote-value-state');
-  const changes = createEmitter<T>();
-  const value = observable.box<T | undefined>(undefined, { deep: false });
-  const update = (next: T): void => {
-    runInAction(() => value.set(next));
-  };
-  const ready = whenReady(source, { scope }).then((settled) => {
-    if (settled.status === 'error' && settled.value === undefined) {
-      throw readableError(settled.error);
-    }
-    if (settled.value !== undefined) update(schema.parse(settled.value));
-  });
-  observe(
-    source,
-    (snapshot) => {
-      if (snapshot.value !== undefined) {
-        const next = schema.parse(snapshot.value);
-        update(next);
-        changes.emit(next);
-      }
-    },
-    { scope }
-  );
-  return {
-    ready,
-    current() {
-      return value.get() as T;
-    },
-    onChange(cb) {
-      return changes.subscribe(cb);
-    },
-    dispose() {
-      return scope.dispose();
-    },
-  };
-}
-
-function readableError(error: unknown): Error {
-  if (error instanceof Error) return error;
-  return new Error(error === undefined ? 'Remote live model failed to load' : String(error));
 }
 
 function withTimeout<T>(

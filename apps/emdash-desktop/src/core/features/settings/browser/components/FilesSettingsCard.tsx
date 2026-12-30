@@ -42,7 +42,7 @@ const FilesSettingsCard: React.FC = () => {
 
   return (
     <SettingsCard>
-      <SeparatedList gap="1rem" direction="column">
+      <SeparatedList gap="1rem">
         <ExclusionListEditor
           title="File tree exclusions"
           description="Hide matching files or folders from the editor file tree."
@@ -111,7 +111,7 @@ function ExclusionListEditor({
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
           <div className="text-sm text-foreground">{title}</div>
-          <div className="text-muted-foreground text-xs">{description}</div>
+          <div className="text-xs text-muted-foreground">{description}</div>
         </div>
         <ResetToDefaultButton
           visible={overridden}

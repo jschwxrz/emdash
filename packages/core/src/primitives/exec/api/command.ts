@@ -16,12 +16,19 @@ export type Command = {
 export class UnquotableShellArgumentError extends Error {
   override readonly name = 'UnquotableShellArgumentError';
 
-  constructor(readonly family: ShellFamily) {
-    super(`An argument contains a character that cannot be passed to a ${family} shell`);
+  constructor(
+    readonly family: ShellFamily,
+    message?: string
+  ) {
+    super(message ?? `An argument contains a character that cannot be passed to a ${family} shell`);
   }
 }
 
 const UNPAIRED_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+function isUnspawnable(value: string): boolean {
+  return value.includes('\0') || UNPAIRED_SURROGATE.test(value);
+}
 
 /**
  * Quotes one argument so that the given shell family hands it to the program unchanged.
@@ -33,15 +40,16 @@ const UNPAIRED_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBF
  *   the resolver does not know, gets the plain POSIX form.
  * - csh (csh, tcsh): single-quoted runs with `'` and `\` between them; inside a run `!` is
  *   written `\!` and a newline `\` + newline, which csh reads as `!` and a newline.
- * - powershell: single quotes, doubling every character PowerShell accepts as a single
- *   quote (`'` and U+2018-U+201B); an argument that is exactly `--%` is refused.
+ * - powershell: bare when only plain ASCII characters, otherwise single quotes, doubling every
+ *   character PowerShell accepts as a single quote (`'` and U+2018-U+201B); an argument that is
+ *   exactly `--%` is refused.
  *
  * Throws {@link UnquotableShellArgumentError} for NUL and unpaired surrogates, and for csh
  * also for characters beyond the Basic Multilingual Plane; callers then use
  * {@link formatPosixTrampoline}.
  */
 export function quoteArg(value: string, family: ShellFamily, shell?: string): string {
-  if (value.includes('\0') || UNPAIRED_SURROGATE.test(value)) {
+  if (isUnspawnable(value)) {
     throw new UnquotableShellArgumentError(family);
   }
   switch (family) {
@@ -55,6 +63,92 @@ export function quoteArg(value: string, family: ShellFamily, shell?: string): st
     case 'powershell':
       return quotePowerShellArg(value);
   }
+}
+
+// What at least one of cmd.exe, PowerShell and Git Bash does not keep between ASCII double quotes:
+// the characters they expand, the typographic double quotes PowerShell reads as `"`, control
+// characters and line separators, and the backslashes Git Bash drops, which are the first of a pair
+// and one right before the closing quote.
+const CHANGED_IN_WINDOWS_DOUBLE_QUOTES = /[$`%!"\u201c-\u201e\p{Cc}\u2028\u2029]|\\\\|\\$/u;
+
+/**
+ * Whether `"value"` means exactly `value` in cmd.exe, PowerShell and Git Bash alike, for commands
+ * a Windows user pastes into a shell of their choice. Other values need `quoteArg` for one shell.
+ */
+export function canDoubleQuoteInWindowsShells(value: string): boolean {
+  return !CHANGED_IN_WINDOWS_DOUBLE_QUOTES.test(value) && !UNPAIRED_SURROGATE.test(value);
+}
+
+export function formatWindowsBatchCommandLine(command: Pick<Command, 'command' | 'args'>): string {
+  if (command.command.includes('"') || command.command.endsWith('\\')) {
+    throw new UnquotableShellArgumentError('windows-cmd');
+  }
+  assertWindowsCmdLine(command.command);
+  const executable = `"${command.command.replaceAll('%', '%%cd:~,%')}"`;
+  const hasPercent = command.args.some((value) => value.includes('%'));
+  return [executable, ...command.args.map((value) => quoteWindowsBatchArg(value, hasPercent))].join(
+    ' '
+  );
+}
+
+/**
+ * Formats a batch file and arguments for a PowerShell script. PowerShell hands a batch file its
+ * arguments without the quoting cmd.exe needs, so the script starts cmd.exe itself, with the same
+ * line a launch without PowerShell uses.
+ *
+ * In `Legacy` mode, the only one Windows PowerShell has, PowerShell puts double quotes around an
+ * argument that has a space outside double quotes and changes nothing inside it. The space after
+ * the quoted batch file is always one, so the added pair is the outer pair `cmd.exe /c` removes.
+ */
+export function formatPowerShellBatchCommandLine(
+  command: Pick<Command, 'command' | 'args'>,
+  cmdExecutable: string
+): string {
+  const line = formatWindowsBatchCommandLine(command);
+  const spaced = command.args.length === 0 ? `${line} ` : line;
+  return [
+    "$PSNativeCommandArgumentPassing = 'Legacy'",
+    `& ${quotePowerShellString(cmdExecutable)} /e:ON /v:OFF /d /c ${quotePowerShellString(spaced)}`,
+  ].join('\n');
+}
+
+/**
+ * Formats a native executable and arguments for a PowerShell script, which ends with the
+ * executable's exit code when it fails, or with 1 when it does not start.
+ *
+ * In `Legacy` mode, the only one Windows PowerShell has, PowerShell drops empty arguments, does not
+ * escape double quotes, and counts escaped ones when it decides whether to add its own. After an
+ * argument that is exactly `--%`, quoted or not, it only expands `%NAME%`, so the whole line the
+ * executable reads follows as one string.
+ */
+export function formatPowerShellNativeCommandLine(
+  command: Pick<Command, 'command' | 'args'>
+): string {
+  if ([command.command, ...command.args].some(isUnspawnable)) {
+    throw new UnquotableShellArgumentError('powershell');
+  }
+  const words = ['&', quotePowerShellString(command.command)];
+  if (command.args.length > 0) {
+    words.push("'--%'", quotePowerShellString(command.args.map(quoteVerbatimArg).join(' ')));
+  }
+  return [
+    "$PSNativeCommandArgumentPassing = 'Legacy'",
+    '$LASTEXITCODE = 1',
+    words.join(' '),
+    'if (!$?) { exit $LASTEXITCODE }',
+  ].join('\n');
+}
+
+/** Formats a native executable and arguments for a cmd shell setup. */
+export function formatWindowsCmdSetupCommandLine(
+  command: Pick<Command, 'command' | 'args'>
+): string {
+  assertWindowsCmdLine(command.command);
+  if (command.command.includes('"')) {
+    throw new UnquotableShellArgumentError('windows-cmd');
+  }
+  const executable = `"${command.command.replaceAll('%', '%%cd:~,%')}"`;
+  return [executable, ...command.args.map(quoteCmdArg)].join(' ');
 }
 
 export function formatCommandLine(
@@ -175,20 +269,107 @@ function quoteCshArg(value: string): string {
 }
 
 function quoteCmdArg(value: string): string {
-  if (value.length === 0) return '""';
-  if (!/[\s"^&|<>()%!]/.test(value)) return value;
-  return `"${value
-    .replaceAll('%', '%%')
-    .replaceAll('!', '^!')
-    .replace(/(["^&|<>()])/g, '^$1')}"`;
+  assertWindowsCmdLine(value);
+  return quoteWindowsArg(value)
+    .replaceAll('%', '%%cd:~,%')
+    .replace(/[\^&|<>()!"]/g, (character) => `^${character}`);
 }
 
+/** Each `%` stands between quoted parts: a name with a quote in it is no variable's. */
+function quoteVerbatimArg(value: string): string {
+  if (!value.includes('%')) return quoteWindowsArg(value);
+  return value.split('%').map(doubleQuoteWindowsArg).join('%');
+}
+
+function quoteWindowsArg(value: string): string {
+  return value.length > 0 && !/[\s"]/u.test(value) ? value : doubleQuoteWindowsArg(value);
+}
+
+/** `value` in double quotes, escaped the way Windows programs split their command line. */
+function doubleQuoteWindowsArg(value: string): string {
+  let line = '"';
+  let backslashes = 0;
+  for (const character of value) {
+    if (character === '\\') {
+      backslashes += 1;
+      continue;
+    }
+    if (character === '"') line += '\\'.repeat(backslashes * 2 + 1) + '"';
+    else line += '\\'.repeat(backslashes) + character;
+    backslashes = 0;
+  }
+  return line + '\\'.repeat(backslashes * 2) + '"';
+}
+
+/**
+ * Quotes one argument for a batch file, following Rust 1.86's append_bat_arg. The shims npm, pnpm
+ * and Yarn write pass every argument on unchanged.
+ *
+ * A batch file that starts its target with `call` has cmd.exe read the arguments once more, which
+ * doubles `^` and drops `%` or the text up to the next `%` or `:`. No quoting is right for every
+ * batch file, so `^` and `%` can change there; prompts with either character go to a file instead.
+ * What that second reading must not do is put other text in place of `%1`, `%*` or `%NAME%`, or
+ * drop a single quote of a pair, which would end the quoting of what follows. So once a line holds
+ * a `%`, all its arguments are quoted, and a character that could continue a `%` after another `%`
+ * or a `:` stands outside the quotes: `"%"1"0"` is `%10`.
+ */
+function quoteWindowsBatchArg(value: string, lineHasPercent: boolean): string {
+  assertWindowsCmdLine(value);
+  let quote = lineHasPercent || value.length === 0 || value.endsWith('\\');
+  for (const character of value) {
+    const code = character.charCodeAt(0);
+    const safe =
+      (code >= 0x30 && code <= 0x39) ||
+      (code >= 0x41 && code <= 0x5a) ||
+      (code >= 0x61 && code <= 0x7a) ||
+      '#$*+-./:?@\\_'.includes(character);
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f) || (code < 0x80 && !safe)) quote = true;
+  }
+
+  let result = quote ? '"' : '';
+  let backslashes = 0;
+  let splitNext = false;
+  for (const character of value) {
+    if (character === '"') result += '\\'.repeat(backslashes) + '""';
+    else if (character === '%') result += '%%cd:~,%';
+    else if (splitNext && /[\w*~]/.test(character)) result += `"${character}"`;
+    else result += character;
+    backslashes = character === '\\' ? backslashes + 1 : 0;
+    splitNext = lineHasPercent && (character === '%' || character === ':');
+  }
+  if (quote) result += '\\'.repeat(backslashes) + '"';
+  return result;
+}
+
+function assertWindowsCmdLine(value: string): void {
+  if (isUnspawnable(value)) {
+    throw new UnquotableShellArgumentError('windows-cmd');
+  }
+  if (value.includes('\r') || value.includes('\n')) {
+    throw new UnquotableShellArgumentError(
+      'windows-cmd',
+      'Windows cmd arguments cannot contain carriage returns or line feeds'
+    );
+  }
+}
+
+// A word starting with `-` and holding a `.` or `:` is not plain: PowerShell passes a bare `-a.b`
+// on as the two arguments `-a` and `.b`, and after a bare `--` also `-a:b` as `-a:` and `b`.
+const PLAIN_POWERSHELL_ARGUMENT = /^(?!-.*[.:])[a-zA-Z0-9._:/\\=+!-]+$/u;
+// Every character PowerShell reads as a single quote; a doubled one stands for itself.
+const POWERSHELL_SINGLE_QUOTES = /['\u2018-\u201b]/gu;
+
 function quotePowerShellArg(value: string): string {
-  // PowerShell drops a native-command argument that is exactly `--%`, quoted or not.
+  // PowerShell drops a native-command argument that is exactly `--%`, quoted or not. Spellings
+  // with other dashes (U+2013-U+2015) are ordinary arguments.
   if (value === '--%') throw new UnquotableShellArgumentError('powershell');
-  if (value.length === 0) return "''";
-  // `~` (home), `--%` (stop parsing), `@` (splat), `#` (comment) and the globs `*` and `?`
-  // are special when bare.
-  if (!/[\s'`"$;&|<>(){}[\],@#~%*?\u2018-\u201b]/u.test(value)) return value;
-  return `'${value.replace(/['\u2018-\u201b]/gu, (quote) => quote + quote)}'`;
+  // PowerShell also reads typographic quotes, dashes and spaces as syntax, so only known ASCII
+  // characters stay bare.
+  if (PLAIN_POWERSHELL_ARGUMENT.test(value)) return value;
+  return quotePowerShellString(value);
+}
+
+/** A PowerShell string literal for `value`, for use inside a script; always quoted. */
+export function quotePowerShellString(value: string): string {
+  return `'${value.replace(POWERSHELL_SINGLE_QUOTES, (quote) => quote + quote)}'`;
 }

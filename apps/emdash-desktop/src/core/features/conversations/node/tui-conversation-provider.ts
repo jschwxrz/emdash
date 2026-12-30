@@ -1,8 +1,11 @@
 import type { GitCredentialsSessionSpec } from '@emdash/core/primitives/git-credentials/api';
 import type { HostRef } from '@emdash/core/primitives/host/api';
 import type { TuiAgentStartInput } from '@emdash/core/runtimes/tui-agents/api';
-import { and, eq } from 'drizzle-orm';
-import { conversationRegistryTable as conversations } from '@core/features/conversations/api/node/registry';
+import { and, eq, isNull, ne, or } from 'drizzle-orm';
+import {
+  conversationRegistryTable as conversations,
+  liveConversations,
+} from '@core/features/conversations/api/node/registry';
 import type {
   ConversationProvider,
   EnsureConversationSessionRequest,
@@ -22,11 +25,40 @@ const PROVIDER_SESSION_ID_REQUIRED_FOR_RESUME = new Set([
   'antigravity',
   'codex',
   'commandcode',
+  'cursor',
   'droid',
   'goose',
   'oh-my-pi',
   'pi',
   'prime-agent',
+]);
+
+type LatestSessionResume = {
+  /** Where the provider looks for the latest session: the folder, or every folder of the host. */
+  scope: 'folder' | 'host';
+  /** Whether a native id, once captured, is resumed by name instead of the latest session. */
+  resumesNativeId: boolean;
+};
+
+/**
+ * Providers whose resume reopens the latest session (`--continue`) when it cannot name one. That
+ * session may be another conversation's, so beside one the resume starts fresh instead.
+ *
+ * Kilo Code, MiMo Code and OpenCode report a native id and resume it by name; only until then are
+ * they guarded. The others never name a session (Emdash captures no id of theirs), so beside a
+ * sibling they start empty on every reopen: the price of never opening the sibling's session in
+ * this conversation. Alone they resume as before. Continue's `--resume` reopens the latest session
+ * of the host whatever its folder, so every other Continue conversation of the host is a sibling.
+ */
+const PROVIDER_CONTINUES_LATEST_SESSION = new Map<string, LatestSessionResume>([
+  ['bob', { scope: 'folder', resumesNativeId: false }],
+  ['continue', { scope: 'host', resumesNativeId: false }],
+  ['devin', { scope: 'folder', resumesNativeId: false }],
+  ['hermes', { scope: 'folder', resumesNativeId: false }],
+  ['kilocode', { scope: 'folder', resumesNativeId: true }],
+  ['letta', { scope: 'folder', resumesNativeId: false }],
+  ['mimocode', { scope: 'folder', resumesNativeId: true }],
+  ['opencode', { scope: 'folder', resumesNativeId: true }],
 ]);
 
 export type TuiConversationProviderOptions = {
@@ -86,8 +118,25 @@ export class TuiConversationProvider implements ConversationProvider {
     initialSize = { cols: DEFAULT_COLS, rows: DEFAULT_ROWS },
     initialPrompt,
   }: EnsureConversationSessionRequest): Promise<EnsureConversationSessionResult> {
-    const input = await this.buildStartInput(conversation, initialSize, mode, initialPrompt);
-    const agentSession = resolveAgentSession(conversation, mode);
+    let agentSession = resolveAgentSession(conversation, mode);
+    const latestSession = PROVIDER_CONTINUES_LATEST_SESSION.get(conversation.providerId);
+    if (
+      agentSession.isResuming &&
+      latestSession &&
+      // The conversation's own id stands in for a native one that was never captured.
+      (agentSession.sessionId === conversation.id || !latestSession.resumesNativeId) &&
+      (await this.hasSibling(conversation, latestSession.scope))
+    ) {
+      // The latest session may be the sibling's.
+      agentSession = { sessionId: conversation.id, isResuming: false };
+    }
+    const input = await this.buildStartInput(
+      conversation,
+      initialSize,
+      mode,
+      initialPrompt,
+      agentSession
+    );
     const result = agentSession.isResuming
       ? await this.tuiAgents.resume(input)
       : await this.tuiAgents.startSession(input);
@@ -105,10 +154,6 @@ export class TuiConversationProvider implements ConversationProvider {
     await this.tuiAgents.stop({ conversationId });
   }
 
-  async deleteSession(conversationId: string): Promise<void> {
-    await this.tuiAgents.delete({ conversationId });
-  }
-
   async destroyAll(): Promise<void> {
     const rows = await this.dependencies.db
       .select({ id: conversations.id })
@@ -121,15 +166,48 @@ export class TuiConversationProvider implements ConversationProvider {
     // Runtime leases are held by renderer output bindings; no provider-owned PTY to detach.
   }
 
+  /**
+   * Another live conversation of the provider on this host: in the folder this one runs in, or in
+   * any folder when the provider's latest session is the host's. Conversations of archived tasks
+   * count too: their session can still be the latest one.
+   */
+  private async hasSibling(
+    { id, providerId }: Conversation,
+    scope: LatestSessionResume['scope']
+  ): Promise<boolean> {
+    const onThisHost =
+      this.host.type === 'remote'
+        ? eq(conversations.sshConnectionId, this.host.id)
+        : // Rows of a deleted machine stay remote but lose their connection: they are not local.
+          and(eq(conversations.location, 'local'), isNull(conversations.sshConnectionId));
+    const siblings = await this.dependencies.db
+      .select({ id: conversations.id })
+      .from(conversations)
+      .where(
+        and(
+          eq(conversations.provider, providerId),
+          ne(conversations.id, id),
+          liveConversations(),
+          or(
+            scope === 'host' ? onThisHost : and(eq(conversations.cwd, this.taskPath), onThisHost),
+            // Rows without a recorded folder: a task's conversations share its folder and host. The
+            // row's own host is not checked, as v1.2.0 to v1.2.6 imported remote ones as local.
+            and(isNull(conversations.cwd), eq(conversations.taskId, this.taskId))
+          )
+        )
+      )
+      .limit(1);
+    return siblings.length > 0;
+  }
+
   private async buildStartInput(
     conversation: Conversation,
     initialSize: { cols: number; rows: number },
     mode: 'start' | 'resume',
-    initialPrompt: string | undefined
+    initialPrompt: string | undefined,
+    agentSession: AgentSession
   ): Promise<TuiAgentStartInput> {
-    const agentSession = resolveAgentSession(conversation, mode);
-    const effectiveInitialPrompt =
-      !agentSession.isResuming && mode === 'start' ? initialPrompt : undefined;
+    const effectiveInitialPrompt = mode === 'start' ? initialPrompt : undefined;
     const sessionId = makePtySessionId(this.projectId, this.taskId, conversation.id);
     const [providerConfig, taskSettings, colorEnv, launchContext, gitCredentials] =
       await Promise.all([
@@ -153,7 +231,8 @@ export class TuiConversationProvider implements ConversationProvider {
       launchContext.data.workspaceConfig.git.isFork === true;
     const trustWorkspace =
       !isUntrustedForkPr &&
-      (conversation.autoApprove === true || taskSettings?.autoTrustWorktrees === true);
+      (conversation.autoApprove === true ||
+        (taskSettings?.autoTrustWorktrees === true && !launchContext.data.teamConfigBlocked));
     const providerVars = {
       ...(providerConfig?.env ?? {}),
       ...colorEnv,
@@ -183,10 +262,9 @@ export class TuiConversationProvider implements ConversationProvider {
   }
 }
 
-function resolveAgentSession(
-  conversation: Conversation,
-  mode: 'start' | 'resume'
-): { sessionId: string; isResuming: boolean } {
+type AgentSession = { sessionId: string; isResuming: boolean };
+
+function resolveAgentSession(conversation: Conversation, mode: 'start' | 'resume'): AgentSession {
   const isResuming = mode === 'resume';
   const nativeSessionId = conversation.sessionId;
   const hasNativeSessionId = Boolean(nativeSessionId) && nativeSessionId !== conversation.id;

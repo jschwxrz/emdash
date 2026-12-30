@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { IExecutionContext } from '#primitives/exec/api';
 import {
   buildInstallCommandInvocation,
@@ -63,6 +63,12 @@ describe('isPermissionDeniedOutput', () => {
 });
 
 describe('resolveElevationDecision', () => {
+  // The fake execution context below answers as a POSIX host, so Windows runs these as one.
+  if (process.platform === 'win32') {
+    beforeAll(() => void vi.spyOn(process, 'platform', 'get').mockReturnValue('linux'));
+    afterAll(() => void vi.restoreAllMocks());
+  }
+
   it('keeps never-elevated commands plain without probing sudo', async () => {
     const exec = createFakeExec('passwordless-sudo');
 
@@ -99,8 +105,6 @@ describe('resolveElevationDecision', () => {
 
 function createFakeExec(hostElevation: 'root' | 'passwordless-sudo' | 'unavailable') {
   return {
-    root: '',
-    supportsLocalSpawn: true,
     exec: vi.fn(async (command: string, args: string[] = []) => {
       if (command === 'id' && args[0] === '-u') {
         return { stdout: hostElevation === 'root' ? '0\n' : '1000\n', stderr: '' };

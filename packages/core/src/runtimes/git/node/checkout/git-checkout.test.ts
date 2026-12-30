@@ -7,8 +7,7 @@ import { promisify } from 'node:util';
 import { describe, expect, it, vi } from 'vitest';
 import type { PortableRelativePath } from '#primitives/path/api';
 import type { CheckoutStatusState } from '#runtimes/git/api';
-import type { CheckoutIdentity } from '#runtimes/git/node/allocation/identity';
-import { gitPath } from '#runtimes/git/node/testing/paths';
+import { checkoutIdentity, gitPath } from '#runtimes/git/node/testing/paths';
 import { createBoundExec, ExecError } from '#services/exec/api';
 import { GitCheckout } from './git-checkout';
 
@@ -26,6 +25,7 @@ const quotedPaths = [
         'trailing.txt ',
         'quote"name.txt',
         'back\\slash.txt',
+        '\\\\leading-slashes.txt',
       ]),
 ];
 
@@ -42,22 +42,54 @@ async function makeRepo(): Promise<string> {
 
 async function makeCheckout(existingRepo?: string) {
   const repo = existingRepo ?? (await makeRepo());
-  const gitDir = path.join(repo, '.git');
-  const identity = {
-    repositoryId: gitDir,
-    objectStoreId: path.join(gitDir, 'objects'),
-    checkoutId: JSON.stringify([repo, gitDir]),
-    checkoutRoot: repo,
-    gitDir,
-    gitCommonDir: gitDir,
-    objectStoreDir: path.join(gitDir, 'objects'),
-  } as CheckoutIdentity;
-  const exec = createBoundExec({ file: 'git', cwd: repo });
+  const identity = checkoutIdentity(repo);
+  // LC_ALL=C keeps Git's diagnostics English, as in production.
+  const exec = createBoundExec({
+    file: 'git',
+    cwd: repo,
+    env: { ...process.env, LC_ALL: 'C' },
+  });
   const checkout = new GitCheckout({ identity, exec });
   const cleanup = async () => {
     await rm(repo, { recursive: true, force: true });
   };
   return { repo, checkout, cleanup, exec };
+}
+
+type FileEdits = Record<string, string | null>;
+
+/**
+ * A checkout whose branch, remote and directory names all mention conflicts, with `theirs` pushed
+ * but not yet fetched and `ours` committed locally. A `null` edit deletes the file.
+ */
+async function makeConflictNamedCheckout(theirs: FileEdits, ours?: FileEdits) {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'emdash-git-pull-')));
+  const origin = path.join(root, 'conflict-resolver.git');
+  const repo = path.join(root, 'my merge conflict repo');
+  await execFileAsync('git', ['init', '--bare', origin]);
+  await rename(await makeRepo(), repo);
+  const { checkout } = await makeCheckout(repo);
+  const git = (...args: string[]) => execFileAsync('git', args, { cwd: repo });
+  const commit = async (edits: FileEdits, message: string) => {
+    for (const [filePath, content] of Object.entries(edits)) {
+      if (content === null) await rm(path.join(repo, filePath));
+      else await writeFile(path.join(repo, filePath), content, 'utf8');
+    }
+    await git('add', '--all');
+    await git('commit', '-m', message);
+  };
+
+  await git('config', 'pull.rebase', 'false');
+  await git('remote', 'add', 'origin', origin);
+  await git('checkout', '-b', 'fix/conflict-check');
+  await commit(theirs, 'theirs');
+  await git('push', '--set-upstream', 'origin', 'fix/conflict-check');
+  await git('reset', '--hard', 'HEAD^');
+  await git('update-ref', 'refs/remotes/origin/fix/conflict-check', 'HEAD');
+  if (ours) await commit(ours, 'ours');
+
+  const cleanup = () => rm(root, { recursive: true, force: true });
+  return { repo, checkout, git, cleanup };
 }
 
 function okStatus(model: CheckoutStatusState): Extract<CheckoutStatusState, { kind: 'ok' }> {
@@ -203,6 +235,28 @@ describe('GitCheckout', () => {
         isConflicted: false,
       });
       expect(model.summary).toMatchObject({ untracked: 1, staged: 0, unstaged: 0, conflicted: 0 });
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it('unstages both names of a renamed file and nothing else', async () => {
+    const { repo, checkout, cleanup } = await makeCheckout();
+    try {
+      await writeFile(path.join(repo, 'old name.txt'), 'one\ntwo\nthree\n', 'utf8');
+      await writeFile(path.join(repo, 'other.txt'), 'four\nfive\nsix\n', 'utf8');
+      await execFileAsync('git', ['add', '-A'], { cwd: repo });
+      await execFileAsync('git', ['commit', '-m', 'files'], { cwd: repo });
+      await execFileAsync('git', ['mv', 'old name.txt', 'new name.txt'], { cwd: repo });
+      await execFileAsync('git', ['mv', 'other.txt', 'moved.txt'], { cwd: repo });
+
+      const result = await checkout.unstage(['new name.txt']);
+
+      expect(result.success).toBe(true);
+      const { stdout } = await execFileAsync('git', ['diff', '--cached', '--name-status'], {
+        cwd: repo,
+      });
+      expect(stdout).toBe('R100\tother.txt\tmoved.txt\n');
     } finally {
       await cleanup();
     }
@@ -387,6 +441,179 @@ describe('GitCheckout', () => {
     }
   });
 
+  it('reports a pull that merges into conflicts as a conflict', async () => {
+    const { repo, checkout, cleanup } = await makeCheckout();
+    const git = (...args: string[]) => execFileAsync('git', args, { cwd: repo });
+    const commit = async (content: string) => {
+      await writeFile(path.join(repo, 'shared.txt'), content, 'utf8');
+      await git('add', '--', 'shared.txt');
+      await git('commit', '-m', content.trim());
+    };
+    try {
+      await git('config', 'pull.rebase', 'false');
+      await commit('base\n');
+      await git('branch', 'other');
+      await commit('main\n');
+      await git('checkout', 'other');
+      await commit('other\n');
+      await git('checkout', 'main');
+      await git('config', 'branch.main.remote', '.');
+      await git('config', 'branch.main.merge', 'refs/heads/other');
+
+      await expect(checkout.pull()).resolves.toMatchObject({
+        success: false,
+        error: {
+          type: 'conflict',
+          message: expect.stringContaining('CONFLICT (content): Merge conflict in shared.txt'),
+          conflictedFiles: [gitPath('shared.txt')],
+        },
+      });
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it.each<{ label: string; theirs: FileEdits; ours: FileEdits; messages: string[] }>([
+    {
+      label: 'content',
+      theirs: { 'tracked.txt': 'theirs\n' },
+      ours: { 'tracked.txt': 'ours\n' },
+      messages: ['CONFLICT (content): Merge conflict in tracked.txt'],
+    },
+    {
+      label: 'add/add',
+      theirs: { 'new.txt': 'theirs\n' },
+      ours: { 'new.txt': 'ours\n' },
+      messages: ['CONFLICT (add/add): Merge conflict in new.txt'],
+    },
+    {
+      label: 'modify/delete',
+      theirs: { 'tracked.txt': null },
+      ours: { 'tracked.txt': 'ours\n' },
+      messages: ['CONFLICT (modify/delete): tracked.txt deleted in'],
+    },
+    {
+      label: 'binary',
+      theirs: { 'tracked.txt': 'theirs\0' },
+      ours: { 'tracked.txt': 'ours\0' },
+      messages: ['CONFLICT (content): Merge conflict in tracked.txt'],
+    },
+    {
+      label: 'multi-file',
+      theirs: { 'new.txt': 'theirs\n', 'tracked.txt': 'theirs\n' },
+      ours: { 'new.txt': 'ours\n', 'tracked.txt': 'ours\n' },
+      messages: [
+        'CONFLICT (add/add): Merge conflict in new.txt',
+        'CONFLICT (content): Merge conflict in tracked.txt',
+      ],
+    },
+  ])(
+    'reports the $label conflicts of a merge, not its fetch progress',
+    async ({ theirs, ours, messages }) => {
+      const { checkout, cleanup } = await makeConflictNamedCheckout(theirs, ours);
+      try {
+        const result = await checkout.pull();
+        expect(result).toMatchObject({
+          success: false,
+          error: { type: 'conflict', conflictedFiles: Object.keys(ours).map(gitPath) },
+        });
+        if (result.success || result.error.type !== 'conflict') return;
+        for (const message of messages) expect(result.error.message).toContain(message);
+        expect(result.error.message).not.toContain('origin/fix/conflict-check');
+      } finally {
+        await cleanup();
+      }
+    }
+  );
+
+  it.each([
+    { rebase: 'true', advice: 'true' },
+    { rebase: 'true', advice: 'false' },
+    { rebase: 'merges', advice: 'true' },
+    { rebase: 'merges', advice: 'false' },
+  ])(
+    'reports the conflicts of a rebase (pull.rebase=$rebase, advice.mergeConflict=$advice)',
+    async ({ rebase, advice }) => {
+      const { checkout, git, cleanup } = await makeConflictNamedCheckout(
+        { 'tracked.txt': 'theirs\n' },
+        { 'tracked.txt': 'ours\n' }
+      );
+      try {
+        await git('config', 'pull.rebase', rebase);
+        await git('config', 'advice.mergeConflict', advice);
+
+        const result = await checkout.pull();
+        expect(result).toMatchObject({
+          success: false,
+          error: {
+            type: 'conflict',
+            message: expect.stringContaining('CONFLICT (content): Merge conflict in tracked.txt'),
+            conflictedFiles: [gitPath('tracked.txt')],
+          },
+        });
+        expect(JSON.stringify(result)).not.toContain('origin/fix/conflict-check');
+      } finally {
+        await cleanup();
+      }
+    }
+  );
+
+  it('reports a pull into an already conflicted checkout as a conflict', async () => {
+    const { checkout, cleanup } = await makeConflictNamedCheckout(
+      { 'tracked.txt': 'theirs\n' },
+      { 'tracked.txt': 'ours\n' }
+    );
+    try {
+      await checkout.pull();
+
+      await expect(checkout.pull()).resolves.toMatchObject({
+        success: false,
+        error: {
+          type: 'conflict',
+          message: expect.stringContaining('you have unmerged files'),
+          conflictedFiles: [gitPath('tracked.txt')],
+        },
+      });
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it('does not mistake names that mention conflicts for a conflict', async () => {
+    const { repo, checkout, git, cleanup } = await makeConflictNamedCheckout({
+      'tracked.txt': 'theirs\n',
+    });
+    try {
+      await writeFile(path.join(repo, 'tracked.txt'), 'uncommitted\n', 'utf8');
+      await expect(checkout.pull()).resolves.toMatchObject({
+        success: false,
+        error: { type: 'git_error', message: expect.stringContaining('would be overwritten') },
+      });
+
+      await git('commit', '--all', '-m', 'ours');
+      await git('config', 'pull.ff', 'only');
+      await expect(checkout.pull()).resolves.toMatchObject({
+        success: false,
+        error: { type: 'git_error', message: expect.stringContaining('fast-forward') },
+      });
+
+      await git('branch', '--unset-upstream');
+      await expect(checkout.pull()).resolves.toMatchObject({
+        success: false,
+        error: { type: 'no_upstream' },
+      });
+
+      await git('branch', '--set-upstream-to', 'origin/fix/conflict-check');
+      await git('remote', 'set-url', 'origin', path.join(repo, 'missing-conflict.git'));
+      await expect(checkout.pull()).resolves.toMatchObject({
+        success: false,
+        error: { type: 'git_error', message: expect.stringContaining('missing-conflict.git') },
+      });
+    } finally {
+      await cleanup();
+    }
+  });
+
   it.each([
     { label: 'missing trailing NUL', stdout: 'tracked.txt', expectedFiles: undefined },
     { label: 'single NUL record', stdout: '\0', expectedFiles: undefined },
@@ -493,7 +720,7 @@ describe('GitCheckout', () => {
 
       await expect(checkout.getCommitFiles(hash.trim())).rejects.toThrow();
     } finally {
-      await rm(repo, { recursive: true, force: true });
+      await rm(repo, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
 
@@ -871,6 +1098,154 @@ describe('GitCheckout', () => {
     } finally {
       await cleanup();
     }
+  });
+
+  it('keeps staged changes when it reverts everything else', async () => {
+    const { repo, checkout, cleanup } = await makeCheckout();
+    try {
+      await writeFile(path.join(repo, 'tracked.txt'), 'staged\n', 'utf8');
+      await writeFile(path.join(repo, 'new.txt'), 'staged\n', 'utf8');
+      await execFileAsync('git', ['add', '-A'], { cwd: repo });
+      await writeFile(path.join(repo, 'tracked.txt'), 'dirty\n', 'utf8');
+      await rm(path.join(repo, 'new.txt'));
+      await writeFile(path.join(repo, 'junk.txt'), 'junk\n', 'utf8');
+
+      expect((await checkout.revertAll()).success).toBe(true);
+
+      await expect(readFile(path.join(repo, 'tracked.txt'), 'utf8')).resolves.toBe('staged\n');
+      await expect(readFile(path.join(repo, 'new.txt'), 'utf8')).resolves.toBe('staged\n');
+      expect(okStatus(await checkout.getStatus()).entries).toEqual({
+        'tracked.txt': expect.objectContaining({ index: 'modified', worktree: 'unmodified' }),
+        'new.txt': expect.objectContaining({ index: 'added', worktree: 'unmodified' }),
+      });
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it('restores a file whose deletion is staged while it is still on disk', async () => {
+    const { repo, checkout, cleanup } = await makeCheckout();
+    try {
+      // Leaves the index empty, so there is no tracked file to check out either.
+      await execFileAsync('git', ['rm', '-r', '--cached', '.'], { cwd: repo });
+      await writeFile(path.join(repo, 'tracked.txt'), 'dirty\n', 'utf8');
+
+      expect((await checkout.revertAll()).success).toBe(true);
+
+      await expect(readFile(path.join(repo, 'tracked.txt'), 'utf8')).resolves.toBe('before\n');
+      expect(okStatus(await checkout.getStatus()).entries).toEqual({});
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it('resets a checkout with unresolved conflicts to HEAD', async () => {
+    const { repo, checkout, cleanup } = await makeCheckout();
+    const git = (...args: string[]) => execFileAsync('git', args, { cwd: repo });
+    try {
+      await git('checkout', '-b', 'other');
+      await writeFile(path.join(repo, 'tracked.txt'), 'theirs\n', 'utf8');
+      await git('commit', '-am', 'theirs');
+      await git('checkout', '-');
+      await writeFile(path.join(repo, 'tracked.txt'), 'ours\n', 'utf8');
+      await git('commit', '-am', 'ours');
+      await expect(git('merge', 'other')).rejects.toThrow();
+
+      expect((await checkout.revertAll()).success).toBe(true);
+
+      await expect(readFile(path.join(repo, 'tracked.txt'), 'utf8')).resolves.toBe('ours\n');
+      expect(okStatus(await checkout.getStatus())).toMatchObject({
+        entries: {},
+        operation: 'none',
+      });
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it('unstages everything in a checkout that has a file called HEAD', async () => {
+    const { repo, checkout, cleanup } = await makeCheckout();
+    try {
+      await writeFile(path.join(repo, 'HEAD'), 'ref: refs/heads/main\n', 'utf8');
+      await execFileAsync('git', ['add', 'HEAD'], { cwd: repo });
+      await execFileAsync('git', ['commit', '-m', 'add HEAD'], { cwd: repo });
+      await writeFile(path.join(repo, 'tracked.txt'), 'staged\n', 'utf8');
+      await execFileAsync('git', ['add', 'tracked.txt'], { cwd: repo });
+
+      expect(await checkout.unstageAll()).toEqual({ success: true, data: undefined });
+
+      // Nothing is staged, and neither committed file was dropped from the index.
+      expect(okStatus(await checkout.getStatus()).entries).toEqual({
+        'tracked.txt': expect.objectContaining({ index: 'unmodified', worktree: 'modified' }),
+      });
+      await expect(readFile(path.join(repo, 'tracked.txt'), 'utf8')).resolves.toBe('staged\n');
+    } finally {
+      await cleanup();
+    }
+  });
+
+  describe.skipIf(process.platform === 'win32')('file names that start with backslashes', () => {
+    const root = '\\\\leading-slashes.txt';
+    const nested = 'sub/\\\\nested.txt';
+
+    it('stages, unstages, diffs, reverts and commits them', async () => {
+      const { repo, checkout, cleanup } = await makeCheckout();
+      const stagedFiles = async () =>
+        (await checkout.getChangedFiles({ kind: 'staged' })).map((change) => change.path).sort();
+      try {
+        await execFileAsync('mkdir', ['sub'], { cwd: repo });
+        await writeFile(path.join(repo, root), 'one\n', 'utf8');
+        await writeFile(path.join(repo, nested), 'one\ntwo\n', 'utf8');
+        expect(okStatus(await checkout.getStatus()).entries).toEqual({
+          [root]: expect.objectContaining({ index: 'untracked' }),
+          [nested]: expect.objectContaining({ index: 'untracked' }),
+        });
+
+        expect((await checkout.stage([root, nested])).success).toBe(true);
+        await expect(stagedFiles()).resolves.toEqual([root, nested].sort());
+        expect((await checkout.unstage([nested])).success).toBe(true);
+        await expect(stagedFiles()).resolves.toEqual([root]);
+        expect((await checkout.stage([nested])).success).toBe(true);
+
+        await expect(
+          checkout.getFile({ path: gitPath(nested), source: { kind: 'index' } })
+        ).resolves.toEqual({ success: true, data: { content: 'one\ntwo\n' } });
+        await writeFile(path.join(repo, root), 'two\n', 'utf8');
+        await expect(checkout.getChangedFiles({ kind: 'unstaged' })).resolves.toEqual([
+          { path: root, status: 'modified', additions: 1, deletions: 1 },
+        ]);
+        expect((await checkout.revert([root])).success).toBe(true);
+        await expect(readFile(path.join(repo, root), 'utf8')).resolves.toBe('one\n');
+
+        const commit = await checkout.commit('add backslash names');
+        if (!commit.success) throw new Error('commit failed');
+        const files = await checkout.getCommitFiles(commit.data.hash);
+        expect(files.map((file) => file.path).sort()).toEqual([root, nested].sort());
+        expect(okStatus(await checkout.getStatus()).entries).toEqual({});
+      } finally {
+        await cleanup();
+      }
+    });
+
+    it('unstages both names of a rename', async () => {
+      const { repo, checkout, cleanup } = await makeCheckout();
+      try {
+        await writeFile(path.join(repo, '\\\\old.txt'), 'one\ntwo\nthree\n', 'utf8');
+        await execFileAsync('git', ['add', '-A'], { cwd: repo });
+        await execFileAsync('git', ['commit', '-m', 'old'], { cwd: repo });
+        await execFileAsync('git', ['mv', '\\\\old.txt', root], { cwd: repo });
+
+        expect((await checkout.unstage([root])).success).toBe(true);
+
+        await expect(checkout.getChangedFiles({ kind: 'staged' })).resolves.toEqual([]);
+        expect(okStatus(await checkout.getStatus()).entries).toEqual({
+          '\\\\old.txt': expect.objectContaining({ worktree: 'deleted' }),
+          [root]: expect.objectContaining({ index: 'untracked' }),
+        });
+      } finally {
+        await cleanup();
+      }
+    });
   });
 
   // `[id].tsx` (a Next.js dynamic route) is also a pathspec glob that matches `i.tsx`.

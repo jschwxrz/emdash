@@ -5,7 +5,6 @@ import { setFlagsFromString } from 'node:v8';
 import { runInNewContext } from 'node:vm';
 import { ok } from '@emdash/shared';
 import { createScope } from '@emdash/shared/concurrency';
-import type { Logger } from '@emdash/shared/logger';
 import { noopLogger } from '@emdash/shared/logger';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { McpServer } from '#primitives/mcp/api';
@@ -27,18 +26,8 @@ import { FakePtySpawner } from '#services/pty/testing';
 import { AgentConfigRuntime } from './runtime';
 
 class FakeExecutionContext implements IExecutionContext {
-  readonly supportsLocalSpawn = true;
   readonly exec = vi.fn(
-    async (command: string, args: string[] = [], _opts: ExecContextOptions = {}) => {
-      if (command === 'which' && args[0] === 'fake-agent') {
-        return { stdout: '/opt/fake-agent\n', stderr: '' };
-      }
-      if (command === 'which' && args[0] === '-a' && args[1] === 'fake-agent') {
-        return { stdout: '/opt/fake-agent\n', stderr: '' };
-      }
-      if (command === 'realpath' && args[0]) {
-        return { stdout: `${args[0]}\n`, stderr: '' };
-      }
+    async (_command: string, _args: string[] = [], _opts: ExecContextOptions = {}) => {
       return { stdout: '', stderr: '' };
     }
   );
@@ -337,7 +326,7 @@ describe('AgentConfigRuntime', () => {
     });
     const authCheckStatus = vi.fn(async (ctx: AgentAuthContext) => {
       const result = await ctx.exec(ctx.cli, ['status', 'hello world']);
-      expect(result.stdout).toContain('/d /s /c');
+      expect(result.stdout).toContain('/e:ON /v:OFF /d /c');
       expect(result.stdout).toContain('fake-agent.cmd');
       expect(result.stdout).toContain('hello world');
       expect(ctx.env).not.toHaveProperty('UNSAFE_ENV');
@@ -593,8 +582,7 @@ describe('AgentConfigRuntime', () => {
     expect(runtime.install.getAuth('claude').status).toEqual({ kind: 'unknown' });
 
     // A plain read (no refresh) under the same env no longer hits the cache from before.
-    const statusSource = runtime.authStatusSource();
-    await statusSource.getStatus('claude');
+    await runtime.auth.getStatus('claude');
     expect(authCheckStatus).toHaveBeenCalledTimes(2);
     await expect(runtime.auth.getStatus('claude', { env })).resolves.toEqual({
       kind: 'authenticated',
@@ -659,6 +647,69 @@ describe('AgentConfigRuntime', () => {
     await runtime.dispose();
   });
 
+  describe('login PTY locale', () => {
+    async function loginEnv(
+      platform: NodeJS.Platform,
+      inherited: Record<string, string>,
+      explicit?: Record<string, string>
+    ) {
+      const ptySpawner = makePtySpawner();
+      const { runtime } = makeRuntime({
+        ptySpawner,
+        platform,
+        sourceEnv: { PATH: '/bin', HOME: '/home/ada', ...inherited },
+      });
+      expect(await runtime.startLogin('claude', 'login', undefined, explicit)).toEqual(
+        ok(undefined)
+      );
+      await runtime.dispose();
+      return ptySpawner.specs[0]!.env;
+    }
+
+    // The agent env allowlist passes LANG on, but not LC_ALL or LC_CTYPE.
+    it.each<[NodeJS.Platform, Record<string, string>, string | undefined]>([
+      ['linux', {}, 'C.UTF-8'],
+      ['linux', { LANG: '' }, 'C.UTF-8'],
+      ['linux', { LANG: 'C' }, 'C.UTF-8'],
+      ['linux', { LC_ALL: 'C' }, 'C.UTF-8'],
+      ['linux', { LC_CTYPE: 'POSIX' }, 'C.UTF-8'],
+      ['linux', { LANG: 'fr_FR.UTF-8' }, 'fr_FR.UTF-8'],
+      ['darwin', {}, 'en_US.UTF-8'],
+      ['darwin', { LANG: 'C' }, 'en_US.UTF-8'],
+      ['darwin', { LANG: 'fr_FR.UTF-8' }, 'fr_FR.UTF-8'],
+      ['win32', {}, undefined],
+      ['win32', { LANG: 'C' }, 'C'],
+    ])('on %s with an inherited %j uses LANG=%s', async (platform, inherited, expected) => {
+      const env = await loginEnv(platform, inherited);
+      expect(env.LANG).toBe(expected);
+      expect(env).not.toHaveProperty('LC_ALL');
+      expect(env).not.toHaveProperty('LC_CTYPE');
+    });
+
+    it.each<[NodeJS.Platform, Record<string, string>]>([
+      ['linux', { LANG: 'C' }],
+      ['linux', { LC_ALL: 'C' }],
+      ['linux', { LC_CTYPE: 'POSIX' }],
+      ['darwin', { LC_CTYPE: 'UTF-8' }],
+    ])('on %s keeps %j from the env it was given', async (platform, explicit) => {
+      expect(await loginEnv(platform, { LANG: 'POSIX' }, explicit)).toMatchObject(explicit);
+    });
+
+    it('applies the fallback next to an explicit variable that is not a locale', async () => {
+      const explicit = { CLAUDE_CONFIG_DIR: '/tmp/claude-alt' };
+      expect(await loginEnv('linux', { LANG: 'C' }, explicit)).toMatchObject({
+        ...explicit,
+        LANG: 'C.UTF-8',
+      });
+    });
+
+    it('lets the env it was given win whatever the name casing on Windows', async () => {
+      const env = await loginEnv('win32', { LANG: 'C' }, { lang: 'fr_FR', My_Var: 'explicit' });
+      expect(env).toMatchObject({ LANG: 'fr_FR', My_Var: 'explicit' });
+      expect(env).not.toHaveProperty('lang');
+    });
+  });
+
   it('does not let stale auth probes overwrite newer status updates', async () => {
     let resolveProbe!: () => void;
     const probeGate = new Promise<void>((resolve) => {
@@ -669,20 +720,15 @@ describe('AgentConfigRuntime', () => {
       return { kind: 'authenticated' as const };
     });
     const { runtime } = makeRuntime({ authCheckStatus });
-    const statusSource = runtime.authStatusSource();
-
-    const refresh = statusSource.getStatus('claude', { refresh: true });
+    const refresh = runtime.auth.getStatus('claude', { refresh: true });
     await vi.waitFor(() => {
       expect(authCheckStatus).toHaveBeenCalledTimes(1);
     });
-    statusSource.markUnauthenticated('claude', 'expired');
+    expect(runtime.invalidateAuthStatus('claude')).toEqual(ok(undefined));
     resolveProbe();
 
     await expect(refresh).resolves.toEqual({ kind: 'authenticated' });
-    await expect(statusSource.getStatus('claude')).resolves.toEqual({
-      kind: 'unauthenticated',
-      message: 'expired',
-    });
+    expect(runtime.install.getAuth('claude').status).toEqual({ kind: 'unknown' });
     await runtime.dispose();
   });
 });
@@ -690,7 +736,6 @@ describe('AgentConfigRuntime', () => {
 function makeRuntime(
   options: {
     authCheckStatus?: (ctx: AgentAuthContext) => Promise<AgentAuthStatus>;
-    logger?: Logger;
     ptySpawner?: FakePtySpawner;
     platform?: NodeJS.Platform;
     providerPath?: string;
@@ -750,8 +795,7 @@ function makeRuntime(
       },
     },
   } as unknown as CLIAgentPluginProvider);
-  const logger = options.logger ?? noopLogger;
-  const scope = createScope({ label: 'test-agent-config', logger });
+  const scope = createScope({ label: 'test-agent-config', logger: noopLogger });
   const agentHost = new AgentPluginHost({
     scope,
     registry,
@@ -790,7 +834,7 @@ function makeRuntime(
       scope,
       agentHost,
       ptySpawner: options.ptySpawner ?? makePtySpawner(),
-      logger,
+      logger: noopLogger,
       platform: options.platform,
     }),
   };

@@ -1,18 +1,17 @@
 import type { HostRef } from '@emdash/core/primitives/host/api';
 import type {
-  GitBranchRef,
   GitRemotesState,
   LocalBranchRef,
   RepositorySelector,
 } from '@emdash/core/runtimes/git/api';
 import type { Unsubscribe } from '@emdash/shared';
 import type { Disposable } from '@emdash/shared/concurrency';
+import { log } from '@emdash/shared/logger';
 import type { ConversationProvider } from '@core/features/conversations/api/node/types';
 import { previewServerService } from '@core/features/preview-servers/api/node/preview-server-service-instance';
 import type { RepoFactsSource } from '@core/features/projects/api/node/settings/effective-settings';
 import type { ProjectSettingsProvider } from '@core/features/projects/api/node/settings/provider';
 import type { TaskSessionManager } from '@core/features/tasks/api/node/task-session-manager';
-import type { WorkspaceType } from '@core/features/workspaces/api/node/workspace-factory';
 import { nativePathFromHost } from '@core/primitives/desktop-runtime/api';
 import {
   projectHostRef,
@@ -47,14 +46,11 @@ export type ProvisionResult = {
   persistData: {
     workspaceId: string;
     sshConnectionId?: string;
-    worktreeGitDir?: string;
   };
 };
 
 export interface TaskProvider {
   readonly taskId: string;
-  readonly taskBranch: string | undefined;
-  readonly sourceBranch: GitBranchRef | undefined;
   readonly conversations: ConversationProvider;
 }
 
@@ -63,8 +59,6 @@ export interface TaskProvider {
  * Pure data — no lifecycle methods.
  */
 export type ProjectProviderTransport = {
-  readonly kind: string;
-  readonly defaultWorkspaceType: WorkspaceType;
   readonly files: FilesClientScope;
   readonly projectConfigPath: string;
   /**
@@ -84,7 +78,6 @@ export type ProjectProviderTransport = {
 };
 
 export class ProjectProvider implements Disposable {
-  readonly type: string;
   readonly project: Project;
   readonly projectId: string;
   readonly repoPath: string;
@@ -96,13 +89,13 @@ export class ProjectProvider implements Disposable {
   readonly hasRepository: boolean;
   readonly files: FilesClientScope;
   readonly projectConfigPath: string;
+  /** Transitional desktop-owned path helper. See ProjectProviderTransport. */
+  readonly resolveProjectPath: (relativePath: string) => string;
+  /** Transitional desktop-owned path helper. See ProjectProviderTransport. */
+  readonly configPathForDirectory: (directoryPath: string) => string;
   readonly terminals: TerminalsRuntimeClient;
   readonly workspaceRegistry: WorkspaceRegistryRuntimeClient;
-  /** Workspace type for worktree tasks on this project's host. */
-  readonly defaultWorkspaceType: WorkspaceType;
 
-  private readonly _resolveProjectPath: (relativePath: string) => string;
-  private readonly _configPathForDirectory: (directoryPath: string) => string;
   private releasePromise: Promise<void> | undefined;
   private disposePromise: Promise<void> | undefined;
 
@@ -118,7 +111,6 @@ export class ProjectProvider implements Disposable {
     private readonly taskSessions: Pick<TaskSessionManager, 'teardownAllForProject'>,
     private readonly _releaseProjectLeases: () => void | Promise<void>
   ) {
-    this.type = transport.kind;
     this.project = project;
     this.projectId = project.id;
     this.repoPath = project.path;
@@ -127,36 +119,17 @@ export class ProjectProvider implements Disposable {
     this.repoFacts = transport.repoFacts;
     this.files = transport.files;
     this.projectConfigPath = transport.projectConfigPath;
-    this._resolveProjectPath = transport.resolveProjectPath;
-    this._configPathForDirectory = transport.configPathForDirectory;
+    this.resolveProjectPath = transport.resolveProjectPath;
+    this.configPathForDirectory = transport.configPathForDirectory;
     this.git = git;
     this.terminals = terminals;
     this.repository = repository;
     this.gitRepository = gitRepository;
     this.hasRepository = hasRepository;
-    this.defaultWorkspaceType = transport.defaultWorkspaceType;
   }
 
   get host(): HostRef {
     return projectHostRef(this.project);
-  }
-
-  /**
-   * Transitional desktop-owned path helper. See ProjectProviderTransport.
-   */
-  resolveProjectPath(relativePath: string): string {
-    return this._resolveProjectPath(relativePath);
-  }
-
-  /**
-   * Transitional desktop-owned path helper. See ProjectProviderTransport.
-   */
-  configPathForDirectory(directoryPath: string): string {
-    return this._configPathForDirectory(directoryPath);
-  }
-
-  getRemoteState(): Promise<ProjectRemoteState> {
-    return this.gitRepository.getRemoteState();
   }
 
   async findTaskWorktree(taskBranch: LocalBranchRef): Promise<string | null> {
@@ -183,18 +156,38 @@ export class ProjectProvider implements Disposable {
     return this.releasePromise;
   }
 
-  dispose(): Promise<void> {
+  /** `mode` decides what happens to running task sessions; by default the tmux setting does. */
+  dispose(mode?: 'detach' | 'terminate'): Promise<void> {
     this.disposePromise ??= (async () => {
       try {
         this.gitRepositoryFetchService.stop();
-        const tmux = await this.settings.resolveTmux();
-        const mode = tmux.value ? 'detach' : 'terminate';
-        await this.taskSessions.teardownAllForProject(this.projectId, mode);
-        await previewServerService.stopForProject(this.projectId);
+        await this.taskSessions.teardownAllForProject(
+          this.projectId,
+          mode ?? (await this.teardownMode())
+        );
       } finally {
-        await this.release();
+        try {
+          // Port forwards run on this computer, so they stop even when the Host is offline.
+          await previewServerService.stopForProject(this.projectId);
+        } finally {
+          await this.release();
+        }
       }
     })();
     return this.disposePromise;
+  }
+
+  private async teardownMode(): Promise<'detach' | 'terminate'> {
+    try {
+      const tmux = await this.settings.resolveTmux();
+      return tmux.value ? 'detach' : 'terminate';
+    } catch (error) {
+      // The Host is likely offline. Detaching never ends a session the user meant to keep.
+      log.warn('ProjectProvider: could not read the tmux setting; detaching task sessions', {
+        projectId: this.projectId,
+        error,
+      });
+      return 'detach';
+    }
   }
 }

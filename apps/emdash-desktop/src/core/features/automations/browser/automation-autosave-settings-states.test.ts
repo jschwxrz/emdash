@@ -1,5 +1,4 @@
 import { formatHostRef, LOCAL_HOST_REF } from '@emdash/core/primitives/host/api';
-import type { PromptEditorRef } from '@emdash/ui/react/components';
 import { JSDOM } from 'jsdom';
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -32,30 +31,14 @@ import type {
 
 const mocks = vi.hoisted(() => ({
   getProjectSshConnectionId: vi.fn(),
-  setProviderOverride: vi.fn(),
-  editorText: '',
-  editorApi: {
-    focus: vi.fn(),
-    clear: vi.fn(),
-    getText: vi.fn(() => mocks.editorText),
-    setText: vi.fn((text: string) => {
-      mocks.editorText = text;
-    }),
-    insertMention: vi.fn(),
-    prependMention: vi.fn(),
-    removeMention: vi.fn(),
-    setMentionPending: vi.fn(),
-  },
-  lastChatComposerProps: null as unknown,
   updateAutomation: vi.fn(async () => {}),
-  missingBranch: false,
-  branchConflict: false,
   autoApproveKind: 'supported',
   providerId: 'claude',
   acpKind: 'supported',
   preferredConversationType: 'pty' as 'acp' | 'pty',
   // What the automation's project and host have loaded so far.
   agentsLoaded: true,
+  agentsFailed: false,
   pushOnCreate: false,
   hasRepository: true,
   remotesKnown: true,
@@ -80,6 +63,8 @@ const mocks = vi.hoisted(() => ({
     isUnborn: boolean;
   },
   firstAvailableProjectId: 'project-1',
+  // Projects whose context is still loading or failed to load.
+  unavailableProjects: new Set<string>(),
   preferencesReady: true,
   preferences: { version: '1', entries: {} } as {
     version: string;
@@ -157,16 +142,7 @@ vi.mock('@core/features/conversations/api/browser/provider-preferences', async (
 });
 
 vi.mock('@emdash/ui/react/components', () => ({
-  ChatComposer: (props: unknown) => {
-    mocks.lastChatComposerProps = props;
-    const { editorApiRef } = props as { editorApiRef?: React.Ref<PromptEditorRef> };
-    if (typeof editorApiRef === 'function') {
-      editorApiRef(mocks.editorApi as unknown as PromptEditorRef);
-    } else if (editorApiRef) {
-      editorApiRef.current = mocks.editorApi as unknown as PromptEditorRef;
-    }
-    return null;
-  },
+  ChatComposer: () => null,
 }));
 
 vi.mock('@core/features/integrations/contributions/browser/integration-icon', () => ({
@@ -204,6 +180,7 @@ vi.mock('@core/features/tasks/browser/context-bar/add-context-popover', () => ({
 
 vi.mock('@core/features/agents/api/browser/use-agents', () => ({
   useAgents: () => ({
+    isError: mocks.agentsFailed,
     data: !mocks.agentsLoaded
       ? undefined
       : [
@@ -250,7 +227,6 @@ vi.mock(
           : {
               providerId: mocks.agentsLoaded ? mocks.providerId : null,
               setProviderOverride: (providerId: string | null) => {
-                mocks.setProviderOverride(providerId);
                 if (providerId) mocks.providerId = providerId;
               },
               createDisabled: false,
@@ -284,10 +260,11 @@ const settingsStore = vi.hoisted(() => ({
 vi.mock('@core/features/projects/api/browser/stores/project-selectors', () => ({
   getProjectSshConnectionId: mocks.getProjectSshConnectionId,
   getProjectSettingsStore: () => settingsStore,
-  asAvailableProject: vi.fn(() => ({})),
+  asAvailableProject: (store: { id: string } | undefined) =>
+    store && !mocks.unavailableProjects.has(store.id) ? {} : undefined,
   firstAvailableProjectId: () => mocks.firstAvailableProjectId,
   projectData: () => ({ repositoryWorkspaceId: 'workspace-1' }),
-  getProjectStore: vi.fn(() => undefined),
+  getProjectStore: (id: string) => ({ id }),
   getProjectViewStore: vi.fn(() => undefined),
 }));
 
@@ -379,6 +356,18 @@ const automation: Automation = {
   },
 };
 
+type WorkspaceConfig = StoredAutomationTaskConfig['workspaceConfig'];
+const withWorkspace = (
+  git: WorkspaceConfig['git'],
+  workspace: WorkspaceConfig['workspace']
+): Automation => ({
+  ...automation,
+  taskConfig: {
+    ...automation.taskConfig!,
+    workspaceConfig: { version: '2', git, workspace },
+  },
+});
+
 let latest: ReturnType<typeof useAutomationSettingsAutoSave> | undefined;
 let opened: { automation: Automation; editable: boolean } = { automation, editable: true };
 let renders = 0;
@@ -415,6 +404,15 @@ const requestStates: Array<[string, SettingsState[]]> = [
 describe('automation auto-save with the real branch name hook', () => {
   let dom: JSDOM;
   let root: Root;
+  const pushing = withWorkspace(
+    {
+      kind: 'create-branch',
+      branchName: 'proj/nightly-stored',
+      fromBranch: { type: 'local', branch: 'main' },
+      pushBranch: true,
+    },
+    { kind: 'new-worktree' }
+  );
 
   beforeEach(() => {
     latest = undefined;
@@ -423,6 +421,7 @@ describe('automation auto-save with the real branch name hook', () => {
     mocks.preferredConversationType = 'pty';
     mocks.preferencesReady = true;
     mocks.agentsLoaded = true;
+    mocks.agentsFailed = false;
     mocks.pushOnCreate = false;
     mocks.hasRepository = true;
     mocks.remotesKnown = true;
@@ -436,6 +435,7 @@ describe('automation auto-save with the real branch name hook', () => {
     };
     mocks.firstProject = null;
     mocks.firstAvailableProjectId = 'project-1';
+    mocks.unavailableProjects.clear();
     opened = { automation, editable: true };
     mocks.updateAutomation.mockClear();
     providerHost.real = false;
@@ -512,37 +512,14 @@ describe('automation auto-save with the real branch name hook', () => {
       ).map(([call]) => call.patch.taskConfig.workspaceConfig.git);
 
     // A create-branch automation saved before the push choice was stored.
-    const withoutPushChoice: Automation = {
-      ...automation,
-      taskConfig: {
-        ...automation.taskConfig!,
-        workspaceConfig: {
-          version: '2',
-          git: {
-            kind: 'create-branch',
-            branchName: 'proj/nightly-stored',
-            fromBranch: { type: 'local', branch: 'main' },
-          },
-          workspace: { kind: 'new-worktree' },
-        },
+    const withoutPushChoice = withWorkspace(
+      {
+        kind: 'create-branch',
+        branchName: 'proj/nightly-stored',
+        fromBranch: { type: 'local', branch: 'main' },
       },
-    };
-    const pushing: Automation = {
-      ...automation,
-      taskConfig: {
-        ...automation.taskConfig!,
-        workspaceConfig: {
-          version: '2',
-          git: {
-            kind: 'create-branch',
-            branchName: 'proj/nightly-stored',
-            fromBranch: { type: 'local', branch: 'main' },
-            pushBranch: true,
-          },
-          workspace: { kind: 'new-worktree' },
-        },
-      },
-    };
+      { kind: 'new-worktree' }
+    );
 
     /** Opens the automation before anything has loaded and the view can be edited. */
     async function openLoading(stored: Automation) {
@@ -829,17 +806,10 @@ describe('automation auto-save with the real branch name hook', () => {
       ...automation,
       conversationConfig,
     });
-    const inRepository: Automation = {
-      ...automation,
-      taskConfig: {
-        ...automation.taskConfig!,
-        workspaceConfig: {
-          version: '2',
-          git: { kind: 'none' },
-          workspace: { kind: 'repository-instance', workspaceId: 'workspace-1' },
-        },
-      },
-    };
+    const inRepository = withWorkspace(
+      { kind: 'none' },
+      { kind: 'repository-instance', workspaceId: 'workspace-1' }
+    );
     async function openWith(stored: Automation) {
       succeeded();
       opened = { automation: stored, editable: true };
@@ -847,6 +817,119 @@ describe('automation auto-save with the real branch name hook', () => {
       await rerender();
       expect(mocks.updateAutomation).not.toHaveBeenCalled();
     }
+
+    it('unavailable project does not retarget an edited automation', async () => {
+      const reusesWorktree: Automation = {
+        ...automation,
+        taskConfig: {
+          ...automation.taskConfig!,
+          workspaceConfig: {
+            version: '2',
+            git: { kind: 'none' },
+            workspace: { kind: 'repository-instance', workspaceId: 'ws-2' },
+          },
+        },
+      };
+      mocks.unavailableProjects.add('project-1');
+      mocks.firstAvailableProjectId = 'project-2';
+      await openWith(reusesWorktree);
+
+      const editPrompt = async (prompt: string) => {
+        await act(async () => form().initialConversation.setPrompt(prompt));
+        await act(async () => latest!.handlePromptBlur());
+      };
+      await editPrompt('Edited while the project loads');
+      expect(saved()).toEqual([]);
+      expect(latest!.saveError).toContain('project is not loaded');
+
+      mocks.unavailableProjects.clear();
+      await rerender();
+      await editPrompt('Edited once it loaded');
+
+      expect(saved()).toHaveLength(1);
+      expect(saved()[0]).toMatchObject({
+        projectId: 'project-1',
+        taskConfig: { workspaceConfig: reusesWorktree.taskConfig!.workspaceConfig },
+      });
+    });
+
+    it.each<[string, ConversationConfig]>([
+      [
+        'model',
+        { prompt: 'Run', provider: 'codex', autoApprove: false, type: 'pty', model: 'gpt-5' },
+      ],
+      [
+        'chat UI options',
+        {
+          prompt: 'Run',
+          provider: 'codex',
+          autoApprove: false,
+          type: 'acp',
+          options: { model: 'gpt-5' },
+        },
+      ],
+    ])(
+      "keeps the stored agent and its %s when the host's agents load late",
+      async (_, conversation) => {
+        providerHost.real = true;
+        mocks.agentsLoaded = false;
+        await openWith(withConversation(conversation));
+
+        await act(async () => form().workspaceConfig.branchSelection.setPushBranch(true));
+        expect(saved()).toEqual([]);
+
+        mocks.agentsLoaded = true;
+        providerHost.statuses = {
+          local: ['claude', 'codex'].map((id) => ({ id, status: 'available' })),
+        };
+        await rerender();
+        await rerender();
+
+        expect(saved().map((patch) => patch.conversationConfig)).toEqual([conversation]);
+      }
+    );
+
+    it("says why nothing is saved when the host's agents cannot be loaded", async () => {
+      mocks.agentsLoaded = false;
+      await openWith(automation);
+      expect(latest!.saveError).toContain("once the host's agents have loaded");
+
+      mocks.agentsFailed = true;
+      await rerender();
+
+      expect(form().canSave).toBe(false);
+      expect(latest!.saveError).toContain('agents could not be loaded');
+
+      mocks.agentsFailed = false;
+      mocks.agentsLoaded = true;
+      await rerender();
+
+      expect(form().canSave).toBe(true);
+      expect(latest!.saveError).toBeNull();
+    });
+
+    it('renames an automation while its project is not loaded', async () => {
+      mocks.unavailableProjects.add('project-1');
+      mocks.firstAvailableProjectId = 'project-2';
+      await openWith(automation);
+      expect(form().canSave).toBe(false);
+
+      await act(async () => form().setName('Renamed'));
+      await act(async () => latest!.handleNameBlur());
+
+      expect(saved()).toEqual([{ name: 'Renamed' }]);
+    });
+
+    it('says why an automation whose agent no longer exists is not saved', async () => {
+      providerHost.real = true;
+      providerHost.statuses = { local: [{ id: 'claude', status: 'available' }] };
+      await openWith(
+        withConversation({ prompt: 'Run', provider: 'retired', autoApprove: false, type: 'pty' })
+      );
+
+      expect(form().canSave).toBe(false);
+      expect(latest!.saveError).toContain('agent is no longer available');
+    });
 
     it('saves the chat UI a provider needs with the switch to it', async () => {
       await openWith(automation);
@@ -959,17 +1042,10 @@ describe('automation auto-save with the real branch name hook', () => {
 
     describe('checking out a branch that already has a worktree', () => {
       // A run of the automation checked out "feature" in workspace ws-2.
-      const checksOutFeature: Automation = {
-        ...automation,
-        taskConfig: {
-          ...automation.taskConfig!,
-          workspaceConfig: {
-            version: '2',
-            git: { kind: 'use-branch', branchName: 'feature' },
-            workspace: { kind: 'new-worktree' },
-          },
-        },
-      };
+      const checksOutFeature = withWorkspace(
+        { kind: 'use-branch', branchName: 'feature' },
+        { kind: 'new-worktree' }
+      );
 
       it('opens without saving and without a blocked reason', async () => {
         await openWith(checksOutFeature);
@@ -1105,17 +1181,10 @@ describe('automation auto-save with the real branch name hook', () => {
       expectStoredMatchesForm(1);
     });
 
-    const checkingOut: Automation = {
-      ...automation,
-      taskConfig: {
-        ...automation.taskConfig!,
-        workspaceConfig: {
-          version: '2',
-          git: { kind: 'use-branch', branchName: 'main' },
-          workspace: { kind: 'new-worktree' },
-        },
-      },
-    };
+    const checkingOut = withWorkspace(
+      { kind: 'use-branch', branchName: 'main' },
+      { kind: 'new-worktree' }
+    );
 
     it('saves a switch to a project whose HEAD turns out unborn once that HEAD is read', async () => {
       await openWith(automation);
@@ -1212,17 +1281,6 @@ describe('automation auto-save with the real branch name hook', () => {
         currentBranch: 'main',
         isUnborn: true,
       };
-      const checksOutMain: Automation = {
-        ...automation,
-        taskConfig: {
-          ...automation.taskConfig!,
-          workspaceConfig: {
-            version: '2',
-            git: { kind: 'use-branch', branchName: 'main' },
-            workspace: { kind: 'new-worktree' },
-          },
-        },
-      };
       const withoutBranchName = (config: StoredAutomationTaskConfig['workspaceConfig']) =>
         config.git.kind === 'create-branch'
           ? { ...config, git: { ...config.git, branchName: undefined } }
@@ -1241,7 +1299,7 @@ describe('automation auto-save with the real branch name hook', () => {
         document.body.append(container);
         const newRoot = createRoot(container);
         await act(async () => newRoot.render(React.createElement(NewAutomationProbe)));
-        const config = created!.buildTaskConfig()!.workspaceConfig;
+        const config = created!.buildTaskConfig().workspaceConfig;
         act(() => newRoot.unmount());
         mocks.firstAvailableProjectId = 'project-1';
         return withoutBranchName(config);
@@ -1270,7 +1328,7 @@ describe('automation auto-save with the real branch name hook', () => {
         [
           'a repository checked out by the automation to another repository',
           onDefaultBranch,
-          checksOutMain,
+          checkingOut,
           onFeatureBranch,
         ],
         [
@@ -1345,45 +1403,25 @@ describe('automation auto-save with the real branch name hook', () => {
       expectStoredMatchesForm(1);
     });
 
-    const inWorktree: Automation = {
-      ...inRepository,
-      taskConfig: {
-        ...inRepository.taskConfig!,
-        workspaceConfig: {
-          version: '2',
-          git: { kind: 'none' },
-          workspace: { kind: 'repository-instance', workspaceId: 'ws-2' },
-        },
-      },
-    };
+    const inWorktree = withWorkspace(
+      { kind: 'none' },
+      { kind: 'repository-instance', workspaceId: 'ws-2' }
+    );
     const savedWorkspaces = () =>
       saved().map((patch) => patch.taskConfig.workspaceConfig.workspace);
-
-    it('saves the worktree picked to reuse, not the repository root', async () => {
-      await openWith(inRepository);
-      await act(async () => form().workspaceConfig.setSelectedWorkspaceId('ws-2'));
-
-      expect(savedWorkspaces()).toEqual([{ kind: 'repository-instance', workspaceId: 'ws-2' }]);
-      expectStoredMatchesForm(1);
-    });
 
     it.each(['workspace-1', 'ws-2', 'ws-archived', 'ws-unlinked', 'ws-adopted'])(
       'stores %s when it is picked to reuse',
       async (workspaceId) => {
-        await openWith({
-          ...inRepository,
-          taskConfig: {
-            ...inRepository.taskConfig!,
-            workspaceConfig: {
-              version: '2',
-              git: { kind: 'none' },
-              workspace: {
-                kind: 'repository-instance',
-                workspaceId: workspaceId === 'ws-2' ? 'workspace-1' : 'ws-2',
-              },
-            },
-          },
-        });
+        await openWith(
+          withWorkspace(
+            { kind: 'none' },
+            {
+              kind: 'repository-instance',
+              workspaceId: workspaceId === 'ws-2' ? 'workspace-1' : 'ws-2',
+            }
+          )
+        );
         await act(async () => form().workspaceConfig.setSelectedWorkspaceId(workspaceId));
 
         expect(savedWorkspaces()).toEqual([{ kind: 'repository-instance', workspaceId }]);
@@ -1398,7 +1436,7 @@ describe('automation auto-save with the real branch name hook', () => {
 
       expect(savedWorkspaces()).toEqual([{ kind: 'repository-instance', workspaceId: 'ws-2' }]);
       // A new automation is created from the same config.
-      expect(form().buildTaskConfig()?.workspaceConfig.workspace).toEqual({
+      expect(form().buildTaskConfig().workspaceConfig.workspace).toEqual({
         kind: 'repository-instance',
         workspaceId: 'ws-2',
       });
@@ -1419,22 +1457,7 @@ describe('automation auto-save with the real branch name hook', () => {
 
     it('drops an edit made while the form cannot be saved when the sheet closes', async () => {
       mocks.hasRemote = false;
-      await openWith({
-        ...automation,
-        taskConfig: {
-          ...automation.taskConfig!,
-          workspaceConfig: {
-            version: '2',
-            git: {
-              kind: 'create-branch',
-              branchName: 'proj/nightly-stored',
-              fromBranch: { type: 'local', branch: 'main' },
-              pushBranch: true,
-            },
-            workspace: { kind: 'new-worktree' },
-          },
-        },
-      });
+      await openWith(pushing);
       expect(form().canSave).toBe(false);
       await act(async () =>
         form().workspaceConfig.branchSelection.setSelectedBranch({

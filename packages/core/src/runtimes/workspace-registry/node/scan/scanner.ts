@@ -1,10 +1,10 @@
 import crypto from 'node:crypto';
-import { promises as fs } from 'node:fs';
 import { noopLogger, type Logger } from '@emdash/shared/logger';
 import { systemClock, type Clock } from '@emdash/shared/scheduling';
 import { nativePathIdentityKey } from '#primitives/path/api';
 import type { WorkspaceGitObservations } from '../../api/schemas';
 import type { RegistryGitContext } from '../git-context';
+import { isDirectory, realpathSafe } from '../inspect-path';
 import type { DurableWorkspaceRecord } from '../persistence/record-store';
 import {
   createRemoteUrlCache,
@@ -13,7 +13,6 @@ import {
   observeWorkspaceGit,
   observeWorkspaceGitRefs,
   type ObserveWorkspaceGitOptions,
-  type ObserveWorkspaceGitRefsOptions,
   type UntrackedLinesCache,
   type WorktreeListing,
 } from './observe-git';
@@ -50,8 +49,7 @@ export type RegistryScannerObserve = {
   ): Promise<WorkspaceGitObservations | null>;
   refs(
     workspacePath: string,
-    previous: WorkspaceGitObservations | null,
-    options?: ObserveWorkspaceGitRefsOptions
+    previous: WorkspaceGitObservations | null
   ): Promise<WorkspaceGitObservations | null>;
 };
 
@@ -95,8 +93,7 @@ export class RegistryScanner {
     this.observe = deps.observe ?? {
       full: (workspacePath, listing, options) =>
         observeWorkspaceGit(deps.git, workspacePath, listing, options),
-      refs: (workspacePath, previous, options) =>
-        observeWorkspaceGitRefs(deps.git, workspacePath, previous, options),
+      refs: (workspacePath, previous) => observeWorkspaceGitRefs(deps.git, workspacePath, previous),
     };
     this.clock = deps.clock ?? systemClock;
     this.logger = deps.logger ?? noopLogger;
@@ -118,7 +115,8 @@ export class RegistryScanner {
       const record = this.landing.get(request.id);
       if (!record) return;
       if (request.kind === 'repository') {
-        await this.scanRepositoryGroup(record);
+        // By its current kind: the record may have stopped being a repository since the request.
+        await this.scanRecordPass(record);
         return;
       }
       if (request.mode === 'refs') {
@@ -136,7 +134,7 @@ export class RegistryScanner {
   /**
    * The refresh verb's targeted path: one record's scan, on the scan lane. Returns
    * false when the record was already gone at the lane slot — existence is judged
-   * where the scan runs, exactly like the pre-extraction verb body.
+   * where the scan runs.
    */
   scanRecord(id: string): Promise<boolean> {
     return this.enqueueScan(async () => {
@@ -380,7 +378,14 @@ export class RegistryScanner {
       await this.landing.vanished(record.id, now);
       return;
     }
-    const git = await this.observe.refs(record.path, record.git);
+    // The refs path carries dirty state forward. With nothing to carry it would record an
+    // unobserved worktree as clean, so take the full observation instead.
+    const git =
+      record.git === null
+        ? await this.observe.full(record.path, undefined, {
+            untrackedCache: this.untrackedCacheFor(record.id),
+          })
+        : await this.observe.refs(record.path, record.git);
     await this.landing.refreshConfig(record.id, record.path);
     await this.landing.observation(record.id, { observedStatus: 'present', git }, now);
   }
@@ -433,21 +438,5 @@ export class RegistryScanner {
     const next = this.scanQueue.then(operation, operation);
     this.scanQueue = next.catch(() => undefined);
     return next;
-  }
-}
-
-async function isDirectory(path: string): Promise<boolean> {
-  try {
-    return (await fs.stat(path)).isDirectory();
-  } catch {
-    return false;
-  }
-}
-
-async function realpathSafe(target: string): Promise<string> {
-  try {
-    return await fs.realpath(target);
-  } catch {
-    return target;
   }
 }

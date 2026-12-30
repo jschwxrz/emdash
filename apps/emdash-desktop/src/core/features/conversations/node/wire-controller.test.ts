@@ -30,14 +30,12 @@ vi.mock('./provider-settings-service', async () => {
 
 vi.mock('@core/features/conversations/node/controller', () => ({
   createConversationOperations: () => ({
-    getConversations: vi.fn(),
     createConversation: vi.fn(),
     deleteConversation: vi.fn(),
     hydrateConversation: vi.fn(),
     dehydrateConversation: vi.fn(),
     renameConversation: vi.fn(),
     getConversationsForTask: vi.fn(),
-    getConversationsForProject: vi.fn(),
     markConversationSeen: vi.fn(),
   }),
 }));
@@ -202,6 +200,7 @@ describe('createConversationsWireController', () => {
             path: target.workspacePath,
           },
           tmux: false,
+          teamConfigBlocked: false,
           env: {
             CLAUDE_CONFIG_DIR: '/project/config',
             PROJECT_ONLY: 'project',
@@ -867,6 +866,7 @@ describe('createConversationsWireController', () => {
           path: target.workspacePath,
         },
         tmux: false,
+        teamConfigBlocked: false,
         env: {},
       })
     );

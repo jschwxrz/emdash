@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as https from 'node:https';
 import * as path from 'node:path';
-import type { McpCatalogEntry, RawServerEntry } from '@emdash/core/primitives/mcp/api';
+import type { McpCatalogEntry } from '@emdash/core/primitives/mcp/api';
 import {
   generateSkillMd,
   isSafeSkillShPath,
@@ -25,16 +25,9 @@ export type CatalogServiceError = {
   statusCode?: number;
 };
 
-export type McpCatalogOptions = {
-  registryBaseUrl?: string;
-  search?: string;
-  featuredOnly?: boolean;
-};
-
-const DEFAULT_MCP_REGISTRY_BASE_URL = 'https://registry.modelcontextprotocol.io';
-const MCP_REGISTRY_CACHE_TTL_MS = 60 * 60 * 1000;
 const CATALOG_VERSION = 2;
 const MAX_REDIRECTS = 5;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const MAX_HTTP_RESPONSE_BYTES = 2 * 1024 * 1024;
 const SKILLSH_SEARCH_CACHE_TTL_MS = 5 * 60 * 1000;
 const SKILLSH_SKILL_CACHE_MAX_ENTRIES = 200;
@@ -49,27 +42,7 @@ class HttpStatusError extends Error {
   }
 }
 
-type RegistryServer = {
-  name?: unknown;
-  title?: unknown;
-  description?: unknown;
-  website_url?: unknown;
-  source?: unknown;
-  repository?: unknown;
-  remotes?: unknown;
-  packages?: unknown;
-  _meta?: unknown;
-};
-
-type RegistryCacheEntry = {
-  expiresAt: number;
-  servers: RegistryServer[];
-};
-
-function httpsGet(
-  url: string,
-  options: { maxBytes?: number; redirectCount?: number } = {}
-): Promise<string> {
+function httpsGet(url: string, options: { redirectCount?: number } = {}): Promise<string> {
   return new Promise((resolve, reject) => {
     const redirectCount = options.redirectCount ?? 0;
     if (redirectCount >= MAX_REDIRECTS) {
@@ -80,10 +53,17 @@ function httpsGet(
       url,
       { headers: { 'User-Agent': 'emdash-catalog', Accept: 'application/json' } },
       (res) => {
-        if (res.statusCode === 301 || res.statusCode === 302) {
+        if (res.statusCode !== undefined && REDIRECT_STATUSES.has(res.statusCode)) {
           const location = res.headers.location;
           if (location) {
-            const resolved = new URL(location, url).href;
+            // This callback runs outside the promise: a throw here would end the app.
+            let resolved: string;
+            try {
+              resolved = new URL(location, url).href;
+            } catch {
+              reject(new Error(`Invalid redirect address from ${url}`));
+              return;
+            }
             httpsGet(resolved, { ...options, redirectCount: redirectCount + 1 }).then(
               resolve,
               reject
@@ -95,21 +75,21 @@ function httpsGet(
           reject(new HttpStatusError(res.statusCode, url));
           return;
         }
-        let data = '';
+        const chunks: Buffer[] = [];
         let bytes = 0;
         let destroyed = false;
-        const maxBytes = options.maxBytes ?? MAX_HTTP_RESPONSE_BYTES;
-        res.on('data', (chunk: Buffer | string) => {
-          bytes += Buffer.byteLength(chunk);
-          if (bytes > maxBytes) {
+        res.on('data', (chunk: Buffer) => {
+          bytes += chunk.length;
+          if (bytes > MAX_HTTP_RESPONSE_BYTES) {
             destroyed = true;
             req.destroy(new Error(`Response too large for ${url}`));
             return;
           }
-          data += chunk;
+          chunks.push(chunk);
         });
         res.on('end', () => {
-          if (!destroyed) resolve(data);
+          // Decoded once: a character can be split between two chunks.
+          if (!destroyed) resolve(Buffer.concat(chunks).toString('utf8'));
         });
         res.on('error', reject);
       }
@@ -125,7 +105,6 @@ export class CatalogService {
   private catalogCache: CatalogIndex | null = null;
   private skillShSearchCache = new Map<string, { expiresAt: number; skills: CatalogSkill[] }>();
   private skillShSkillCache = new Map<string, CatalogSkill>();
-  private mcpRegistryCache = new Map<string, RegistryCacheEntry>();
 
   async getSkillsCatalog(): Promise<CatalogIndex> {
     if (this.catalogCache) return this.catalogCache;
@@ -148,14 +127,28 @@ export class CatalogService {
 
   async refreshSkillsCatalog(): Promise<CatalogIndex> {
     try {
-      const [openaiSkills, anthropicSkills] = await Promise.allSettled([
+      const previous = await this.getSkillsCatalog();
+      const results = await Promise.allSettled([
         this.fetchOpenAICatalog(),
         this.fetchAnthropicCatalog(),
       ]);
+      if (results.every(({ status }) => status === 'rejected')) {
+        log.warn('Failed to refresh skills catalog, using cached catalog', {
+          errors: results.map((result) => result.status === 'rejected' && result.reason),
+        });
+        return previous;
+      }
 
-      const allSkills: CatalogSkill[] = [];
-      if (openaiSkills.status === 'fulfilled') allSkills.push(...openaiSkills.value);
-      if (anthropicSkills.status === 'fulfilled') allSkills.push(...anthropicSkills.value);
+      // A source that failed keeps the skills it had.
+      const allSkills = (['openai', 'anthropic'] as const).flatMap((source, index) => {
+        const result = results[index]!;
+        if (result.status === 'fulfilled') return result.value;
+        log.warn('Failed to refresh a skills source, keeping its cached skills', {
+          source,
+          error: result.reason,
+        });
+        return previous.skills.filter((skill) => skill.source === source);
+      });
 
       const seen = new Set<string>();
       const skills = allSkills.filter((skill) => {
@@ -163,7 +156,7 @@ export class CatalogService {
         seen.add(skill.id);
         return true;
       });
-      if (skills.length === 0) return this.getSkillsCatalog();
+      if (skills.length === 0) return previous;
 
       const catalog: CatalogIndex = {
         version: CATALOG_VERSION,
@@ -286,59 +279,8 @@ export class CatalogService {
     };
   }
 
-  async getMcpCatalog(options: McpCatalogOptions = {}): Promise<McpCatalogEntry[]> {
-    const staticCatalog = loadStaticMcpCatalog();
-    const baseUrl = options.registryBaseUrl ?? DEFAULT_MCP_REGISTRY_BASE_URL;
-    const search = options.search?.trim().toLowerCase();
-
-    if (options.featuredOnly ?? true) {
-      return filterMcpCatalog(staticCatalog, search);
-    }
-
-    const registryEntries = await this.getMcpRegistryCatalog(baseUrl, search);
-    const merged = new Map<string, McpCatalogEntry>();
-    for (const entry of staticCatalog) merged.set(entry.key, entry);
-    for (const entry of registryEntries) merged.set(entry.key, entry);
-    return filterMcpCatalog([...merged.values()], search);
-  }
-
-  private async getMcpRegistryCatalog(
-    registryBaseUrl: string,
-    search?: string
-  ): Promise<McpCatalogEntry[]> {
-    try {
-      const servers = await this.fetchMcpRegistryServers(registryBaseUrl, search);
-      return servers.flatMap((server) => {
-        const entry = registryServerToCatalogEntry(server);
-        return entry ? [entry] : [];
-      });
-    } catch (error) {
-      log.warn('Failed to fetch MCP registry catalog, using curated fallback', { error });
-      return [];
-    }
-  }
-
-  private async fetchMcpRegistryServers(
-    registryBaseUrl: string,
-    search?: string
-  ): Promise<RegistryServer[]> {
-    const cacheKey = `${registryBaseUrl}|${search ?? ''}`;
-    const cached = this.mcpRegistryCache.get(cacheKey);
-    if (cached && cached.expiresAt > Date.now()) return cached.servers;
-
-    const url = new URL('/v0.1/servers', registryBaseUrl);
-    url.searchParams.set('version', 'latest');
-    url.searchParams.set('limit', '100');
-    if (search) url.searchParams.set('search', search);
-
-    const data = await httpsGet(url.href, { maxBytes: 8 * 1024 * 1024 });
-    const parsed = JSON.parse(data) as { servers?: RegistryServer[]; data?: RegistryServer[] };
-    const servers = parsed.servers ?? parsed.data ?? [];
-    this.mcpRegistryCache.set(cacheKey, {
-      expiresAt: Date.now() + MCP_REGISTRY_CACHE_TTL_MS,
-      servers,
-    });
-    return servers;
+  async getMcpCatalog(): Promise<McpCatalogEntry[]> {
+    return loadStaticMcpCatalog();
   }
 
   private async resolveCatalogSkill(skillId: string): Promise<CatalogSkill | null> {
@@ -567,7 +509,11 @@ export class CatalogService {
     const rawBase = 'https://raw.githubusercontent.com/openai/skills/main/skills';
     const [curatedData, systemData] = await Promise.all([
       httpsGet(`${baseUrl}/.curated`),
-      httpsGet(`${baseUrl}/.system`).catch(() => '[]'),
+      httpsGet(`${baseUrl}/.system`).catch((error: unknown) => {
+        // The folder is optional. Any other failure must not read as "no system skills".
+        if (error instanceof HttpStatusError && error.statusCode === 404) return '[]';
+        throw error;
+      }),
     ]);
     const entries = [
       ...(JSON.parse(curatedData) as Array<{ name: string; type: string; html_url?: string }>).map(
@@ -706,103 +652,6 @@ function loadStaticMcpCatalog(): McpCatalogEntry[] {
     defaultConfig: entry.config,
     credentialKeys: entry.credentialKeys,
   }));
-}
-
-function filterMcpCatalog(entries: McpCatalogEntry[], search?: string): McpCatalogEntry[] {
-  if (!search) return entries;
-  return entries.filter(
-    (entry) =>
-      entry.key.toLowerCase().includes(search) ||
-      entry.name.toLowerCase().includes(search) ||
-      entry.description.toLowerCase().includes(search)
-  );
-}
-
-function registryServerToCatalogEntry(server: RegistryServer): McpCatalogEntry | null {
-  const registryName = stringValue(server.name);
-  if (!registryName) return null;
-  const defaultConfig = registryServerDefaultConfig(server);
-  if (!defaultConfig) return null;
-  const name = stringValue(server.title) ?? titleCaseSlug(registryName.split('/').at(-1) ?? '');
-  const docsUrl =
-    stringValue(server.website_url) ??
-    stringValue(server.repository) ??
-    stringValue(server.source) ??
-    DEFAULT_MCP_REGISTRY_BASE_URL;
-  return {
-    key: registryKey(registryName),
-    name,
-    description: stringValue(server.description) ?? '',
-    docsUrl,
-    defaultConfig,
-    credentialKeys: credentialKeysFromConfig(defaultConfig),
-    _meta: recordValue(server._meta),
-  };
-}
-
-function registryServerDefaultConfig(server: RegistryServer): RawServerEntry | null {
-  const remote = arrayValue(server.remotes)
-    .map(recordValue)
-    .find((entry): entry is Record<string, unknown> => Boolean(stringValue(entry?.url)));
-  if (remote) {
-    return { type: 'http', url: stringValue(remote.url) };
-  }
-
-  const npmPackage = arrayValue(server.packages)
-    .map(recordValue)
-    .find((entry): entry is Record<string, unknown> => {
-      const registry =
-        stringValue(entry?.registry_name) ??
-        stringValue(entry?.registry) ??
-        stringValue(entry?.package_registry);
-      return registry?.toLowerCase() === 'npm' && Boolean(stringValue(entry?.name));
-    });
-  if (!npmPackage) return null;
-
-  const packageName = stringValue(npmPackage.name)!;
-  const version = stringValue(npmPackage.version);
-  const args = ['-y', version ? `${packageName}@${version}` : packageName];
-  for (const arg of packageArguments(npmPackage)) args.push(arg);
-  return { command: 'npx', args };
-}
-
-function packageArguments(pkg: Record<string, unknown>): string[] {
-  return arrayValue(pkg.package_arguments)
-    .map((entry) => (typeof entry === 'string' ? entry : stringValue(recordValue(entry)?.value)))
-    .filter((entry): entry is string => Boolean(entry));
-}
-
-function credentialKeysFromConfig(config: RawServerEntry) {
-  const keys: Array<{ key: string; required: boolean }> = [];
-  for (const key of Object.keys(recordValue(config.env) ?? {})) keys.push({ key, required: true });
-  for (const key of Object.keys(recordValue(config.headers) ?? {})) {
-    keys.push({ key, required: true });
-  }
-  return keys;
-}
-
-function registryKey(name: string): string {
-  const leaf = name.split('/').at(-1) ?? name;
-  const key = leaf
-    .toLowerCase()
-    .replace(/[^\w\-._]+/g, '_')
-    .replace(/^_+|_+$/g, '');
-  if (key) return key;
-  return createHash('sha256').update(name).digest('hex').slice(0, 12);
-}
-
-function stringValue(value: unknown): string | undefined {
-  return typeof value === 'string' && value.trim() ? value : undefined;
-}
-
-function recordValue(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined;
-}
-
-function arrayValue(value: unknown): unknown[] {
-  return Array.isArray(value) ? value : [];
 }
 
 function titleCaseSlug(value: string): string {

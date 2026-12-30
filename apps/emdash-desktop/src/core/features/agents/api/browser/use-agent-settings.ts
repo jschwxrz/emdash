@@ -26,20 +26,18 @@ export function useAgentSettings(id: string, host: HostRef) {
     staleTime: 60_000,
   });
 
+  const save = async (config: Partial<ProviderCustomConfig>) =>
+    unwrapAgentsResult((await getAgentsClient()).updateSettings({ host, id, config }));
+
+  // Saves and resets may overlap: the main process stores them in the order they were sent.
   const updateMutation = useMutation<void, RuntimeResolveError, Partial<ProviderCustomConfig>>({
-    mutationFn: async (config) =>
-      unwrapAgentsResult((await getAgentsClient()).updateSettings({ host, id, config })),
+    mutationFn: save,
     onSuccess: invalidate,
   });
 
   const resetMutation = useMutation<void, RuntimeResolveError, void>({
-    mutationFn: async () => {
-      const client = await getAgentsClient();
-      const defaults = await unwrapAgentsResult(client.getDefaultSettings({ host, id }));
-      if (defaults) {
-        await unwrapAgentsResult(client.updateSettings({ host, id, config: defaults }));
-      }
-    },
+    // Storing no values removes the agent's overrides. One call, so a later save cannot overtake it.
+    mutationFn: () => save({}),
     onSuccess: invalidate,
   });
 
@@ -47,14 +45,8 @@ export function useAgentSettings(id: string, host: HostRef) {
   return {
     ...query,
     value: data?.value,
-    defaults: data?.defaults,
-    overrides: data?.overrides,
-    isSaving: updateMutation.isPending || resetMutation.isPending,
     isOverridden: !!(data?.overrides && Object.keys(data.overrides).length > 0),
-    isFieldOverridden: (field: keyof ProviderCustomConfig) =>
-      !!(data?.overrides && field in data.overrides),
     update: updateMutation.mutate,
-    updateAsync: updateMutation.mutateAsync,
     reset: resetMutation.mutate,
   };
 }

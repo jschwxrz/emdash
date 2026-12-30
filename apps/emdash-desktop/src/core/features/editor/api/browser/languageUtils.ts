@@ -1,10 +1,6 @@
 import { selectLanguageServer } from '@emdash/core/runtimes/lsp/api';
 
 /**
- * Utilities for detecting programming languages from file paths.
- */
-
-/**
  * Detect programming language from file path extension.
  * Returns a language identifier compatible with Monaco Editor.
  */
@@ -31,7 +27,8 @@ export function getLanguageFromPath(path: string): string {
     svelte: 'svelte',
     dart: 'dart',
     lua: 'lua',
-    perl: 'perl',
+    pl: 'perl',
+    pm: 'perl',
     r: 'r',
     matlab: 'matlab',
     dockerfile: 'dockerfile',

@@ -1,8 +1,17 @@
-import { Button, DropdownMenu, Input, Switch, Tabs, Tooltip } from '@emdash/ui/react/primitives';
+import {
+  Button,
+  DropdownMenu,
+  Input,
+  Switch,
+  Tabs,
+  toast,
+  Tooltip,
+} from '@emdash/ui/react/primitives';
 import { Ellipsis, Play, Trash2 } from 'lucide-react';
 import { observer } from 'mobx-react-lite';
 import { useState } from 'react';
 import type { Automation } from '@core/primitives/automations/api';
+import { formatAutomationError } from '../automation-run-format';
 import { useAutomationTargetAvailability, useRunAutomationNow } from '../use-automations';
 import { useAutomationSettingsAutoSave } from '../useAutomationSettingsAutoSave';
 import { AutomationSettingsFields } from './AutomationSettingsFields';
@@ -21,9 +30,7 @@ export interface AutomationDetailViewProps {
   automation: Automation;
   onClose: () => void;
   onDelete?: (automation: Automation) => void;
-  onRunNow?: (automation: Automation) => void;
   onToggleEnabled?: (automation: Automation, enabled: boolean) => void;
-  runNowPending?: boolean;
 }
 
 export const AutomationDetailView = observer(function AutomationDetailView({
@@ -31,10 +38,8 @@ export const AutomationDetailView = observer(function AutomationDetailView({
   onClose,
   onDelete,
   onToggleEnabled,
-  runNowPending: _runNowPending,
 }: AutomationDetailViewProps) {
   const [activeTab, setActiveTab] = useState<AutomationTab>('runs');
-  const [cronError, setCronError] = useState<string | null>(null);
   const availability = useAutomationTargetAvailability(automation.projectId);
   const runtimeAvailability = availability.data ?? {
     available: false as const,
@@ -56,6 +61,15 @@ export const AutomationDetailView = observer(function AutomationDetailView({
     !!automation.triggerConfig &&
     !!automation.taskConfig &&
     !runNow.isPending;
+
+  function handleRunNow() {
+    if (!automation.projectId) return;
+    void runNow
+      .mutateAsync({ projectId: automation.projectId, automationId: automation.id })
+      .catch((error) => {
+        toast.error('Could not run automation', { description: formatAutomationError(error) });
+      });
+  }
 
   return (
     <div className="flex h-full flex-col">
@@ -125,12 +139,8 @@ export const AutomationDetailView = observer(function AutomationDetailView({
                       variant="ghost"
                       icon
                       disabled={!canRunNow}
-                      onClick={() =>
-                        void runNow.mutateAsync({
-                          projectId: automation.projectId!,
-                          automationId: automation.id,
-                        })
-                      }
+                      onClick={handleRunNow}
+                      aria-label="Run now"
                     />
                   }
                 >
@@ -159,12 +169,7 @@ export const AutomationDetailView = observer(function AutomationDetailView({
         {activeTab === 'settings' && (
           <AutomationSettingsFields
             state={formState}
-            cronError={cronError}
-            onCronExprChange={(expr) => {
-              setCronExpr(expr);
-              setCronError(null);
-            }}
-            onCronErrorClear={() => setCronError(null)}
+            onCronExprChange={setCronExpr}
             onPromptBlur={handlePromptBlur}
             error={saveError}
             disabled={!canEdit}

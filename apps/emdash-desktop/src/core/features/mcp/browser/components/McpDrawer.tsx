@@ -129,16 +129,26 @@ const McpDrawerContent: React.FC<McpDrawerContentProps> = ({
     setSaving(true);
     try {
       const v = form.state.values;
-      const filledHeaders = v.headerEntries.filter((e) => e.key && e.value);
-      const filledEnv = v.envEntries.filter((e) => e.key && e.value);
+      // Keep explicit empty values from the saved config, but skip new blanks and cleared values.
+      const existing = mode.type === 'edit' ? mode.server : undefined;
+      const filledHeaders = v.headerEntries.filter(
+        (e) => e.key && (e.value || existing?.headers?.[e.key] === '')
+      );
+      const filledEnv = v.envEntries.filter(
+        (e) => e.key && (e.value || existing?.env?.[e.key] === '')
+      );
+      // One argument per line cannot represent empty arguments or embedded newlines.
+      const args =
+        mode.type === 'edit' && v.args === initial.args
+          ? mode.server.args
+          : v.args.trim()
+            ? v.args.split('\n').filter((a) => a.length > 0)
+            : undefined;
       const server: McpServer = {
         name: v.name,
         transport: v.transport,
         command: v.transport === 'stdio' ? v.command : undefined,
-        args:
-          v.transport === 'stdio' && v.args.trim()
-            ? v.args.split('\n').filter((a) => a.length > 0)
-            : undefined,
+        args: v.transport === 'stdio' ? args : undefined,
         url: v.transport === 'http' ? v.url : undefined,
         headers: filledHeaders.length
           ? Object.fromEntries(filledHeaders.map((e) => [e.key, e.value]))
@@ -175,7 +185,7 @@ const McpDrawerContent: React.FC<McpDrawerContentProps> = ({
 
       <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-4">
         {isCatalog && mode.entry.description && (
-          <p className="text-muted-foreground mb-4 text-xs">{mode.entry.description}</p>
+          <p className="mb-4 text-xs text-muted-foreground">{mode.entry.description}</p>
         )}
         <Field.Group>
           <form.Field name="name">
@@ -245,7 +255,7 @@ const McpDrawerContent: React.FC<McpDrawerContentProps> = ({
                             disabled={isCatalog}
                             placeholder={'-y\nmy-mcp-server'}
                             rows={3}
-                            className="border-input placeholder:text-muted-foreground focus-visible:ring-ring flex w-full rounded-md border bg-background px-3 py-2 text-sm ring-offset-background focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50"
+                            className="border-input focus-visible:ring-ring flex w-full rounded-md border bg-background px-3 py-2 text-sm ring-offset-background placeholder:text-muted-foreground focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50"
                           />
                         </Field.Root>
                       )}

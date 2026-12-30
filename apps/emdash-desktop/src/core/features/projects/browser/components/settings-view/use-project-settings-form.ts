@@ -20,6 +20,7 @@ import type {
 import type { ProjectSettingsSaveStatus } from './project-settings-footer';
 import {
   areFormStatesEqual,
+  environmentVariablesError,
   formToProjectSettingsDomainPatch,
   getAvailableWriteFields,
   normalizeShareableFieldValue,
@@ -37,7 +38,6 @@ import {
   type PlacementFormState,
 } from './project-settings-form-model';
 import { projectConfigTargetValue } from './share-project-config-modal';
-import { DEFAULT_WRITE_FIELDS } from './shareable-project-settings-fields';
 
 type UseProjectSettingsFormArgs = {
   domains: ProjectSettingsDomains;
@@ -164,10 +164,8 @@ export function useProjectSettingsForm({
   const { form, savedForm } = resolvedSnapshot;
   const writeTargets = domains.lifecycle.writeTargets;
   const availableWriteFields = getAvailableWriteFields(savedForm);
-  const defaultSelectedWriteFields = availableWriteFields.filter((field) =>
-    DEFAULT_WRITE_FIELDS.includes(field)
-  );
   const dirty = retryPending || !areFormStatesEqual(form, savedForm);
+  const environmentError = environmentVariablesError(form.environment);
   const canShareConfig = availableWriteFields.length > 0 && writeTargets.length > 0;
   const shareDisabled = dirty || saveStatus === 'saving';
   const canImportConfig = configMigrations.length > 0;
@@ -246,7 +244,7 @@ export function useProjectSettingsForm({
   );
 
   const handleSave = useCallback(async () => {
-    if (inFlight.current || !live.current) return;
+    if (inFlight.current || !live.current || environmentError) return;
     inFlight.current = true;
     setSaveStatus('saving');
 
@@ -282,13 +280,12 @@ export function useProjectSettingsForm({
 
     setWorktreeDirectoryError(null);
     setSaveStatus('error');
-  }, [form, onSuccess, resolvedSnapshot.touchedFields, save]);
+  }, [environmentError, form, onSuccess, resolvedSnapshot.touchedFields, save]);
 
   const openShareConfigModal = useCallback(() => {
     if (!canShareConfig || shareDisabled) return;
     void openShareProjectConfigModal({
       availableFields: availableWriteFields,
-      defaultFields: defaultSelectedWriteFields,
       initialTarget: initialWriteTarget,
       targets: writeTargets,
       writeConfigToRepo,
@@ -310,7 +307,6 @@ export function useProjectSettingsForm({
   }, [
     availableWriteFields,
     canShareConfig,
-    defaultSelectedWriteFields,
     domains,
     initialWriteTarget,
     onSuccess,
@@ -378,6 +374,7 @@ export function useProjectSettingsForm({
     canImportConfig,
     importDisabled,
     configMigrations,
+    environmentError,
     worktreeDirectoryError,
     updateLifecycle,
     updateFileHandling,

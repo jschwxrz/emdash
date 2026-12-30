@@ -33,11 +33,14 @@ it('only reuses a relay proof for the same desktop, machine and daemon', async (
   );
   onTestFinished(relay.dispose);
   const bind = vi.fn(async (_input: { proof: string }) => true);
-  function attach(id: string, daemonId: string, agreedMinor = 5) {
+  function attach(id: string, daemonId: string, agreedMinor = 5, restrictedWorktrees = false) {
     const pair = memoryTransportPair();
     onTestFinished(pair.disconnect);
     ready(id, {
-      currentHandshake: () => ({ agreedMinor, server: { daemonId } }),
+      currentHandshake: () => ({
+        agreedMinor,
+        server: { daemonId, capabilities: { restrictedWorktrees } },
+      }),
       callbackTransport: () => pair.left,
       client: { bindMcpRelay: bind },
     } as unknown as Parameters<typeof ready>[1]);
@@ -50,7 +53,7 @@ it('only reuses a relay proof for the same desktop, machine and daemon', async (
   const first = attach('one', 'daemon');
   expect(relay.isBound('one')).toBe(false);
   await vi.waitFor(() => expect(relay.isBound('one')).toBe(true));
-  expect(relay.isBound('one', 7)).toBe(false);
+  expect(relay.supportsRestrictedWorktree('one')).toBe(false);
   expect(server.remoteController).toHaveBeenCalledWith(hostRef('remote', 'one'));
   const rpc = connect(first.right);
   onTestFinished(() => rpc.dispose());
@@ -78,8 +81,11 @@ it('only reuses a relay proof for the same desktop, machine and daemon', async (
   const replacement = bind.mock.calls[3][0].proof;
   expect(replacement).not.toBe(proof);
   invalidate({ connectionId: 'one', reason: 'machine-mutation' });
-  attach('one', 'replacement', 7);
-  await vi.waitFor(() => expect(relay.isBound('one', 7)).toBe(true));
+  attach('one', 'replacement', 8);
+  await vi.waitFor(() => expect(relay.isBound('one')).toBe(true));
+  expect(relay.supportsRestrictedWorktree('one')).toBe(false);
+  attach('one', 'replacement', 8, true);
+  await vi.waitFor(() => expect(relay.supportsRestrictedWorktree('one')).toBe(true));
   expect(bind.mock.calls[4][0].proof).not.toBe(replacement);
   relay.dispose();
   await Promise.resolve();

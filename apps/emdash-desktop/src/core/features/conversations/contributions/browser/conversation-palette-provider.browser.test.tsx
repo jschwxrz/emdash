@@ -3,10 +3,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { taskViewDef } from '@core/features/tasks/contributions/views';
-import {
-  conversationPaletteProviderDef,
-  conversationsPaletteProviderDefs,
-} from './conversation-palette-provider';
+import { conversationPaletteProviderDef } from './conversation-palette-provider';
 import type { ConversationPaletteMatch } from './conversation-palette-source';
 
 const mocks = vi.hoisted(() => ({
@@ -63,16 +60,10 @@ describe('ConversationPaletteProviderRow', () => {
     host.remove();
   });
 
-  it('contributes @conversations with one-character search enabled', () => {
-    expect(conversationPaletteProviderDef).toMatchObject({
-      kind: 'conversations',
-      keyword: '@conversations',
-      minQueryLength: 1,
-    });
-    expect(conversationsPaletteProviderDefs).toEqual([conversationPaletteProviderDef]);
-  });
-
-  it('preserves conversation presentation, status, opening, and task navigation', async () => {
+  it.each([
+    { type: 'pty', tabKind: 'conversation' },
+    { type: 'acp', tabKind: 'acp-chat' },
+  ])('opens an $type conversation as an $tabKind tab', async ({ type, tabKind }) => {
     const open = vi.fn();
     const onSelect = vi.fn();
     const conversation = {
@@ -80,6 +71,7 @@ describe('ConversationPaletteProviderRow', () => {
         id: 'conversation-1',
         providerId: 'claude',
         title: 'claude (2)',
+        type,
       },
       indicatorStatus: 'working',
     };
@@ -98,7 +90,6 @@ describe('ConversationPaletteProviderRow', () => {
         taskId: 'task-1',
         title: 'claude (2)',
         subtitle: '',
-        score: 0,
       },
     };
     const Row = conversationPaletteProviderDef.render;
@@ -122,7 +113,7 @@ describe('ConversationPaletteProviderRow', () => {
     });
 
     expect(open).toHaveBeenCalledWith(
-      'conversation',
+      tabKind,
       { conversationId: 'conversation-1' },
       { preview: false }
     );

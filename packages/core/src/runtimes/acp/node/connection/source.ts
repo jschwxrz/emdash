@@ -27,6 +27,8 @@ export interface AcpConnectionContext {
   providerId: string;
   cwd: string;
   env: Readonly<Record<string, string>>;
+  /** The part of `env` that settings chose, as opposed to what the host env passed down. */
+  explicitEnv?: Readonly<Record<string, string>>;
   normalize: AcpSessionUpdateNormalizer;
   terminalCommand?: IAcpBehavior['terminalCommand'];
 }
@@ -36,8 +38,6 @@ export interface AcpConnectionEntry extends AcpConnectionContext {
   supportsLoadSession: boolean;
   mcpCapabilities: Required<Pick<McpCapabilities, 'http' | 'sse'>>;
 }
-
-export type PooledAcpProcess = AcpConnectionEntry;
 
 export interface CreateAcpConnectionSourceDeps {
   host: AcpConnectionProcessHost;
@@ -55,13 +55,13 @@ export interface AcpConnectionKey {
   env?: Record<string, string>;
 }
 
-export type AcpConnectionSource = ResourceCache<AcpConnectionKey, PooledAcpProcess>;
+export type AcpConnectionSource = ResourceCache<AcpConnectionKey, AcpConnectionEntry>;
 
 export function createAcpConnectionSource(
   deps: CreateAcpConnectionSourceDeps
 ): AcpConnectionSource {
   let nextGeneration = 0;
-  const source = createResourceCache<AcpConnectionKey, PooledAcpProcess>({
+  const source = createResourceCache<AcpConnectionKey, AcpConnectionEntry>({
     key: acpConnectionCacheKey,
     clock: deps.clock,
     idleTtlMs: deps.idleTtlMs,
@@ -117,7 +117,7 @@ async function provisionAcpConnection(
   generation: number,
   scope: Scope,
   onClosed: CreateAcpConnectionSourceDeps['onClosed']
-): Promise<PooledAcpProcess> {
+): Promise<AcpConnectionEntry> {
   const binding = deps.agentHost.resolveAcp(key.providerId);
   if (!binding) {
     throw acpErr.spawnFailed(
@@ -152,6 +152,7 @@ async function provisionAcpConnection(
           providerId: key.providerId,
           cwd: key.cwd,
           env: spawn.data.env,
+          explicitEnv: key.env,
           normalize,
           terminalCommand: binding.behavior.terminalCommand,
         }),
@@ -166,6 +167,7 @@ async function provisionAcpConnection(
     providerId: key.providerId,
     cwd: key.cwd,
     env: spawn.data.env,
+    explicitEnv: key.env,
     agent: connection.data.agent,
     normalize: connection.data.normalize,
     terminalCommand: binding.behavior.terminalCommand,

@@ -1,9 +1,9 @@
-import { LOCAL_HOST_REF } from '@emdash/core/primitives/host/api';
 import type { AutomationRun } from '@emdash/core/runtimes/automations/api';
 import { ok } from '@emdash/shared';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AutomationsService } from '@core/features/automations/api/node/automations-service';
 import type { Automation } from '@core/primitives/automations/api';
+import { runFixture } from './automation-run-test-support';
 const mocks = vi.hoisted(() => ({
   buildAutomationDeployment: vi.fn(),
   client: vi.fn(),
@@ -33,9 +33,6 @@ vi.mock('@emdash/shared/logger', () => ({
     error: vi.fn(),
     warn: mocks.logWarn,
   },
-}));
-vi.mock('./deployment-builder', () => ({
-  buildAutomationDeployment: mocks.buildAutomationDeployment,
 }));
 vi.mock('./repo', () => ({
   getAutomation: mocks.getAutomation,
@@ -90,54 +87,6 @@ function createService(): AutomationsService {
       getProjectById: mocks.getProjectById,
     },
   });
-}
-function runFixture(): AutomationRun {
-  return {
-    id: 'run-1',
-    seq: 1,
-    automationId: 'automation-1',
-    status: 'provisioning_workspace',
-    triggerKind: 'manual',
-    configSnapshot: {
-      name: 'Review changes',
-      schedule: { expr: '0 9 * * *', tz: 'UTC' },
-      agent: {
-        type: 'acp',
-        start: {
-          providerId: 'claude',
-          initialQueue: [{ text: 'Review changes' }],
-        },
-      },
-      workspace: {
-        kind: 'worktree',
-        repository: {
-          host: LOCAL_HOST_REF,
-          path: { root: { kind: 'posix' }, segments: ['repo'] },
-        },
-        worktreePoolPath: {
-          root: { kind: 'posix' },
-          segments: ['worktrees', 'repo-12345678'],
-        },
-        baseRemote: 'origin',
-        preservePatterns: [],
-        git: {
-          kind: 'create-branch',
-          fromBranch: { type: 'local', branch: 'main' },
-          pushRemote: null,
-        },
-      },
-    },
-    generatedName: 'automation-1',
-    scheduledAt: null,
-    deadlineAt: null,
-    startedAt: null,
-    finishedAt: null,
-    workspace: null,
-    branchName: null,
-    conversationId: null,
-    sessionId: null,
-    error: null,
-  };
 }
 beforeEach(() => {
   vi.clearAllMocks();
@@ -220,12 +169,59 @@ describe('AutomationsService definition synchronization', () => {
     expect(mocks.deploy.mock.calls.map(([deployment]) => deployment.revision)).toEqual([2, 3]);
     expect(mocks.setAutomationRevision).toHaveBeenCalledWith(expect.anything(), existing.id, 3);
   });
-  it('publishes deletion hooks for callers that tombstoned an automation', () => {
-    const service = createService();
-    const hook = vi.fn();
-    service.on('automation:deleted', hook);
-    service.notifyDeleted('automation-1');
-    expect(hook).toHaveBeenCalledWith('automation-1');
+  describe('when an earlier save reached the runtime but its reply was lost', () => {
+    const existing = automationFixture();
+    let held: { automationId: string; revision: number; name: string };
+    beforeEach(() => {
+      mocks.getAutomation.mockResolvedValue(existing);
+      mocks.replaceAutomation.mockImplementation(async (_db, automation) => automation);
+      mocks.buildAutomationDeployment.mockImplementation((automation: Automation) =>
+        ok({ automationId: automation.id, revision: automation.revision, name: automation.name })
+      );
+      // The runtime's own rule: a revision that is not newer changes nothing.
+      mocks.deploy.mockImplementation(async (deployment: typeof held) => {
+        if (deployment.revision > held.revision) held = deployment;
+        return { success: true, data: { deployment: held, deployedAt: 100 } };
+      });
+    });
+    const deployedRevisions = () => mocks.deploy.mock.calls.map(([sent]) => sent.revision);
+
+    it('same revision with different content redeploys', async () => {
+      held = { automationId: existing.id, revision: 2, name: 'Lost save' };
+      const result = await createService().update(existing.id, { name: 'Next save' });
+
+      expect(result).toMatchObject({ success: true, data: { name: 'Next save', revision: 3 } });
+      expect(deployedRevisions()).toEqual([2, 3]);
+      expect(held).toMatchObject({ name: 'Next save', revision: 3 });
+      expect(mocks.replaceAutomation).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ revision: 3 }),
+        existing.revision
+      );
+    });
+    it('goes above a runtime that is several revisions ahead', async () => {
+      held = { automationId: existing.id, revision: 5, name: 'Lost save' };
+      const result = await createService().update(existing.id, { name: 'Next save' });
+
+      expect(result).toMatchObject({ success: true, data: { revision: 6 } });
+      expect(held).toMatchObject({ name: 'Next save', revision: 6 });
+    });
+    it('does not redeploy a repeat of the lost save', async () => {
+      held = { automationId: existing.id, revision: 2, name: 'Lost save' };
+      const result = await createService().update(existing.id, { name: 'Lost save' });
+
+      expect(result).toMatchObject({ success: true, data: { revision: 2 } });
+      expect(deployedRevisions()).toEqual([2]);
+    });
+    it('restores the previous deployment above the redeployed revision', async () => {
+      held = { automationId: existing.id, revision: 2, name: 'Lost save' };
+      mocks.replaceAutomation.mockResolvedValue(null);
+      const result = await createService().update(existing.id, { name: 'Next save' });
+
+      expect(result).toMatchObject({ success: false, error: { type: 'automation-conflict' } });
+      expect(held).toMatchObject({ name: existing.name, revision: 4 });
+      expect(mocks.setAutomationRevision).toHaveBeenCalledWith(expect.anything(), existing.id, 4);
+    });
   });
 });
 describe('AutomationsService run projection', () => {

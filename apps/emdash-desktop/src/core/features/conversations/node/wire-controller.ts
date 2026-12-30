@@ -341,7 +341,6 @@ export function createConversationBackend(options: CreateConversationsWireContro
           )
         ),
     },
-    getConversations: () => conversationOperations.getConversations(),
     createConversation: (input) =>
       withAttachedProject(options.projects, input.projectId, async () =>
         ok(await conversationOperations.createConversation(input))
@@ -370,8 +369,6 @@ export function createConversationBackend(options: CreateConversationsWireContro
       conversationOperations.renameConversation(conversationId, name),
     getConversationsForTask: ({ projectId, taskId }) =>
       conversationOperations.getConversationsForTask(projectId, taskId),
-    getConversationsForProject: ({ projectId }) =>
-      conversationOperations.getConversationsForProject(projectId),
     markConversationSeen: ({ conversationId }) =>
       conversationOperations.markConversationSeen(conversationId),
     listHostConversations: (scope) => conversationOperations.listHostConversations(scope),
@@ -594,16 +591,6 @@ export function createConversationBackend(options: CreateConversationsWireContro
         ),
     },
     tui: {
-      startSession: (input, meta) =>
-        run(input.conversationId, (client) =>
-          client.tuiAgents.startSession(input, callOptions(meta))
-        ),
-      resume: (input, meta) =>
-        run(input.conversationId, (client) => client.tuiAgents.resume(input, callOptions(meta))),
-      stop: (input, meta) =>
-        run(input.conversationId, (client) => client.tuiAgents.stop(input, callOptions(meta))),
-      delete: (input, meta) =>
-        run(input.conversationId, (client) => client.tuiAgents.delete(input, callOptions(meta))),
       kill: (input, meta) =>
         run(input.conversationId, (client) => client.tuiAgents.kill(input, callOptions(meta))),
       sendInput: async (input, meta) => {

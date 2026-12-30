@@ -6,7 +6,7 @@ import {
 import { err, ok } from '@emdash/shared';
 import { KeyedMutex } from '@emdash/shared/concurrency';
 import { createManualClock, deferred } from '@emdash/shared/testing';
-import { defineContract } from '@emdash/wire/rpc';
+import { defineContract, WireError } from '@emdash/wire/rpc';
 import { createTestWire } from '@emdash/wire/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CreateTaskParams } from '@core/primitives/tasks/api';
@@ -159,8 +159,25 @@ describe('TaskService offline desktop mutations', () => {
       worktreeErrors: ['worktree stayed'],
       // Only task-2's worktree was removed from disk.
       removedWorktreeTaskIds: ['task-2'],
+      failures: [],
     });
     expect(deleted).toHaveBeenCalledTimes(2);
+  });
+
+  it('deleteTasks reports each task that was not deleted alongside the ones that were', async () => {
+    const { service } = makeService();
+    const deleted = vi.fn();
+    service.on('task:deleted', deleted);
+    operationMocks.deleteTask.mockResolvedValueOnce(
+      err({ type: 'project-deleting', message: 'Project is being deleted.' })
+    );
+
+    await expect(service.deleteTasks('project-1', ['task-1', 'task-2'])).resolves.toEqual({
+      worktreeErrors: [],
+      removedWorktreeTaskIds: ['task-2'],
+      failures: [{ taskId: 'task-1', message: 'Project is being deleted.' }],
+    });
+    expect(deleted).toHaveBeenCalledExactlyOnceWith('task-2', 'project-1');
   });
 
   it('deleteTask throws when only the worktree stayed, after announcing the deletion', async () => {
@@ -192,6 +209,36 @@ describe('TaskService offline desktop mutations', () => {
   });
 });
 
+it('reports a reprovision the Host is too old for without recreating the worktree', async () => {
+  operationMocks.createWorkspaceRegistry.mockReturnValue({
+    getLive: () => ({
+      id: 'workspace-1',
+      kind: 'worktree',
+      path: '/repo/.worktrees/task',
+      parentId: 'repository',
+      config: {
+        version: '2',
+        git: { kind: 'use-branch', branchName: 'task' },
+        workspace: { kind: 'new-worktree' },
+      },
+    }),
+  });
+  const { projects, service } = makeService();
+  const deleteWorktree = vi.fn(async () => {
+    throw new WireError('CONTRACT_MISMATCH', 'Update it', { delivery: 'not-sent' });
+  });
+  const createWorktree = vi.fn();
+  projects.requireAttached.mockReturnValue(
+    ok({ workspaceRegistry: { deleteWorktree, createWorktree } }) as never
+  );
+
+  await expect(service.reprovisionWorkspace('workspace-1', { removeFirst: true })).resolves.toEqual(
+    err({ type: 'delete-failed', message: 'Update it' })
+  );
+  expect(deleteWorktree).toHaveBeenCalledWith({ workspaceId: 'workspace-1', deleteBranch: false });
+  expect(createWorktree).not.toHaveBeenCalled();
+});
+
 describe('TaskService workspace activation', () => {
   it('activates a workspace whose persisted path uses Windows drive syntax', async () => {
     const workspacePath = 'C:\\Users\\taehyun\\emdash\\task-1';
@@ -218,9 +265,7 @@ describe('TaskService workspace activation', () => {
         files: {},
       })
     );
-    operationMocks.buildTaskFromWorkspace.mockResolvedValue(
-      ok({ taskProvider: {}, conversationProvider: {} })
-    );
+    operationMocks.buildTaskFromWorkspace.mockResolvedValue(ok({ taskProvider: {} }));
     const service = new TaskService({
       db: {},
       creations: { pending: () => undefined },
@@ -297,7 +342,13 @@ function makeLifecycleService(
     automationRunId: null,
   };
   const db = {
-    select: () => ({ from: () => ({ where: () => ({ limit: async () => [row] }) }) }),
+    // The session manager awaits its queries without a limit: the task has no conversation or
+    // terminal, and no other task shares its workspace.
+    select: () => ({
+      from: () => ({
+        where: () => Object.assign(Promise.resolve([]), { limit: async () => [row] }),
+      }),
+    }),
     update: () => ({ set: () => ({ where: async () => undefined }) }),
   };
   const hostActivate = vi.fn(async () => {

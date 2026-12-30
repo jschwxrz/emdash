@@ -1,6 +1,10 @@
 import {
   assertFitsOneArgument,
   formatCommandLine,
+  formatPowerShellBatchCommandLine,
+  formatPowerShellNativeCommandLine,
+  formatWindowsBatchCommandLine,
+  formatWindowsCmdSetupCommandLine,
   formatPosixTrampoline,
   UnquotableShellArgumentError,
   type CommandSpec,
@@ -13,6 +17,7 @@ import {
   withWindowsSafeExeSearchEnv,
   type FileExists,
 } from '#primitives/exec/node';
+import { terminalShellBasename, terminalShellFamily } from '#primitives/terminal-shell/api';
 import { buildTmuxShellLine } from './tmux-commands';
 
 export type ResolvedPtyShellProfile = {
@@ -25,8 +30,6 @@ export type ResolvedPtyShellProfile = {
   interactiveArgs: string[];
   commandArgs: string[];
   envCaptureArgs?: string[];
-  capturedEnv?: Record<string, string>;
-  remotePathLookup?: boolean;
 };
 
 export type PtySpawnIntent =
@@ -134,6 +137,23 @@ function formatArgvForShell(
   }
 }
 
+/**
+ * `line`, run once the setup succeeds. For the sh family, and WSL which runs `sh`, the setup
+ * stays at the top level and ends at a newline, so a setup that ends in `;` or a comment cannot
+ * swallow the line, and `set -e` and aliases behave as in a script. csh and fish keep `&&`.
+ */
+function afterShellSetup(
+  setup: string,
+  line: string,
+  shell: string,
+  profile: ResolvedPtyShellProfile | undefined
+): string {
+  const family = profile?.family ?? terminalShellFamily(shell);
+  const shellId = profile?.resolvedShellId ?? terminalShellBasename(shell);
+  if ((family !== 'posix' && family !== 'wsl') || shellId === 'fish') return `${setup} && ${line}`;
+  return `${setup}\ncase $? in 0) ;; *) exit $? ;; esac\n${line}`;
+}
+
 function wrapCmdExeCommandLine(commandLine: string): string {
   return commandLine.startsWith('"') ? `"${commandLine}"` : commandLine;
 }
@@ -144,14 +164,41 @@ function windowsWarnings(intent: PtySpawnIntent): LocalPtySpawnWarning[] {
   return warnings;
 }
 
+/**
+ * `|| exit&` and not `&&`, which would belong to the last part of a setup like `a || b`. No
+ * space before the operator: `set NAME=value` would keep it.
+ */
+function cmdThen(before: string, operator: '&' | '|| exit&', after: string): string {
+  if (!before) return after;
+  return `${before}${operator} ${after}`;
+}
+
+/**
+ * The lines as one line, because cmd drops everything after a line break. A final caret that is
+ * not escaped itself continues its line; after the last line it would escape the operator, so it
+ * goes too. Comments are left out because they would swallow the lines after them, and
+ * indentation because cmd would strip the quotes of a first `"program"`.
+ */
+function joinCmdLines(lines: string): string {
+  return lines
+    .replace(/(?<!\^)((?:\^\^)*)\^(?:\r?\n|$)/gu, '$1')
+    .split(/\r?\n/u)
+    .map((line) => line.trimStart())
+    .filter((line) => line && !/^@?(?:rem(?:\s|$)|::)/iu.test(line))
+    .reduce((before, line) => cmdThen(before, '&', line), '');
+}
+
 function combineShellSetup(
   setup: string | undefined,
   commandLine: string,
-  family: ResolvedPtyShellProfile['family']
+  profile: ResolvedPtyShellProfile | undefined
 ): string {
   if (!setup) return commandLine;
-  if (family === 'powershell') return `${setup}\nif ($?) {\n${commandLine}\n}`;
-  return `${setup} && ${commandLine}`;
+  if (profile?.family === 'powershell') return `${setup}\nif ($?) {\n${commandLine}\n}`;
+  if (!profile || profile.family === 'windows-cmd') {
+    return cmdThen(joinCmdLines(setup), '|| exit&', commandLine);
+  }
+  return afterShellSetup(setup, commandLine, profile.executable, profile);
 }
 
 function windowsShellLineSpawn({
@@ -160,18 +207,42 @@ function windowsShellLineSpawn({
   env,
   shellProfile,
   warnings,
+  batchFile = false,
 }: {
   commandLine: string;
   cwd: string;
   env: NodeJS.ProcessEnv;
   shellProfile: PtySpawnIntent['shellProfile'];
   warnings: LocalPtySpawnWarning[];
+  batchFile?: boolean;
 }): ResolvedPlatformSpawn {
+  const invocation =
+    batchFile && (shellProfile?.family ?? 'windows-cmd') === 'windows-cmd'
+      ? {
+          kind: 'windows-command-line' as const,
+          executable: shellProfile?.executable ?? resolveCmdExecutable(env),
+          rawArguments: `/e:ON /v:OFF /d /c ${wrapCmdExeCommandLine(commandLine)}`,
+        }
+      : planShellLaunch({ platform: 'win32', commandLine, env, shellProfile });
   return {
-    invocation: planShellLaunch({ platform: 'win32', commandLine, env, shellProfile }),
+    invocation,
     cwd,
     warnings,
   };
+}
+
+function assertBalancedWindowsCmdSetup(setup: string): void {
+  let quoted = false;
+  for (let index = 0; index < setup.length; index += 1) {
+    if (setup[index] !== '"') continue;
+    let carets = 0;
+    for (let cursor = index - 1; cursor >= 0 && setup[cursor] === '^'; cursor -= 1) carets += 1;
+    if (!quoted && carets % 2 === 1) continue;
+    quoted = !quoted;
+  }
+  if (quoted) {
+    throw new Error('Windows cmd shell setup has unbalanced quotes');
+  }
 }
 
 function resolveWindowsSpawn(
@@ -189,7 +260,11 @@ function resolveWindowsSpawn(
       const family = intent.shellProfile?.family ?? 'windows-cmd';
       if (family === 'windows-cmd') {
         return {
-          invocation: windowsCommandLineInvocation(shell, ['/d', '/s', '/k'], intent.shellSetup),
+          invocation: windowsCommandLineInvocation(
+            shell,
+            ['/d', '/s', '/k'],
+            joinCmdLines(intent.shellSetup)
+          ),
           cwd: intent.cwd,
           warnings,
         };
@@ -202,12 +277,16 @@ function resolveWindowsSpawn(
         };
       }
       const interactiveArgs = intent.shellProfile?.interactiveArgs ?? [];
-      const reenter = formatCommandLine(
-        { command: shell, args: interactiveArgs },
-        family === 'csh' ? 'csh' : 'posix'
-      );
+      // The setup already runs inside WSL, where `wsl.exe` does not exist.
+      const reenter =
+        family === 'wsl'
+          ? '"${SHELL:-/bin/sh}" -l'
+          : formatCommandLine(
+              { command: shell, args: interactiveArgs },
+              family === 'csh' ? 'csh' : 'posix'
+            );
       return windowsShellLineSpawn({
-        commandLine: combineShellSetup(intent.shellSetup, `exec ${reenter}`, family),
+        commandLine: combineShellSetup(intent.shellSetup, `exec ${reenter}`, intent.shellProfile),
         cwd: intent.cwd,
         env: resolvedEnv,
         shellProfile: intent.shellProfile,
@@ -223,8 +302,13 @@ function resolveWindowsSpawn(
 
   if (intent.command.kind === 'shell-line') {
     const family = intent.shellProfile?.family ?? 'windows-cmd';
+    const { commandLine } = intent.command;
     return windowsShellLineSpawn({
-      commandLine: combineShellSetup(intent.shellSetup, intent.command.commandLine, family),
+      commandLine: combineShellSetup(
+        intent.shellSetup,
+        family === 'windows-cmd' ? joinCmdLines(commandLine) : commandLine,
+        intent.shellProfile
+      ),
       cwd: intent.cwd,
       env: resolvedEnv,
       shellProfile: intent.shellProfile,
@@ -235,6 +319,7 @@ function resolveWindowsSpawn(
   const { command, args } = intent.command;
   if (intent.shellSetup) {
     const family = intent.shellProfile?.family ?? 'windows-cmd';
+    if (family === 'windows-cmd') assertBalancedWindowsCmdSetup(joinCmdLines(intent.shellSetup));
     const planned = planExecutableLaunch({
       platform: 'win32',
       command,
@@ -244,23 +329,34 @@ function resolveWindowsSpawn(
       shellProfile: intent.shellProfile,
       fileExists,
     });
+    // A command not found before the setup runs keeps the caller's text.
+    const found = planned.diagnostics.length === 0;
+    const batchCommand = {
+      command: found ? (planned.resolvedExecutable ?? command) : command,
+      args,
+    };
+    const nativeCommand =
+      found && planned.invocation.kind === 'argv'
+        ? { command: planned.invocation.executable, args: [...planned.invocation.argv] }
+        : undefined;
     const plannedCommandLine =
-      planned.diagnostics.length === 0
-        ? planned.invocation.kind === 'argv'
-          ? formatCommandLine(
-              { command: planned.invocation.executable, args: [...planned.invocation.argv] },
-              family
-            )
-          : family === 'windows-cmd'
-            ? planned.invocation.rawArguments.replace(/^\/d \/s \/c /i, '')
-            : formatCommandLine({ command: planned.resolvedExecutable ?? command, args }, family)
-        : formatCommandLine({ command, args }, family);
+      family === 'windows-cmd'
+        ? nativeCommand
+          ? formatWindowsCmdSetupCommandLine(nativeCommand)
+          : formatWindowsBatchCommandLine(batchCommand)
+        : family === 'powershell' && planned.invocation.kind === 'windows-command-line'
+          ? formatPowerShellBatchCommandLine(batchCommand, planned.invocation.executable)
+          : family === 'powershell' && nativeCommand
+            ? formatPowerShellNativeCommandLine(nativeCommand)
+            : formatCommandLine(nativeCommand ?? batchCommand, family);
+    const batchFile = family === 'windows-cmd';
     return windowsShellLineSpawn({
-      commandLine: combineShellSetup(intent.shellSetup, plannedCommandLine, family),
+      commandLine: combineShellSetup(intent.shellSetup, plannedCommandLine, intent.shellProfile),
       cwd: intent.cwd,
       env: resolvedEnv,
       shellProfile: intent.shellProfile,
       warnings,
+      batchFile,
     });
   }
   if (intent.shellProfile?.family === 'wsl') {
@@ -300,9 +396,14 @@ function resolvePosixSpawn(
       return {
         invocation: argvInvocation(shell, [
           ...setupWrapperArgs,
-          `${intent.shellSetup} && ${execLine(
-            formatArgvForShell({ command: shell, args: interactiveArgs }, intent.shellProfile)
-          )}`,
+          afterShellSetup(
+            intent.shellSetup,
+            execLine(
+              formatArgvForShell({ command: shell, args: interactiveArgs }, intent.shellProfile)
+            ),
+            shell,
+            intent.shellProfile
+          ),
         ]),
         cwd: intent.cwd,
         warnings: [],
@@ -342,7 +443,7 @@ function resolvePosixSpawn(
       ? intent.command.commandLine
       : argvToPosixShellLine(intent, intent.command.command, intent.command.args);
   const fullCommandLine = intent.shellSetup
-    ? `${intent.shellSetup} && ${commandLine}`
+    ? afterShellSetup(intent.shellSetup, commandLine, shell, intent.shellProfile)
     : commandLine;
 
   return {
@@ -389,7 +490,8 @@ export function resolveLocalPtySpawn({
     intent.tmux.name,
     { command: invocation.executable, args: [...invocation.argv] },
     env,
-    intent.tmux.identity
+    intent.tmux.identity,
+    intent.cwd
   );
   return {
     ...fitsLinuxArguments(

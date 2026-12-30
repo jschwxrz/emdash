@@ -113,15 +113,13 @@ export const CreatePrModal = observer(function CreatePrModal({
     }
   };
   const defaultBranch = repo?.defaultBranchRef;
-  const needsPush = !checkout?.isPublished || checkout.aheadCount > 0;
+  const needsPush = !checkout?.isPublished || checkout.aheadCount > 0 || checkout.upstreamGone;
   const baseRemoteResolution = repo?.effectiveGitSettings.baseRemote ?? null;
   const projectRemoteName = repo?.baseRemote?.name ?? null;
   const fallbackRepository = useMemo(() => parseRepositoryRef(repositoryUrl), [repositoryUrl]);
   const targetRemotes = useMemo(
     () =>
-      fallbackRepository
-        ? getTargetRemotes(repo?.remotes ?? [], { host: fallbackRepository.host })
-        : [],
+      fallbackRepository ? getTargetRemotes(repo?.remotes ?? [], fallbackRepository.host) : [],
     [fallbackRepository, repo?.remotes]
   );
   const targetRemote = resolveCreatePrTargetRemote({
@@ -138,7 +136,6 @@ export const CreatePrModal = observer(function CreatePrModal({
     selectedBaseOverride ??
     resolveInitialBaseBranch(
       repo?.branchRefs.filter((branch) => branch.type === 'remote') ?? [],
-      undefined,
       defaultBranch,
       targetRemote?.remote.name ?? projectRemoteName
     );
@@ -217,7 +214,7 @@ export const CreatePrModal = observer(function CreatePrModal({
       </Dialog.Header>
       <Dialog.Body className="space-y-4">
         {!hasProviderRemote && (
-          <p className="text-muted-foreground text-sm">
+          <p className="text-sm text-muted-foreground">
             No {providerName} remote detected. Configure a {providerName} remote to create {noun}s.
           </p>
         )}

@@ -1,4 +1,3 @@
-import { execFileSync } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -13,37 +12,16 @@ import {
 } from '#runtimes/workspace-registry/node/persistence/store';
 import { WorkspaceRegistryRuntime } from '#runtimes/workspace-registry/node/runtime';
 import { LocalAttachmentStore } from '#services/attachments/node/local-attachment-store';
+import { exists, git } from '../registry-test-support';
 import { createWorkspaceRegistryController } from './controller';
 
 // Contract-seam tests for cleanArtifacts, against real git repositories: artifacts go
 // in place, and everything that is not an artifact (tracked and uncommitted work,
 // untracked files, preserved files, nested worktrees, the branch, the record) stays.
 
-function git(cwd: string, ...args: string[]): string {
-  return execFileSync('git', args, {
-    cwd,
-    encoding: 'utf8',
-    env: {
-      ...process.env,
-      GIT_AUTHOR_NAME: 'Test',
-      GIT_AUTHOR_EMAIL: 'test@example.com',
-      GIT_COMMITTER_NAME: 'Test',
-      GIT_COMMITTER_EMAIL: 'test@example.com',
-      GIT_TERMINAL_PROMPT: '0',
-    },
-  }).trim();
-}
-
 async function write(filePath: string, contents: string): Promise<void> {
   await fs.mkdir(path.dirname(filePath), { recursive: true });
   await fs.writeFile(filePath, contents);
-}
-
-async function exists(filePath: string): Promise<boolean> {
-  return fs.lstat(filePath).then(
-    () => true,
-    () => false
-  );
 }
 
 describe('workspace registry cleanArtifacts', () => {
@@ -70,7 +48,7 @@ describe('workspace registry cleanArtifacts', () => {
     wire.dispose();
     runtime.dispose();
     handle.close();
-    await fs.rm(root, { recursive: true, force: true });
+    await fs.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   });
 
   /** A registered repository whose `.gitignore` covers the usual artifact kinds. */
@@ -152,7 +130,7 @@ describe('workspace registry cleanArtifacts', () => {
     // An artifact symlinked outside the workspace goes as a link; its target stays.
     const outside = path.join(root, 'outside');
     await write(path.join(outside, 'keep.txt'), 'outside\n');
-    await fs.symlink(outside, path.join(worktree, 'node_modules/linked'));
+    await fs.symlink(outside, path.join(worktree, 'node_modules/linked'), 'junction');
     const statusBefore = git(worktree, 'status', '--porcelain=v1', '--untracked-files=all');
 
     const before = await measure('wt-feature');

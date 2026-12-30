@@ -32,7 +32,7 @@ describe('ChildAcpProcessHost', () => {
     const [executable, args, options] = spawnMock.mock.calls[0]!;
     expect(executable).toBe('C:\\Windows\\System32\\cmd.exe');
     expect(args).toHaveLength(1);
-    expect(args[0].toLowerCase()).toContain(`/d /s /c ""${shim.toLowerCase()}"`);
+    expect(args[0].toLowerCase()).toContain(`/e:on /v:off /d /c ""${shim.toLowerCase()}"`);
     expect(options).toMatchObject({ windowsVerbatimArguments: true });
     expect(options).not.toHaveProperty('shell');
   });
@@ -49,7 +49,7 @@ describe('ChildAcpProcessHost', () => {
 
     expect(spawnMock).toHaveBeenCalledWith(
       'C:\\Windows\\System32\\cmd.exe',
-      [expect.stringContaining(`/d /s /c ""${shim}`)],
+      [expect.stringContaining(`/e:ON /v:OFF /d /c ""${shim}`)],
       expect.objectContaining({ windowsVerbatimArguments: true })
     );
     expect(spawnMock.mock.calls[0]?.[2]).not.toHaveProperty('shell');
@@ -100,6 +100,22 @@ describe('ChildAcpProcessHost', () => {
     expect(spawnMock.mock.results[1]?.value.kill).toHaveBeenCalledWith('SIGTERM');
   });
 
+  it('reports a killed Windows terminal the same way through exitCode and onExit', async () => {
+    const terminal = await new ChildAcpProcessHost({ platform: 'win32' }).spawnTerminal({
+      command: { kind: 'shell-line', commandLine: 'dir' },
+      cwd: 'C:\\workspace',
+      env: windowsEnv(),
+    });
+    const onExit = vi.fn();
+    terminal.onExit(onExit);
+
+    await terminal.kill('SIGKILL');
+    spawnMock.mock.results[0]!.value.emit('close', 1, null);
+
+    expect(onExit).toHaveBeenCalledExactlyOnceWith({ exitCode: null, signal: 'SIGKILL' });
+    expect(terminal.exitCode).toBeNull();
+  });
+
   it('plans explicit Windows scripts through cmd without modifying the script', async () => {
     const commandLine = '"C:\\Program Files\\tool.exe" && echo done > result';
     await new ChildAcpProcessHost({ platform: 'win32' }).spawnTerminal({
@@ -126,6 +142,32 @@ describe('ChildAcpProcessHost', () => {
     const onError = vi.fn();
     terminal.onError(onError);
     expect(onError).toHaveBeenCalledWith(error);
+  });
+
+  it('reports a spawn error when stdio is missing without an uncaught exception', async () => {
+    const child = fakeChild();
+    (child as { stdout: PassThrough | null }).stdout = null;
+    spawnMock.mockImplementationOnce(() => {
+      queueMicrotask(() =>
+        child.emit('error', Object.assign(new Error('too many files'), { code: 'EMFILE' }))
+      );
+      return child;
+    });
+    const uncaught = vi.fn();
+    process.once('uncaughtException', uncaught);
+    try {
+      await expect(
+        new ChildAcpProcessHost().spawn({
+          command: 'node',
+          args: [],
+          cwd: '/tmp',
+          env: {},
+        })
+      ).rejects.toThrow('EMFILE');
+      expect(uncaught).not.toHaveBeenCalled();
+    } finally {
+      process.removeListener('uncaughtException', uncaught);
+    }
   });
 
   it('waits for stdio closure and retains completion for late subscribers', async () => {

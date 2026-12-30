@@ -1,15 +1,27 @@
-// Verbatim source of the OpenCode emdash notifications plugin, embedded as a string constant.
+import { buildPostToEmdash } from '../../helpers/opencode-notifications-plugin';
+
 export const OPENCODE_PLUGIN_CONTENT = `\
 /* global fetch, process */
 
 // Keep terminal outcomes until the next start: OpenCode can emit both idle
 // events after an error, interruption, or successful execution.
 const settledSessions = new Set();
+const childSessions = new Set();
 
-export const EmdashNotifications = async () => ({ event: handleOpenCodeEvent });
+// OpenCode 1.x does not wait for event handlers. Queue the requests so a late
+// start cannot arrive after its stop and leave the task marked as working.
+let delivery = Promise.resolve();
+
+// OpenCode up to 1.3.3 calls the named export. Later 1.x releases call only
+// default.server(), and 2.x calls only default.setup().
+export const EmdashNotifications = async () => ({
+  event: handleOpenCodeEvent,
+  dispose: flushDelivery,
+});
 
 export default {
   id: 'emdash-notifications',
+  server: EmdashNotifications,
   setup: ({ event }) => {
     const controller = new AbortController();
 
@@ -36,33 +48,45 @@ async function handleOpenCodeEvent({ event }) {
   if (!port || !token || !ptyId) return;
 
   const sessionId = getOpenCodeSessionId(event);
+  recordChildSession(event);
+  if (sessionId && childSessions.has(sessionId)) {
+    if (event.type === 'session.deleted') childSessions.delete(sessionId);
+    return;
+  }
   const payload = toEmdashPayload(event, sessionId ?? ptyId);
-  if (sessionId) {
-    await postToEmdash({ port, token, ptyId, type: 'session', body: { sessionId } });
-  }
+  if (!sessionId && !payload) return;
 
-  if (!payload) return;
-
-  await postToEmdash({ port, token, ptyId, type: payload.type, body: payload.body });
+  delivery = delivery.then(async () => {
+    if (sessionId) {
+      await postToEmdash({ port, token, ptyId, type: 'session', body: { sessionId } });
+    }
+    if (payload) {
+      await postToEmdash({ port, token, ptyId, type: payload.type, body: payload.body });
+    }
+  });
+  await delivery;
 }
 
-async function postToEmdash({ port, token, ptyId, type, body }) {
-  try {
-    await fetch(\`http://127.0.0.1:\${port}/hook\`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Emdash-Token': token,
-        'X-Emdash-Pty-Id': ptyId,
-        'X-Emdash-Event-Type': type,
-      },
-      body: JSON.stringify(body),
-    });
-  } catch {
-    // Hook delivery is best-effort and must never interrupt OpenCode.
+// Send the last stop before a one-shot run exits, without holding up shutdown.
+async function flushDelivery() {
+  let timer;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(resolve, 2000);
+  });
+  await Promise.race([delivery, timeout]);
+  clearTimeout(timer);
+}
+
+function recordChildSession(event) {
+  if (event.type !== 'session.created' && event.type !== 'session.updated') return;
+
+  const info = event.properties?.info ?? event.data?.info;
+  if (isOpenCodeSessionId(info?.id) && info?.parentID) {
+    childSessions.add(info.id.trim());
   }
 }
 
+${buildPostToEmdash('OpenCode')}
 function getOpenCodeSessionId(event) {
   if (!event.type?.startsWith('session.')) return undefined;
 

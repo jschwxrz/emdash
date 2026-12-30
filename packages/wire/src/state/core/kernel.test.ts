@@ -1,7 +1,7 @@
 import { createScope } from '@emdash/shared/concurrency';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { recordSnapshots } from '../testing';
-import { batch, cell, derived, flushStateTurn, observe, peek, revisionOf, snapshot } from './index';
+import { cell, derived, flushStateTurn, observe, peek, revisionOf, snapshot } from './index';
 
 describe('state kernel', () => {
   it('publishes a diamond derived graph once per turn without glitches', async () => {
@@ -93,6 +93,27 @@ describe('state kernel', () => {
     await scope.dispose();
   });
 
+  it('observer errors are logged without a hook', async () => {
+    const scope = createScope();
+    const error = new Error('observer failed');
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const current = cell(0);
+    observe(
+      current,
+      () => {
+        throw error;
+      },
+      { scope }
+    );
+
+    current.set(1);
+    await vi.waitFor(() =>
+      expect(consoleError).toHaveBeenCalledWith('State observer failed', error)
+    );
+    consoleError.mockRestore();
+    await scope.dispose();
+  });
+
   it('folds mutation ids through derived state only for dependencies that advanced', async () => {
     const source = cell(1);
     const unrelated = cell(1);
@@ -112,25 +133,20 @@ describe('state kernel', () => {
     await recorded.dispose();
   });
 
-  it('merges batch metadata and keeps peek untracked', async () => {
+  it('keeps peek untracked', async () => {
     const tracked = cell(1);
     const untracked = cell(10);
     const view = derived(() => snapshot(tracked).value + peek(untracked));
     const recorded = recordSnapshots(view);
 
-    batch(
-      () => {
-        tracked.set(2, { mutationIds: ['inner'] });
-        untracked.set(20);
-      },
-      { mutationIds: ['outer'] }
-    );
+    tracked.set(2, { mutationIds: ['m1'] });
+    untracked.set(20);
     flushStateTurn();
     untracked.set(30);
     flushStateTurn();
 
     expect(recorded.snapshots.map((current) => current.value)).toEqual([11, 22]);
-    expect(recorded.snapshots.at(-1)?.mutationIds).toEqual(['outer', 'inner']);
+    expect(recorded.snapshots.at(-1)?.mutationIds).toEqual(['m1']);
     await recorded.dispose();
   });
 

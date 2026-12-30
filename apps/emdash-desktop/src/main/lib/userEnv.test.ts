@@ -1,58 +1,51 @@
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
+import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const spawnSyncMock = vi.fn();
+const spawnMock = vi.fn();
 
 vi.mock('node:child_process', () => ({
-  spawnSync: spawnSyncMock,
+  spawn: spawnMock,
 }));
 
-const {
-  ensureUserBinDirsInPath,
-  ensureWindowsNpmGlobalBinInPath,
-  getUserShellEnv,
-  refreshUserEnv,
-} = await import('./userEnv');
+const { refreshUserEnv, userShellEnvManager } = await import('./userEnv');
+
+const { ensureWindowsNpmGlobalBinInPath } = await import('@emdash/core/services/shell-env/node');
 
 const originalPath = process.env.PATH;
 
 function mockShellCapture(stdout: string): void {
-  spawnSyncMock.mockImplementationOnce(() => {
-    return {
-      error: undefined,
-      status: 0,
-      stderr: '',
-      stdout,
+  spawnMock.mockImplementationOnce(() => {
+    const child = new EventEmitter() as EventEmitter & {
+      stdout: EventEmitter & {
+        setEncoding: ReturnType<typeof vi.fn>;
+        destroy: ReturnType<typeof vi.fn>;
+      };
+      stderr: EventEmitter & {
+        setEncoding: ReturnType<typeof vi.fn>;
+        destroy: ReturnType<typeof vi.fn>;
+      };
+      pid: number;
+      exitCode: number | null;
+      signalCode: null;
+      kill: ReturnType<typeof vi.fn>;
     };
+    child.stdout = Object.assign(new EventEmitter(), { setEncoding: vi.fn(), destroy: vi.fn() });
+    child.stderr = Object.assign(new EventEmitter(), { setEncoding: vi.fn(), destroy: vi.fn() });
+    child.pid = process.pid;
+    child.exitCode = null;
+    child.signalCode = null;
+    child.kill = vi.fn();
+    queueMicrotask(() => {
+      child.stdout.emit('data', stdout);
+      child.exitCode = 0;
+      child.emit('close', 0, null);
+    });
+    return child;
   });
 }
 
 afterEach(() => {
   process.env.PATH = originalPath;
-});
-
-describe('ensureUserBinDirsInPath', () => {
-  it('prepends existing user bin directories to process PATH', () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'emdash-user-bin-'));
-    process.env.PATH = '/usr/bin';
-
-    const added = ensureUserBinDirsInPath([dir]);
-
-    expect(added).toEqual([dir]);
-    expect(process.env.PATH?.split(path.delimiter).slice(0, 2)).toEqual([dir, '/usr/bin']);
-  });
-
-  it('does not duplicate existing path entries', () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'emdash-user-bin-'));
-    process.env.PATH = [dir, '/usr/bin'].join(path.delimiter);
-
-    const added = ensureUserBinDirsInPath([dir]);
-
-    expect(added).toEqual([]);
-    expect(process.env.PATH).toBe([dir, '/usr/bin'].join(path.delimiter));
-  });
 });
 
 describe('ensureWindowsNpmGlobalBinInPath', () => {
@@ -75,22 +68,20 @@ describe('refreshUserEnv (runtime env boundary)', () => {
     const previousNodeEnv = process.env.NODE_ENV;
     process.env.ELECTRON_RUN_AS_NODE = '1';
     process.env.NODE_ENV = 'production';
-    spawnSyncMock.mockReset();
+    spawnMock.mockReset();
     mockShellCapture('PATH=/usr/local/bin:/usr/bin\nUSER_VALUE=kept\n');
 
     try {
       await refreshUserEnv();
 
-      const probeOptions = spawnSyncMock.mock.calls[0]?.[2] as
-        | { env?: NodeJS.ProcessEnv }
-        | undefined;
+      const probeOptions = spawnMock.mock.calls[0]?.[2] as { env?: NodeJS.ProcessEnv } | undefined;
       expect(probeOptions?.env?.ELECTRON_RUN_AS_NODE).toBeUndefined();
       expect(probeOptions?.env?.NODE_ENV).toBeUndefined();
       expect(process.env.ELECTRON_RUN_AS_NODE).toBe('1');
       expect(process.env.NODE_ENV).toBe('production');
-      expect(getUserShellEnv()).toMatchObject({ USER_VALUE: 'kept' });
-      expect(getUserShellEnv().ELECTRON_RUN_AS_NODE).toBeUndefined();
-      expect(getUserShellEnv().NODE_ENV).toBeUndefined();
+      expect(userShellEnvManager.getUserShellEnv()).toMatchObject({ USER_VALUE: 'kept' });
+      expect(userShellEnvManager.getUserShellEnv().ELECTRON_RUN_AS_NODE).toBeUndefined();
+      expect(userShellEnvManager.getUserShellEnv().NODE_ENV).toBeUndefined();
     } finally {
       if (previousElectronRunAsNode === undefined) delete process.env.ELECTRON_RUN_AS_NODE;
       else process.env.ELECTRON_RUN_AS_NODE = previousElectronRunAsNode;
@@ -115,7 +106,7 @@ describe('refreshUserEnv (AppImage env scrub)', () => {
   > = {};
 
   beforeEach(() => {
-    spawnSyncMock.mockReset();
+    spawnMock.mockReset();
     mockShellCapture('');
     for (const key of [...SCRUBBED_KEYS, ...PATH_LIKE_KEYS]) {
       savedEnv[key] = process.env[key];
@@ -130,7 +121,7 @@ describe('refreshUserEnv (AppImage env scrub)', () => {
   });
 
   it('strips AppImage runtime vars and /tmp/.mount_* path entries from the probe shell env and final PATH', async () => {
-    spawnSyncMock.mockReset();
+    spawnMock.mockReset();
     mockShellCapture('PATH=/usr/local/bin:/usr/bin\n');
     process.env.APPIMAGE = '/home/user/emdash.AppImage';
     process.env.APPDIR = '/tmp/.mount_emdashTest';
@@ -144,8 +135,8 @@ describe('refreshUserEnv (AppImage env scrub)', () => {
 
     await refreshUserEnv();
 
-    expect(spawnSyncMock).toHaveBeenCalledTimes(1);
-    const opts = spawnSyncMock.mock.calls[0]?.[2] as
+    expect(spawnMock).toHaveBeenCalledTimes(1);
+    const opts = spawnMock.mock.calls[0]?.[2] as
       | {
           detached?: boolean;
           env?: NodeJS.ProcessEnv;

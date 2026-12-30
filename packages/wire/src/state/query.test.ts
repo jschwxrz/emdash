@@ -1,16 +1,11 @@
 import { createScope, type Scope } from '@emdash/shared/concurrency';
 import type { Clock, TimerHandle } from '@emdash/shared/scheduling';
-import { createManualClock, type ManualClock } from '@emdash/shared/testing';
+import { createManualClock, deferred, type ManualClock } from '@emdash/shared/testing';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { snapshot } from './core';
 import { pokeChannel } from './poke';
 import { query } from './query';
-import {
-  createRecordingLane,
-  recordSnapshots,
-  settleAsync,
-  type RecordedSnapshots,
-} from './testing';
+import { recordSnapshots, settleAsync, type RecordedSnapshots } from './testing';
 
 describe('state query', () => {
   let scope: Scope;
@@ -194,6 +189,27 @@ describe('state query', () => {
     await recorded.dispose();
   });
 
+  it('sync throwing fetch does not leave inFlight', async () => {
+    const clock = createManualClock();
+    let fetchCount = 0;
+    const model = query({
+      fetch: () => {
+        fetchCount += 1;
+        throw new Error('sync failure');
+      },
+      debounceMs: 0,
+      clock,
+      scope,
+    });
+
+    await expect(model.refresh()).rejects.toThrow('sync failure');
+    const recorded = recordSnapshots(model);
+    await clock.advanceBy(0);
+    await settleAsync();
+    expect(fetchCount).toBe(2);
+    await recorded.dispose();
+  });
+
   it('revalidates only while observed and disposes with its scope', async () => {
     const clock = createManualClock();
     const queryScope = createScope();
@@ -222,19 +238,6 @@ describe('state query', () => {
     await clock.advanceBy(20);
     expect(fetchCount).toBe(2);
     await recorded.dispose();
-  });
-
-  it('runs refresh work through the configured lane', async () => {
-    const lane = createRecordingLane();
-    const model = query({
-      fetch: async () => 1,
-      lane,
-      scope,
-    });
-
-    await model.refresh();
-
-    expect(lane.runs).toEqual([1]);
   });
 
   it('delivers mutation ids from a refresh superseded by a settle', async () => {
@@ -557,7 +560,7 @@ describe('state query after a failed fetch', () => {
   });
 
   it('shows a new observer the retry in flight instead of the old error, without another fetch', async () => {
-    // Reviewer seed 21: refresh fails, a second refresh is in flight, then a first observer.
+    // QUERY_FUZZ_SEED=21: refresh fails, a second refresh is in flight, then a first observer.
     const clock = createManualClock();
     const retry = deferred<string>();
     let fetchCount = 0;
@@ -588,7 +591,7 @@ describe('state query after a failed fetch', () => {
   });
 
   it('ignores a failure of a fetch superseded by a settle', async () => {
-    // Reviewer seed 2: refresh starts, settle commits, then the old fetch fails.
+    // QUERY_FUZZ_SEED=2: refresh starts, settle commits, then the old fetch fails.
     const clock = createManualClock();
     const failing = deferred<number>();
     let fetchCount = 0;
@@ -853,18 +856,4 @@ function mulberry32(seed: number): () => number {
     t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
-}
-
-function deferred<T>(): {
-  promise: Promise<T>;
-  resolve(value: T): void;
-  reject(error: unknown): void;
-} {
-  let resolve!: (value: T) => void;
-  let reject!: (error: unknown) => void;
-  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
-    resolve = resolvePromise;
-    reject = rejectPromise;
-  });
-  return { promise, resolve, reject };
 }

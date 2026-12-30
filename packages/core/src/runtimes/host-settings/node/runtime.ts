@@ -82,15 +82,20 @@ export class HostSettingsRuntime {
   }
 
   async get(): Promise<Result<HostSettingsState, HostSettingsError>> {
-    const entry = this.model.get(HOST_KEY) ?? (await this.refresh());
-    return ok(entry);
+    const cached = this.model.get(HOST_KEY);
+    if (cached) return ok(cached);
+    try {
+      return ok(await this.refresh());
+    } catch (error) {
+      return err({
+        type: 'io-failed',
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
 
   update(input: UpdateHostSettingsInput): Promise<Result<HostSettingsState, HostSettingsError>> {
-    const run = this.writeQueue.then(
-      () => this.executeUpdate(input),
-      () => this.executeUpdate(input)
-    );
+    const run = this.writeQueue.then(() => this.executeUpdate(input));
     this.writeQueue = run.catch(() => undefined);
     return run;
   }
@@ -139,7 +144,7 @@ export class HostSettingsRuntime {
       throw error;
     }
     try {
-      const parsed: unknown = JSON.parse(bytes.toString('utf8'));
+      const parsed: unknown = JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/, ''));
       if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
         return { raw: parsed as Record<string, unknown> };
       }

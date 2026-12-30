@@ -150,7 +150,7 @@ function DependencyCard({
           {isLoading ? (
             <div className="p-4 text-sm text-foreground-muted">Checking {title.toLowerCase()}…</div>
           ) : error ? (
-            <div className="text-destructive p-4 text-sm">
+            <div className="p-4 text-sm text-destructive">
               Failed to load {title.toLowerCase()}: {error.message}
             </div>
           ) : (

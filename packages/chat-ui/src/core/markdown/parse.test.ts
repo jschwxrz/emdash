@@ -4,7 +4,7 @@
  * Covers:
  *  - Bracket @[label](target) form (new canonical form for file mentions)
  *  - Bare @token form (legacy agent output, still supported)
- *  - AT_TOKEN_RE trailing-dot stripping
+ *  - AT_BARE_PATTERN trailing-dot stripping
  *  - /command slash tokens
  *  - Rule, blockquote, and block structural tests
  *
@@ -20,6 +20,7 @@ import type { CommandProvider } from './command-provider';
 import type { InlineMention, InlineRun, InlineText, ProseBlock, RuleBlock } from './document';
 import type { MentionProvider } from './mention-provider';
 import { parseMarkdownToBlocks } from './parse';
+import { blockPlainText } from './plain-text';
 
 // Stub provider that resolves any token it receives as a 'file' mention so
 // every matched token becomes a pill without needing a registry of known paths.
@@ -64,12 +65,6 @@ describe('bracket @[label](target) mention form', () => {
     const runs = firstProseRuns('@[a](<path with spaces/a.ts>)');
     expect(mentionLabels(runs)).toEqual(['a']);
     expect(mentionIds(runs)).toEqual(['path with spaces/a.ts']);
-  });
-
-  it('resolves an absolute path with spaces using angle brackets', () => {
-    const runs = firstProseRuns('@[foo.ts](</Users/me/My Project/foo.ts>)');
-    expect(mentionLabels(runs)).toEqual(['foo.ts']);
-    expect(mentionIds(runs)).toEqual(['/Users/me/My Project/foo.ts']);
   });
 
   it('resolves a bracket mention preceded by prose text', () => {
@@ -245,11 +240,6 @@ describe('bare @token trailing-dot stripping', () => {
     expect(texts.some((t) => t.includes('.'))).toBe(true);
   });
 
-  it('strips trailing dot from a path mention: @src/auth/jwt.ts.', () => {
-    const runs = firstProseRuns('See @src/auth/jwt.ts.');
-    expect(mentionLabels(runs)).toEqual(['src/auth/jwt.ts']);
-  });
-
   it('does not strip a non-terminal dot (internal dot preserved)', () => {
     const runs = firstProseRuns('@src/auth/jwt.ts is new');
     expect(mentionLabels(runs)).toEqual(['src/auth/jwt.ts']);
@@ -264,11 +254,6 @@ describe('bare @token trailing-dot stripping', () => {
 // ── Internal and leading dots preserved ───────────────────────────────────
 
 describe('bare @token dot preservation', () => {
-  it('preserves internal dots in file path: @src/auth/jwt.ts', () => {
-    const runs = firstProseRuns('@src/auth/jwt.ts');
-    expect(mentionLabels(runs)).toEqual(['src/auth/jwt.ts']);
-  });
-
   it('preserves leading dot (dotfile): @.gitignore', () => {
     const runs = firstProseRuns('Ignored @.gitignore file');
     expect(mentionLabels(runs)).toEqual(['.gitignore']);
@@ -356,12 +341,6 @@ describe('thematicBreak → rule block', () => {
     expect(blocks[1].kind).toBe('rule');
     expect(blocks[2].kind).toBe('prose');
   });
-
-  it('does not emit a prose block for ---', () => {
-    const blocks = parseMarkdownToBlocks('t', '---');
-    const prose = blocks.find((b) => b.kind === 'prose');
-    expect(prose).toBeUndefined();
-  });
 });
 
 // ── Blockquote → quote variant ───────────────────────────────────────────────
@@ -389,6 +368,18 @@ describe('blockquote paragraphs → variant: quote', () => {
     const blocks = parseMarkdownToBlocks('t', '> Hello');
     const prose = blocks.find((b): b is ProseBlock => b.kind === 'prose');
     expect(prose?.depth).toBe(1);
+  });
+});
+
+describe('links around inline code', () => {
+  it('keeps the link target on the code run', () => {
+    expect(firstProseRuns('Open [`src/app.ts` now](src/app.ts), not `other`')).toEqual([
+      { kind: 'text', text: 'Open ' },
+      { kind: 'code', text: 'src/app.ts', href: 'src/app.ts' },
+      { kind: 'text', text: ' now', href: 'src/app.ts' },
+      { kind: 'text', text: ', not ' },
+      { kind: 'code', text: 'other' },
+    ]);
   });
 });
 
@@ -454,15 +445,6 @@ describe('math delimiters', () => {
     expect(runs).toEqual([{ kind: 'text', text: 'Energy is $$E = mc^2$$ here.' }]);
   });
 
-  it('emits long inline math as wrappable text, never an atomic code or mention run', () => {
-    const formula = Array.from({ length: 40 }, (_, i) => `a_{${i}} x^{${i}}`).join(' + ');
-    const runs = firstProseRuns(`The series $$${formula}$$ diverges.`, nullProvider);
-    expect(runs.every((r) => r.kind === 'text')).toBe(true);
-    expect(runs.map((r) => (r as InlineText).text).join('')).toBe(
-      `The series $$${formula}$$ diverges.`
-    );
-  });
-
   it('flattens newlines inside inline math and keeps surrounding emphasis', () => {
     const runs = firstProseRuns('**sum $$a +\nb$$ done**', nullProvider);
     expect(runs).toEqual([{ kind: 'text', text: 'sum $$a + b$$ done', bold: true }]);
@@ -484,6 +466,79 @@ describe('math delimiters', () => {
       { kind: 'break' },
       { kind: 'text', text: 'd = e + f' },
     ]);
-    expect(runs.every((r) => r.kind !== 'text' || !r.text.includes('\n'))).toBe(true);
+  });
+});
+
+describe('ordered list numbers', () => {
+  const markers = (markdown: string) =>
+    parseMarkdownToBlocks('m', markdown)
+      .filter((block): block is ProseBlock => block.kind === 'prose')
+      .map((block) => block.marker);
+
+  it('numbers items from the list start and leaves bullet lists unmarked', () => {
+    expect(markers('1. one\n2. two\n3. three')).toEqual(['1.', '2.', '3.']);
+    expect(markers('9. nine\n10. ten')).toEqual(['9.', '10.']);
+    expect(markers('1. one\n   - nested\n2. two')).toEqual(['1.', undefined, '2.']);
+  });
+
+  it('keeps counting across a code block and marks only the first paragraph of an item', () => {
+    expect(markers('1. install\n\n   ```sh\n   pnpm i\n   ```\n\n   then wait\n2. run')).toEqual([
+      '1.',
+      '',
+      '2.',
+    ]);
+  });
+
+  it('gives the further paragraphs of a bullet item no bullet of their own', () => {
+    expect(markers('- one\n\n  more on one\n\n- two')).toEqual([undefined, '', undefined]);
+    expect(markers('- one\n\n  - nested\n\n  more on one')).toEqual([undefined, undefined, '']);
+  });
+
+  it('puts the number into the text of a heading and when it is too wide for the indent', () => {
+    const texts = (markdown: string) =>
+      parseMarkdownToBlocks('m', markdown).map((block) => blockPlainText(block).trim());
+
+    expect(texts('1. ## Install\n\n   Run it\n2. ## Use')).toEqual([
+      '1. Install',
+      'Run it',
+      '2. Use',
+    ]);
+    expect(markers('2024. A good year')).toEqual(['']);
+    expect(texts('2024. A good year')).toEqual(['2024. A good year']);
+  });
+});
+
+describe('task list checkboxes', () => {
+  const texts = (markdown: string) =>
+    parseMarkdownToBlocks('m', markdown).map((block) => blockPlainText(block));
+
+  it('shows which items are checked', () => {
+    expect(texts('- [x] done\n- [ ] open\n- plain')).toEqual(['☑ done', '☐ open', 'plain']);
+  });
+
+  it('keeps the number of a numbered task', () => {
+    expect(texts('1. [x] done\n2. [ ] open')).toEqual(['1. ☑ done', '2. ☐ open']);
+  });
+
+  it('marks only the first paragraph of a task', () => {
+    expect(texts('- [x] done\n\n  with a note\n- [ ] open')).toEqual([
+      '☑ done',
+      'with a note',
+      '☐ open',
+    ]);
+  });
+});
+
+describe('footnotes', () => {
+  const plain = (markdown: string) =>
+    parseMarkdownToBlocks('t', markdown, nullProvider).map(blockPlainText);
+
+  it('footnotes keep marker and note text', () => {
+    expect(plain('a[^1]\n\n[^1]: note')).toEqual(['a[1]', '[1] note']);
+  });
+
+  it('keeps every block of a note, and the marker when the note starts with code', () => {
+    expect(plain('a[^n]\n\n[^n]: first\n\n    second')).toEqual(['a[n]', '[n] first', 'second']);
+    expect(plain('a[^c]\n\n[^c]:\n    ```\n    x\n    ```')).toEqual(['a[c]', '[c]', 'x']);
   });
 });

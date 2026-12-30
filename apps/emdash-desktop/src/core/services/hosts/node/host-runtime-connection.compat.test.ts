@@ -23,6 +23,31 @@ const currentPeer = defineContract({
     createWorktree: workspaceWireContract.workspaceRegistry.createWorktree,
   }),
 });
+const connectionOptions = {
+  clock: systemClock,
+  openTimeoutMs: 2000,
+  initializeTimeoutMs: 2000,
+  healthTimeoutMs: 2000,
+  onDisconnect() {},
+  onRequestTimeout() {},
+};
+
+function initializeAs(
+  version: string,
+  appVersion = 'test',
+  capabilities?: { preparedAcpLaunch?: boolean; restrictedWorktrees?: boolean }
+) {
+  return ({ protocolVersion }: { protocolVersion: string }) => {
+    const result = negotiateProtocol(protocolVersion, version);
+    if (!result.compatible) throw new Error('incompatible major');
+    return ok({
+      ...result,
+      protocolVersion: version,
+      server: { appVersion, daemonId: 'test', startedAt: 0, capabilities },
+    });
+  };
+}
+
 const legacyPeer = defineContract({
   initialize: workspaceWireContract.initialize,
   acp: defineContract({
@@ -45,23 +70,10 @@ it('gates guarded queue operations on the negotiated physical channel; Stop stil
   let version = '13.4.0';
   const connection = new HostRuntimeConnection({
     scope,
-    clock: systemClock,
-    openTimeoutMs: 2000,
-    initializeTimeoutMs: 2000,
-    healthTimeoutMs: 2000,
-    onDisconnect() {},
-    onRequestTimeout() {},
+    ...connectionOptions,
     open: async () => {
       const { left, right } = memoryTransportPair();
-      const initialize = ({ protocolVersion }: { protocolVersion: string }) => {
-        const result = negotiateProtocol(protocolVersion, version);
-        if (!result.compatible) throw new Error('incompatible major');
-        return ok({
-          ...result,
-          protocolVersion: version,
-          server: { appVersion: 'test', daemonId: 'test', startedAt: 0 },
-        });
-      };
+      const initialize = initializeAs(version);
       scope.add(
         serve(
           right,
@@ -114,7 +126,7 @@ it('gates guarded queue operations on the negotiated physical channel; Stop stil
   }
 });
 
-it('uses the negotiated startup protocol on reconnect and never releases a launch to an older daemon', async () => {
+it('checks launch support again when reconnecting at the same protocol version', async () => {
   const scope = createScope();
   const contract = defineContract({
     initialize: workspaceWireContract.initialize,
@@ -125,30 +137,21 @@ it('uses the negotiated startup protocol on reconnect and never releases a launc
   });
   const startSession = vi.fn(() => ok({ sessionId: 'session' }));
   const commitLaunch = vi.fn(() => ok({ queued: false }));
-  let version = '13.8.0';
+  let preparedAcpLaunch = true;
   const connection = new HostRuntimeConnection({
     scope,
-    clock: systemClock,
-    openTimeoutMs: 2000,
-    initializeTimeoutMs: 2000,
-    healthTimeoutMs: 2000,
-    onDisconnect() {},
-    onRequestTimeout() {},
+    ...connectionOptions,
     open: async () => {
       const { left, right } = memoryTransportPair();
       scope.add(
         serve(
           right,
           createController(contract, {
-            initialize: ({ protocolVersion }) => {
-              const result = negotiateProtocol(protocolVersion, version);
-              if (!result.compatible) throw new Error('incompatible major');
-              return ok({
-                ...result,
-                protocolVersion: version,
-                server: { appVersion: 'test', daemonId: 'test', startedAt: 0 },
-              });
-            },
+            initialize: initializeAs(
+              '13.8.0',
+              'test',
+              preparedAcpLaunch ? { preparedAcpLaunch } : undefined
+            ),
             acp: { startSession, commitLaunch },
           })
         )
@@ -178,7 +181,7 @@ it('uses the negotiated startup protocol on reconnect and never releases a launc
     await connection.establish(target, scope.signal);
     await connection.client.acp.startSession({ ...input, launch });
     expect(startSession).toHaveBeenLastCalledWith({ ...input, launch }, expect.anything());
-    version = '13.7.0';
+    preparedAcpLaunch = false;
     await connection.establish(target, scope.signal);
     await expect(connection.client.acp.commitLaunch(release)).rejects.toMatchObject({
       delivery: 'not-sent',
@@ -191,9 +194,15 @@ it('uses the negotiated startup protocol on reconnect and never releases a launc
   }
 });
 
-it.each(['13.5.0', '13.6.0', '13.7.0'])(
-  'only sends restricted worktrees to compatible servers (%s)',
-  async (version) => {
+it.each([
+  ['13.5.0', false],
+  ['13.6.0', false],
+  ['13.7.0', false],
+  ['13.8.0', false],
+  ['13.8.0', true],
+] as const)(
+  'checks restricted worktree support on %s with capability %s',
+  async (version, restrictedWorktrees) => {
     const scope = createScope();
     const requests: unknown[] = [];
     const contract = defineContract({
@@ -222,15 +231,11 @@ it.each(['13.5.0', '13.6.0', '13.7.0'])(
           serve(
             right,
             createController(contract, {
-              initialize: ({ protocolVersion }) => {
-                const result = negotiateProtocol(protocolVersion, version);
-                if (!result.compatible) throw new Error('incompatible major');
-                return ok({
-                  ...result,
-                  protocolVersion: version,
-                  server: { appVersion: 'test', daemonId: 'test', startedAt: 0 },
-                });
-              },
+              initialize: initializeAs(
+                version,
+                'test',
+                restrictedWorktrees ? { restrictedWorktrees } : undefined
+              ),
               workspaceRegistry: {
                 createWorktree: () =>
                   err({ type: 'repository-not-found' as const, repositoryId: 'repo' }),
@@ -255,7 +260,7 @@ it.each(['13.5.0', '13.6.0', '13.7.0'])(
         preservePatterns: [],
         untrusted: true,
       };
-      if (version === '13.7.0') {
+      if (restrictedWorktrees) {
         await connection.client.workspaceRegistry.createWorktree(input);
         expect(requests).toEqual([input]);
         return;
@@ -267,7 +272,7 @@ it.each(['13.5.0', '13.6.0', '13.7.0'])(
         }
       );
       expect(requests).toEqual([]);
-      if (version === '13.6.0') {
+      if (version !== '13.5.0') {
         const fork = {
           ...input,
           gitSetup: { fetchBranch: { remote: 'origin', sourceRef: 'refs/pull/42/head' } },
@@ -299,12 +304,7 @@ it('sends the exact legacy rename on earlier channels and restores attribution a
   let version = '13.6.0';
   const connection = new HostRuntimeConnection({
     scope,
-    clock: systemClock,
-    openTimeoutMs: 2000,
-    initializeTimeoutMs: 2000,
-    healthTimeoutMs: 2000,
-    onDisconnect() {},
-    onRequestTimeout() {},
+    ...connectionOptions,
     open: async () => {
       const { left, right } = memoryTransportPair();
       // Inspect the actual call before an old schema could silently strip an unknown key.
@@ -318,19 +318,7 @@ it('sends the exact legacy rename on earlier channels and restores attribution a
         serve(
           right,
           createController(contract, {
-            initialize: ({ protocolVersion }) => {
-              const result = negotiateProtocol(protocolVersion, version);
-              if (!result.compatible) throw new Error('incompatible major');
-              return ok({
-                ...result,
-                protocolVersion: version,
-                server: {
-                  appVersion: version === '13.4.0' ? '0.1.23' : 'test',
-                  daemonId: 'test',
-                  startedAt: 0,
-                },
-              });
-            },
+            initialize: initializeAs(version, version === '13.4.0' ? '0.1.23' : 'test'),
             conversations: {
               rename: ({ conversationId }) =>
                 err({ type: 'conversation-not-found' as const, conversationId, message: 'gone' }),
@@ -358,6 +346,203 @@ it('sends the exact legacy rename on earlier channels and restores attribution a
         ]);
       }
     }
+  } finally {
+    await scope.dispose();
+  }
+});
+
+it('refuses calls that would run team commands on 13.6 and leaves everything else alone', async () => {
+  const scope = createScope();
+  const requests: string[] = [];
+  let version = '13.6.0';
+  let resolved: Record<string, unknown> | null = {};
+  const registry = workspaceWireContract.workspaceRegistry;
+  const contract = defineContract({
+    initialize: workspaceWireContract.initialize,
+    workspaceRegistry: defineContract({
+      getProjectConfig: registry.getProjectConfig,
+      activateWorkspace: registry.activateWorkspace,
+      runScript: registry.runScript,
+      deactivateWorkspace: registry.deactivateWorkspace,
+      deleteWorkspace: registry.deleteWorkspace,
+      deleteWorktree: registry.deleteWorktree,
+    }),
+  });
+  const base = {
+    preservePatterns: { value: ['.env'], from: 'team' },
+    env: { value: {}, from: 'built-in' },
+    autoRunSetup: { value: true, from: 'built-in' },
+    autoRunRun: { value: false, from: 'built-in' },
+  };
+  const notFound = { type: 'workspace-not-found' as const, workspaceId: 'w' };
+  const connection = new HostRuntimeConnection({
+    scope,
+    ...connectionOptions,
+    open: async () => {
+      const { left, right } = memoryTransportPair();
+      scope.add(
+        right.onMessage((message) => {
+          if (message.kind === 'call' && message.path !== 'initialize') {
+            requests.push(message.path.replace('workspaceRegistry.', ''));
+          }
+        })
+      );
+      scope.add(
+        serve(
+          right,
+          createController(contract, {
+            initialize: initializeAs(version),
+            workspaceRegistry: {
+              getProjectConfig: () => {
+                if (resolved === null) throw new Error('config read failed');
+                return ok({
+                  workspaceId: 'w',
+                  repositoryId: 'w',
+                  resolved: { ...base, ...resolved },
+                  personalConfig: {},
+                  sources: {
+                    preservePatterns: [],
+                    prepare: [],
+                    setup: [],
+                    run: [],
+                    teardown: [],
+                    shellSetup: [],
+                  },
+                  legacyDesktopSettingsMigrated: true,
+                } as never);
+              },
+              activateWorkspace: () => err(notFound),
+              runScript: () => err(notFound),
+              deactivateWorkspace: () => ok(undefined),
+              deleteWorkspace: () => ok(undefined),
+              deleteWorktree: () => ok(undefined),
+            },
+          })
+        )
+      );
+      return left;
+    },
+  });
+  const target = { kind: 'ssh', sshConnectionId: 'test', socketPath: '/test' } as const;
+  const client = connection.client.workspaceRegistry;
+  const start = {
+    activateWorkspace: () => client.activateWorkspace({ workspaceId: 'w' }),
+    runScript: () => client.runScript({ workspaceId: 'w', script: 'run', provenance: 'manual' }),
+  };
+  const teardown = {
+    deactivateWorkspace: () => client.deactivateWorkspace({ workspaceId: 'w' }),
+    deleteWorkspace: () => client.deleteWorkspace({ workspaceId: 'w' }),
+    deleteWorktree: () => client.deleteWorktree({ workspaceId: 'w', deleteBranch: false }),
+  };
+  const all = { ...start, ...teardown };
+  const expectRefused = async (calls: Record<string, () => Promise<unknown>>) => {
+    for (const call of Object.values(calls)) {
+      await expect(call()).rejects.toMatchObject({
+        code: 'CONTRACT_MISMATCH',
+        delivery: 'not-sent',
+        message: expect.stringContaining('Update this machine’s workspace server'),
+      });
+      expect(requests.splice(0)).toEqual(['getProjectConfig']);
+    }
+  };
+  const expectSent = async (calls: Record<string, () => Promise<unknown>>) => {
+    for (const [name, call] of Object.entries(calls)) {
+      await call();
+      expect(requests.splice(0)).toEqual(['getProjectConfig', name]);
+    }
+  };
+  try {
+    await connection.establish(target, scope.signal);
+    for (const field of ['prepare', 'setup', 'run', 'teardown', 'shellSetup']) {
+      resolved = { [field]: { value: 'x', from: 'team' } };
+      await expectRefused(start);
+      await (field === 'teardown' ? expectRefused : expectSent)(teardown);
+    }
+    // A personal teardown would still run behind the team shell setup.
+    resolved = {
+      teardown: { value: 'mine', from: 'personal' },
+      shellSetup: { value: 'x', from: 'team' },
+    };
+    await expectRefused(all);
+    // No team commands: personal, host and blank team values all keep working.
+    resolved = {
+      setup: { value: 'mine', from: 'personal' },
+      run: { value: '', from: 'team' },
+      teardown: { value: 'mine', from: 'personal' },
+      shellSetup: { value: 'source host', from: 'host-default' },
+    };
+    await expectSent(all);
+    // A config that cannot be read is not treated as safe.
+    resolved = null;
+    for (const call of Object.values(all)) {
+      await expect(call()).rejects.toThrow();
+      expect(requests.splice(0)).toEqual(['getProjectConfig']);
+    }
+
+    // Early 13.7 builds also lacked the team-command approval gate.
+    version = '13.7.0';
+    resolved = { setup: { value: 'cmd', from: 'team' } };
+    await connection.establish(target, scope.signal);
+    await expectRefused(start);
+    version = '13.8.0';
+    await connection.establish(target, scope.signal);
+    for (const [name, call] of Object.entries(all)) {
+      await call();
+      expect(requests.splice(0)).toEqual([name]);
+    }
+  } finally {
+    await scope.dispose();
+  }
+});
+
+it.each([
+  { version: '13.7.0', sent: { workspaceId: 'w', deleteBranch: false } },
+  { version: '13.8.0', sent: { workspaceId: 'w', deleteBranch: true, branch: 'task/a' } },
+])('asks a $version Host to delete a branch only if it picks the right one', async (peer) => {
+  const scope = createScope();
+  const received = vi.fn();
+  const contract = defineContract({
+    initialize: workspaceWireContract.initialize,
+    workspaceRegistry: defineContract({
+      getProjectConfig: workspaceWireContract.workspaceRegistry.getProjectConfig,
+      deleteWorktree: workspaceWireContract.workspaceRegistry.deleteWorktree,
+    }),
+  });
+  const connection = new HostRuntimeConnection({
+    ...connectionOptions,
+    scope,
+    open: async () => {
+      const { left, right } = memoryTransportPair();
+      scope.add(
+        serve(
+          right,
+          createController(contract, {
+            initialize: initializeAs(peer.version),
+            workspaceRegistry: {
+              getProjectConfig: () =>
+                err({ type: 'workspace-not-found' as const, workspaceId: 'w' }),
+              deleteWorktree: (input) => {
+                received(input);
+                return ok(undefined);
+              },
+            },
+          })
+        )
+      );
+      return left;
+    },
+  });
+  try {
+    await connection.establish(
+      { kind: 'ssh', sshConnectionId: 'test', socketPath: '/test' },
+      scope.signal
+    );
+    await connection.client.workspaceRegistry.deleteWorktree({
+      workspaceId: 'w',
+      deleteBranch: true,
+      branch: 'task/a',
+    });
+    expect(received).toHaveBeenCalledExactlyOnceWith(peer.sent);
   } finally {
     await scope.dispose();
   }

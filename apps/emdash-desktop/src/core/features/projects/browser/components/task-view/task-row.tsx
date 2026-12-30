@@ -17,6 +17,7 @@ import { useOpenModal } from '@core/manifests/browser/modal-api';
 import { cn } from '@core/primitives/styling/browser/cn';
 import { selectCurrentPr } from '@root/src/core/services/pull-requests/api';
 import { PrBadge } from '@root/src/core/services/pull-requests/browser/components/pr-badge';
+import { archiveTasks, restoreTasks } from './task-list-actions';
 import { type ReadyTask, type TaskListViewModel } from './task-list-model';
 
 /**
@@ -37,8 +38,12 @@ export const TaskRow = observer(function TaskRow({
   const openDeleteTask = useOpenModal('deleteTaskModal');
   const taskManager = getTaskManagerStore(task.data.projectId);
 
-  const handleArchive = () => void taskManager?.archiveTask(task.data.id);
-  const handleRestore = () => void taskManager?.restoreTask(task.data.id);
+  const handleArchive = () => {
+    if (taskManager) void archiveTasks(taskManager, [task.data.id]);
+  };
+  const handleRestore = () => {
+    if (taskManager) void restoreTasks(taskManager, [task.data.id]);
+  };
   const handleDelete = () => {
     void openDeleteTask({
       projectId: task.data.projectId,
@@ -62,7 +67,6 @@ export const TaskRow = observer(function TaskRow({
   };
   const isArchived = Boolean(task.data.archivedAt);
   const isSelected = selection.isSelected(id);
-  const canPin = task.state !== 'unregistered';
   const agentAttention = taskAgentStatus(task);
   const currentPr = selectCurrentPr(getTaskPrAssociationStore(task).pullRequests);
   const branchName =
@@ -71,7 +75,7 @@ export const TaskRow = observer(function TaskRow({
   return (
     <TaskContextMenu
       isPinned={task.data.isPinned}
-      canPin={canPin}
+      canPin
       isArchived={isArchived}
       branchName={branchName}
       onPin={() => void task.setPinned(true)}
@@ -113,12 +117,7 @@ export const TaskRow = observer(function TaskRow({
           {currentPr && <PrBadge pr={currentPr} />}
         </div>
         <StackedAgentLogos stats={taskConversationStats(task)} />
-        <div
-          className={cn(
-            'flex min-w-8 shrink-0 items-center justify-end',
-            agentAttention ? 'justify-end' : 'justify-middle'
-          )}
-        >
+        <div className="flex min-w-8 shrink-0 items-center justify-end">
           {agentAttention ? (
             <AgentStatus status={agentAttention} tooltip />
           ) : (

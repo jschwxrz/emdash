@@ -1,10 +1,15 @@
 import type { Lease, Result, Serializable } from '@emdash/shared';
 import { ok, toSerializedError } from '@emdash/shared';
 import { createLifecycleCell, type LifecycleCell, type Scope } from '@emdash/shared/concurrency';
-import { runWithTimeout, type Clock } from '@emdash/shared/scheduling';
+import {
+  runWithTimeout,
+  systemClock,
+  type Clock,
+  type RunWithTimeoutOptions,
+} from '@emdash/shared/scheduling';
 import { acpErr, type AcpSessionStartMode, type QueuedPrompt } from '#runtimes/acp/api';
 import type { AgentTerminalManager } from '#runtimes/acp/node/agent-ports/terminal-manager';
-import type { SessionConfigCatalog } from '#runtimes/acp/node/session/cell';
+import { OPTION_TIMEOUT_MS, type SessionConfigCatalog } from '#runtimes/acp/node/session/cell';
 import {
   closedSessionState,
   emptyRetainedPresentation,
@@ -22,7 +27,7 @@ import { persistedHeldPrompts } from './session-intent-schemas';
 import type { SessionsListProjector } from './sessions-list-projector';
 import type { AcpStartInput } from './types';
 
-const HELD_PROMPTS_WRITE_ATTEMPTS = 3;
+const PROMPTS_WRITE_ATTEMPTS = 3;
 
 export type ConversationHandleState =
   | 'closed'
@@ -97,6 +102,9 @@ export class ConversationHandle {
   // provider connection is gone. Disposing the old cell alone cannot prove that.
   private providerClose: { record: SessionRecord; task: Promise<void>; failed: boolean } | null =
     null;
+  /** Ends option changes the agent has not answered, so none outlives a stop, delete or quit. */
+  private optionCalls = new AbortController();
+  private optionChanges = 0;
   private readonly activation: LifecycleCell<
     void,
     SessionRecord,
@@ -232,7 +240,7 @@ export class ConversationHandle {
 
   private async writeHeldPrompts(requested: string): Promise<void> {
     try {
-      for (let attempt = 0; attempt < HELD_PROMPTS_WRITE_ATTEMPTS; attempt += 1) {
+      for (let attempt = 0; attempt < PROMPTS_WRITE_ATTEMPTS; attempt += 1) {
         const saved = await this.deps.saveIntent(this.heldPromptsSuspendedCause());
         if (saved.success) {
           // A later change may have been what this queued write actually persisted; keep the
@@ -349,8 +357,42 @@ export class ConversationHandle {
     });
   }
 
-  stopActivation(): Promise<Result<void, never>> {
-    return this.activation.stop();
+  /** Limits for one option change sent to the agent. */
+  optionLimits(timeoutMs = OPTION_TIMEOUT_MS): RunWithTimeoutOptions {
+    return { signal: this.optionCalls.signal, clock: this.deps.clock, timeoutMs };
+  }
+
+  get isChangingOption(): boolean {
+    return this.optionChanges > 0;
+  }
+
+  async trackOptionChange<T>(change: () => Promise<T>): Promise<T> {
+    this.optionChanges += 1;
+    try {
+      return await change();
+    } finally {
+      this.optionChanges -= 1;
+    }
+  }
+
+  /**
+   * The activation runs starts, option changes and stops one at a time, so an option change the
+   * agent never answers would hold this stop back forever. A slow one gets the drain time to
+   * finish, then it is ended.
+   */
+  async stopActivation(): Promise<Result<void, never>> {
+    const timer = (this.deps.clock ?? systemClock).schedule(
+      this.deps.activationDrainTimeoutMs,
+      () => this.optionCalls.abort(new Error('The session was stopped before the agent answered.'))
+    );
+    try {
+      return await this.activation.stop();
+    } finally {
+      timer.dispose();
+      if (this.isCurrent() && this.optionCalls.signal.aborted) {
+        this.optionCalls = new AbortController();
+      }
+    }
   }
 
   async interrupt(record: SessionRecord): Promise<void> {
@@ -465,6 +507,7 @@ export class ConversationHandle {
     this.stateValue = 'killed';
     this.materializationAbort?.abort(reason);
     this.materializationAbort = null;
+    this.optionCalls.abort(reason);
     this.recordValue = null;
     this.deps.projection.source.set({ kind: 'closed' });
     this.deps.listProjector.remove(this.conversationId);
@@ -576,6 +619,21 @@ export class ConversationHandle {
     return this.persistSession(record, false, { consumeInitialQueue: true });
   }
 
+  /**
+   * Takes back `commitInitialQueue` for a start that ended before sending anything, so the next
+   * start sends the first prompts. A lost session already returned them to the composer.
+   * Only a stopped start gets here, so the intent is written suspended.
+   */
+  async restoreInitialQueue(record: SessionRecord, unstarted: boolean): Promise<void> {
+    if (!this.isEpochCurrent(record.epoch) || !this.initialQueueConsumed) return;
+    if (record.cell.sessionGone) return;
+    this.initialQueueConsumed = false;
+    this.unstarted = unstarted;
+    for (let attempt = 0; attempt < PROMPTS_WRITE_ATTEMPTS; attempt += 1) {
+      if ((await this.deps.saveIntent('user')).success) return;
+    }
+  }
+
   updateOption(configId: string, value: string | boolean | null): void {
     this.explicitOptions.set(configId, value);
     const options = { ...this.descriptor.options };
@@ -585,11 +643,7 @@ export class ConversationHandle {
       if (this.recordValue?.clearedOptions) delete this.recordValue.clearedOptions[configId];
     }
     this.updateConfigured({ options });
-    this.updateDescriptor({ options }, true);
-  }
-
-  updateProviderSessionId(sessionId: string): void {
-    this.updateDescriptor({ sessionId });
+    this.updateDescriptor({ options });
   }
 
   refreshDescriptor(descriptor: AcpStartInput): void {
@@ -707,6 +761,7 @@ export class ConversationHandle {
     if (this.disposedValue) return;
     await this.flushHeldPrompts();
     this.disposedValue = true;
+    this.optionCalls.abort(new Error('ACP conversation directory disposed'));
     if (this.stateValue !== 'killed') {
       this.epochValue += 1;
       this.materializationAbort?.abort(new Error('ACP conversation directory disposed'));
@@ -746,12 +801,8 @@ export class ConversationHandle {
     }
   }
 
-  private updateDescriptor(patch: Partial<AcpStartInput>, persistEvenUnchanged = false): void {
+  private updateDescriptor(patch: Partial<AcpStartInput>): void {
     if (!this.isCurrent()) return;
-    const changed = Object.entries(patch).some(
-      ([key, value]) => this.descriptor[key as keyof AcpStartInput] !== value
-    );
-    if (!changed && !persistEvenUnchanged) return;
     this.descriptor = { ...this.descriptor, ...patch };
     if (this.everMaterialized) void this.deps.saveIntent();
   }

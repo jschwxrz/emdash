@@ -6,13 +6,13 @@ import type {
   HostDependencySnapshot,
   HostDependencyView,
 } from '@emdash/core/services/host-dependencies/node';
-import type { AgentProviderId } from '@emdash/plugins/agents/types';
 import { getPlugin, listPlugins } from '@core/features/agents/api/node/plugin-registry';
 import type {
   AgentInstallationStatus,
   AgentMetadata,
   AgentPayload,
   Installation,
+  InstallOption,
   SelectedSource,
 } from '@core/primitives/agents/api';
 import type { ProviderOverrideSettings } from '@core/services/settings/node/provider-settings-service';
@@ -28,26 +28,11 @@ function buildMetadata(provider: CLIAgentPluginProvider): AgentMetadata {
     capabilities: {
       acp: capabilities.acp,
       auth: buildAuthDescriptor(provider),
-      hostDependency: {
-        updates: capabilities.hostDependency.updateCommand
-          ? {
-              kind: 'supported' as const,
-              update: {
-                kind: 'cli' as const,
-                args: capabilities.hostDependency.updateCommand.args,
-              },
-            }
-          : { kind: 'none' as const },
-        uninstall: { kind: 'none' as const },
-      },
       models: capabilities.models,
-      effort: capabilities.effort,
       prompt: capabilities.prompt,
       sessions: capabilities.sessions,
       autoApprove: capabilities.autoApprove,
       hooks: capabilities.hooks,
-      mcp: capabilities.mcp,
-      plugins: capabilities.plugins,
       trust: capabilities.trust,
     },
     installDocs: capabilities.hostDependency.installDocs ?? null,
@@ -73,14 +58,13 @@ function buildAuthDescriptor(provider: CLIAgentPluginProvider): AgentAuthDescrip
   };
 }
 
-async function buildOne(
+export async function buildAgentPayload(
   providerSettings: ProviderOverrideSettings,
-  id: AgentProviderId,
+  id: string,
   snapshot?: HostDependencySnapshot,
   connectionId?: string
-): Promise<AgentPayload | null> {
+): Promise<AgentPayload> {
   const provider = getPlugin(id);
-  if (!provider) return null;
 
   const settingsMeta = await providerSettings.getItemWithMeta(id);
   const view = snapshot?.dependencies[id];
@@ -91,24 +75,12 @@ async function buildOne(
     connectionId,
     status: view?.status ?? 'missing',
     version: null,
-    latestVersion: null,
-    updateAvailable: false,
     command: view?.resolved?.path ?? null,
     settings: settingsMeta,
-    installOptions: view?.installOptions ?? [],
+    installOptions: installOptionsFromView(view),
     installations: view ? installationsFromView(view) : [],
     used,
-    usedId: sourceKey(used),
   };
-}
-
-export async function buildAgentPayload(
-  providerSettings: ProviderOverrideSettings,
-  id: string,
-  snapshot?: HostDependencySnapshot,
-  connectionId?: string
-): Promise<AgentPayload | null> {
-  return buildOne(providerSettings, id as AgentProviderId, snapshot, connectionId);
 }
 
 export async function buildAgentPayloads(
@@ -116,12 +88,11 @@ export async function buildAgentPayloads(
   snapshot?: HostDependencySnapshot,
   connectionId?: string
 ): Promise<AgentPayload[]> {
-  const results = await Promise.all(
+  return Promise.all(
     listPlugins().map((provider) =>
-      buildOne(providerSettings, provider.metadata.id as AgentProviderId, snapshot, connectionId)
+      buildAgentPayload(providerSettings, provider.metadata.id, snapshot, connectionId)
     )
   );
-  return results.filter((r): r is AgentPayload => r !== null);
 }
 
 export function buildAgentMetadataList(): AgentMetadata[] {
@@ -139,14 +110,18 @@ export function toAgentInstallationStatus(
     connectionId,
     status: view?.status ?? 'missing',
     version: null,
-    latestVersion: null,
-    updateAvailable: false,
     command: view?.resolved?.path ?? null,
     installations: view ? installationsFromView(view) : [],
     used,
-    usedId: sourceKey(used),
-    installOptions: view?.installOptions ?? [],
+    installOptions: installOptionsFromView(view),
   };
+}
+
+/** Update and uninstall commands stay with the host runtime, which runs them. */
+function installOptionsFromView(view: HostDependencyView | undefined): InstallOption[] {
+  return (view?.installOptions ?? []).map(
+    ({ updateCommand: _updateCommand, uninstallCommand: _uninstallCommand, ...option }) => option
+  );
 }
 
 function installationsFromView(view: HostDependencyView): Installation[] {
@@ -155,12 +130,9 @@ function installationsFromView(view: HostDependencyView): Installation[] {
     realpath: candidate.realpath,
     pathEntry: candidate.path,
     isActive: !view.selection && candidate.isPathDefault,
-    manageable: false,
     provenance: { kind: 'unknown', confidence: 'inferred' },
     status: 'available',
     version: null,
-    latestVersion: null,
-    updateAvailable: false,
   }));
   if (view.selection) {
     const value = view.selection.kind === 'path' ? view.selection.path : view.selection.command;
@@ -169,20 +141,10 @@ function installationsFromView(view: HostDependencyView): Installation[] {
       realpath: view.resolved?.realpath ?? value,
       pathEntry: value,
       isActive: true,
-      manageable: false,
       provenance: { kind: 'manual', confidence: 'confirmed' },
       status: view.status,
       version: null,
-      latestVersion: null,
-      updateAvailable: false,
     });
   }
   return installations;
-}
-
-function sourceKey(source: SelectedSource): string {
-  if (source.kind === 'auto') return 'auto';
-  if (source.kind === 'pinned') return source.realpath;
-  if (source.kind === 'method') return `method:${source.method}`;
-  return source.kind;
 }

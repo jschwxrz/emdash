@@ -8,6 +8,8 @@ import { acpApiContract, type SessionSummary } from '@emdash/core/runtimes/acp/a
 import { createAcpSessionsLiveHost } from '@emdash/core/runtimes/acp/node';
 import { ok } from '@emdash/shared';
 import { defineContract } from '@emdash/wire/rpc';
+import { cell, type Cell } from '@emdash/wire/state';
+import type * as WireState from '@emdash/wire/state';
 import { createTestWire } from '@emdash/wire/testing';
 import type { WireWorkerState } from '@emdash/wire/worker';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -15,11 +17,29 @@ import { AcpAgentStatusBridge } from './agent-status-bridge';
 
 const sessionsContract = defineContract({ sessions: acpApiContract.sessions });
 
+const wireStateMocks = vi.hoisted(() => ({
+  firstLoadList: undefined as Cell<Record<string, SessionSummary>> | undefined,
+}));
+
+vi.mock('@emdash/wire/state', async (importOriginal) => {
+  const actual = await importOriginal<typeof WireState>();
+  return {
+    ...actual,
+    remote: (contract: never, client: unknown, options: never) => {
+      if ((client as { __firstLoadTest?: boolean }).__firstLoadTest) {
+        return (() => ({ states: { list: wireStateMocks.firstLoadList } })) as never;
+      }
+      return actual.remote(contract, client as never, options);
+    },
+  };
+});
+
 const mocks = vi.hoisted(() => ({
   applySignal: vi.fn(async () => {}),
   cacheSignal: vi.fn(async () => {}),
   loadActiveIds: vi.fn(async (_host: HostRef) => [] as string[]),
   resetToIdle: vi.fn(async () => {}),
+  warn: vi.fn(),
 }));
 
 vi.mock('@main/core/agent-status/agent-status-service', () => ({
@@ -29,7 +49,7 @@ vi.mock('@main/core/agent-status/agent-status-service', () => ({
     resetToIdle: mocks.resetToIdle,
   },
 }));
-vi.mock('@main/lib/logger', () => ({ log: { warn: vi.fn() } }));
+vi.mock('@main/lib/logger', () => ({ log: { warn: mocks.warn } }));
 
 describe('AcpAgentStatusBridge', () => {
   beforeEach(() => {
@@ -68,7 +88,7 @@ describe('AcpAgentStatusBridge', () => {
     fixture.bridge.detachHost(remote);
     mocks.applySignal.mockClear();
     remoteRuntime.host.model.states.list.set({ remote: summary('remote', 'ready') });
-    await Promise.resolve();
+    await drain();
     expect(mocks.applySignal).not.toHaveBeenCalled();
     await fixture.dispose();
   });
@@ -134,7 +154,93 @@ describe('AcpAgentStatusBridge', () => {
     expect(fixture.client).toHaveBeenLastCalledWith(LOCAL_HOST_REF);
     await fixture.dispose();
   });
+
+  it('ignores an error snapshot without consuming bootstrap state', async () => {
+    const host = hostRef('remote', 'ssh-1');
+    const runtime = createRuntime({ remote: summary('remote', 'working') });
+    const fixture = createBridge(new Map([[formatHostRef(host), runtime]]));
+    try {
+      await fixture.bridge.attachHost(host);
+      mocks.cacheSignal.mockClear();
+      mocks.applySignal.mockClear();
+      mocks.resetToIdle.mockClear();
+
+      runtime.host.model.states.list.set(
+        {},
+        {
+          status: 'error',
+          error: new Error('worker unavailable'),
+        }
+      );
+      await Promise.resolve();
+
+      expect(mocks.cacheSignal).not.toHaveBeenCalled();
+      expect(mocks.applySignal).not.toHaveBeenCalled();
+      expect(mocks.resetToIdle).not.toHaveBeenCalled();
+
+      runtime.host.model.states.list.set({ remote: summary('remote', 'ready') });
+      await vi.waitFor(() =>
+        expect(mocks.applySignal).toHaveBeenCalledWith(
+          expect.objectContaining({ conversationId: 'remote' })
+        )
+      );
+    } finally {
+      await fixture.dispose();
+    }
+  });
+
+  it('keeps bootstrap semantics when the first snapshot fails', async () => {
+    const host = hostRef('remote', 'ssh-1');
+    const list = cell<Record<string, SessionSummary>>({});
+    list.set({}, { status: 'loading' });
+    wireStateMocks.firstLoadList = list;
+    const runtime = {
+      wire: {
+        client: { sessions: { __firstLoadTest: true } },
+        dispose: async () => {},
+      },
+    };
+    const fixture = createBridge(
+      new Map([[formatHostRef(host), runtime as unknown as ReturnType<typeof createRuntime>]])
+    );
+    try {
+      mocks.loadActiveIds.mockResolvedValue(['remote']);
+      const attach = fixture.bridge.attachHost(host);
+      await Promise.resolve();
+      await Promise.resolve();
+      list.set({}, { status: 'error', error: new Error('worker unavailable before first load') });
+      await vi.waitFor(() =>
+        expect(mocks.warn).toHaveBeenCalledWith(
+          'ACP agent status bridge received an error snapshot',
+          { host: formatHostRef(host) }
+        )
+      );
+      expect(mocks.cacheSignal).not.toHaveBeenCalled();
+      expect(mocks.applySignal).not.toHaveBeenCalled();
+      expect(mocks.resetToIdle).not.toHaveBeenCalled();
+      list.set({ remote: summary('remote', 'working') });
+      await attach;
+      await vi.waitFor(() =>
+        expect(mocks.cacheSignal).toHaveBeenCalledWith(
+          expect.objectContaining({ conversationId: 'remote', type: 'start' })
+        )
+      );
+      await vi.waitFor(() => expect(mocks.loadActiveIds).toHaveBeenCalledWith(host));
+      expect(mocks.resetToIdle).not.toHaveBeenCalledWith({ conversationId: 'remote' });
+      expect(mocks.applySignal).not.toHaveBeenCalled();
+    } finally {
+      wireStateMocks.firstLoadList = undefined;
+      await fixture.dispose();
+    }
+  });
 });
+
+/** Lets every delivery that is already on its way arrive. */
+async function drain(): Promise<void> {
+  for (let turn = 0; turn < 20; turn++) {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+}
 
 function createBridge(runtimes: Map<string, ReturnType<typeof createRuntime>>) {
   let workerStateListener: ((state: WireWorkerState) => void) | undefined;

@@ -1,11 +1,4 @@
-export {
-  EXIT_CODE_MEANINGS,
-  getExitCodeMeaning,
-  normalizeSignal,
-  SIGNAL_BY_NUMBER,
-  type PtySignal,
-} from './exit-signals';
-export { isUnexpectedPtyExit } from './exit-classification';
+export { normalizeSignal, SIGNAL_BY_NUMBER, type PtySignal } from './exit-signals';
 export {
   logLocalPtySpawnWarnings,
   resolveLocalPtySpawn,
@@ -16,11 +9,9 @@ export {
 } from './local-spawn';
 export { PosixPtyTerminator } from './posix-pty-terminator';
 export {
-  collectDescendantPids,
   collectDescendantProcesses,
   collectLocalProcessInfosByPidAsync,
   collectLocalProcessTreeAsync,
-  parsePidPpidPairs,
   parseProcessTable,
   type PidPpidPair,
   type ProcessInfo,
@@ -44,14 +35,14 @@ export {
   makeLegacyTmuxSessionName,
   makeTmuxSessionName,
   TMUX_IDENTITY_OPTION,
+  workspaceLabel,
 } from './tmux-identity';
 export {
   findTmuxSessionNamesByIdentity,
   listTmuxSessionActivity,
-  parseTmuxSessionActivity,
   resolveTmuxSession,
   tmuxIdentityActivityKey,
   type ResolvedTmuxSession,
 } from './tmux';
-export { buildTerminalEnv, XTERM_PTY_DEFAULT_ENV } from './terminal-env';
+export { buildTerminalEnv, withUtf8Locale, XTERM_PTY_DEFAULT_ENV } from './terminal-env';
 export type { PtyDimensions, PtyExitInfo, PtyProcess, PtySpawner, PtySpawnSpec } from './types';

@@ -22,7 +22,7 @@ const sourceMeta = {
 export interface SkillDetailModalProps {
   skill: CatalogSkill;
   onInstall: (skillId: string) => Promise<boolean>;
-  onUninstall: (skillId: string) => Promise<boolean>;
+  onUninstall: (skill: CatalogSkill) => Promise<boolean>;
   onOpenTerminal?: (skillPath: string) => void;
 }
 
@@ -34,7 +34,7 @@ export const SkillDetailModal: React.FC<SkillDetailModalProps> = ({
 }) => {
   const { dismiss } = useModalController('skillDetailModal');
   const [isProcessing, setIsProcessing] = useState(false);
-  const { data: detailedSkill = skill, isFetching: isLoading } = useQuery({
+  const { data: catalogSkill = skill, isFetching: isLoading } = useQuery({
     queryKey: ['skills', 'detail', skill.id],
     queryFn: async () => {
       const client = await getCatalogClient();
@@ -43,7 +43,10 @@ export const SkillDetailModal: React.FC<SkillDetailModalProps> = ({
       throw new Error(result.error.message);
     },
     placeholderData: skill,
+    enabled: !skill.installed,
   });
+  // The catalog entry knows nothing about the installation, so an installed skill is shown as listed.
+  const detailedSkill = skill.installed ? skill : catalogSkill;
 
   useCloseGuard(isProcessing);
 
@@ -60,12 +63,12 @@ export const SkillDetailModal: React.FC<SkillDetailModalProps> = ({
   const handleUninstall = useCallback(async () => {
     setIsProcessing(true);
     try {
-      const success = await onUninstall(detailedSkill.id);
+      const success = await onUninstall(skill);
       if (success) dismiss();
     } finally {
       setIsProcessing(false);
     }
-  }, [detailedSkill.id, dismiss, onUninstall]);
+  }, [skill, dismiss, onUninstall]);
 
   const handleOpen = useCallback(() => {
     if (detailedSkill.localPath && onOpenTerminal) {
@@ -92,7 +95,7 @@ export const SkillDetailModal: React.FC<SkillDetailModalProps> = ({
               {detailedSkill.displayName}
             </Dialog.Title>
             {meta && (
-              <div className="text-muted-foreground mt-0.5 flex items-center gap-1.5 text-xs">
+              <div className="mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
                 <img src={meta.icon} alt="" className="h-4 w-4 rounded-sm" />
                 <span>From {meta.name} skill library</span>
               </div>
@@ -104,8 +107,8 @@ export const SkillDetailModal: React.FC<SkillDetailModalProps> = ({
         {showLoadingContent && <SkillDetailShimmer />}
 
         {!showLoadingContent && detailedSkill.defaultPrompt && (
-          <div className="bg-muted/40 space-y-1 rounded-md pb-2">
-            <p className="text-muted-foreground text-xs font-medium">Example prompt</p>
+          <div className="space-y-1 rounded-md bg-muted/40 pb-2">
+            <p className="text-xs font-medium text-muted-foreground">Example prompt</p>
             <pre className="text-xs wrap-break-word whitespace-pre-wrap text-foreground">
               {detailedSkill.defaultPrompt}
             </pre>
@@ -116,7 +119,7 @@ export const SkillDetailModal: React.FC<SkillDetailModalProps> = ({
           <Markdown
             content={visibleBody}
             variant="compact"
-            className="bg-muted/20 text-muted-foreground rounded-md px-3 py-2 text-xs"
+            className="rounded-md bg-muted/20 px-3 py-2 text-xs text-muted-foreground"
             onOpenLink={openLink}
           />
         )}

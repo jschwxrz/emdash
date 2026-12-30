@@ -29,7 +29,6 @@ export default defineConfig({
     'primitives-sqlite-store-node': 'src/primitives/sqlite-store/node/index.ts',
     'services-exec-api': 'src/services/exec/api/index.ts',
     'services-git-credential-channels-api': 'src/services/git-credential-channels/api/index.ts',
-    'services-shell-env-api': 'src/services/shell-env/api/index.ts',
     'services-shell-env-node': 'src/services/shell-env/node/index.ts',
     'services-pty-api': 'src/services/pty/api/index.ts',
     'services-host-dependencies-api': 'src/services/host-dependencies/api/index.ts',
@@ -77,6 +76,9 @@ export default defineConfig({
     'services-preview-detection-api': 'src/services/preview-detection/api/index.ts',
     'workspace-server': 'src/workspace-server/index.ts',
   },
+  // rolldown 1.1.0 (locked via tsdown 0.22.2) defaults lazyBarrel to on, which can drop entry
+  // barrel re-exports depending on load order. Fixed in rolldown 1.1.1; default off in 1.1.4.
+  inputOptions: { experimental: { lazyBarrel: false } },
   format: ['esm'],
   dts: true,
   deps: {
@@ -89,10 +91,8 @@ export default defineConfig({
       '@emdash/wire',
       '@parcel/watcher',
       'drizzle-kit',
-      'glob',
       'minimatch',
       'node-pty',
-      'react',
       'semver',
       'smol-toml',
       'zod',

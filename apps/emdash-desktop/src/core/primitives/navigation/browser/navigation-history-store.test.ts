@@ -1,3 +1,4 @@
+import fc from 'fast-check';
 import { describe, expect, it, vi } from 'vitest';
 import type { JsonValue } from '@core/primitives/json/api';
 import type { ViewRef } from '@core/primitives/views/api';
@@ -135,18 +136,104 @@ describe('NavigationHistoryStore', () => {
     expect(history.index).toBe(0);
   });
 
-  it('keeps the current survivor selected and clamps when it is pruned', () => {
+  it('moves back to the nearest earlier page when the current page is pruned', () => {
     const history = new NavigationHistoryStore();
-    history.record(entry(homeViewDef()));
-    history.record(entry(projectViewDef({ projectId: 'project-1' })));
-    history.record(entry(settingsViewDef()));
+    const a = entry(homeViewDef(), undefined, 'A');
+    const b = entry(projectViewDef({ projectId: 'project-1' }), undefined, 'B');
+    const c = entry(settingsViewDef(), undefined, 'C');
+    const d = entry(taskViewDef({ projectId: 'project-1', taskId: 'd' }), undefined, 'D');
+    for (const item of [a, b, c, d]) history.record(item);
     history.back(() => true);
 
-    history.prune((candidate) => candidate.ref.viewId === 'home');
-    expect(history.current?.ref.viewId).toBe('project');
+    history.prune((candidate) => candidate.key === 'A' || candidate.key === 'C');
 
-    history.prune((candidate) => candidate.ref.viewId === 'project');
-    expect(history.current?.ref.viewId).toBe('settings');
+    expect(history.entries).toEqual([b, d]);
+    expect(history.current).toBe(b);
+    expect(history.canGoForward).toBe(true);
+  });
+
+  it('keeps the nearest earlier page when a later duplicate is merged', () => {
+    const history = new NavigationHistoryStore();
+    const settings = entry(settingsViewDef(), undefined, 'Settings');
+    const project = entry(projectViewDef({ projectId: 'p2' }), undefined, 'P2');
+    const task = entry(taskViewDef({ projectId: 'p2', taskId: 'task' }), undefined, 'task');
+    const duplicateProject = entry(projectViewDef({ projectId: 'p2' }), undefined, 'P2');
+    history.replace([settings, project, task, duplicateProject], 2);
+
+    history.prune((item) => item.key === 'task');
+
+    expect(history.entries).toEqual([settings, duplicateProject]);
+    expect(history.current).toBe(duplicateProject);
+    expect(history.canGoBack).toBe(true);
+  });
+
+  it('keeps the current page when pruning an earlier duplicate sequence', () => {
+    const history = new NavigationHistoryStore();
+    const firstA = entry(homeViewDef(), undefined, 'A');
+    const x = entry(projectViewDef({ projectId: 'x' }), undefined, 'X');
+    const secondA = entry(homeViewDef(), undefined, 'A');
+    const b = entry(settingsViewDef(), undefined, 'B');
+    const c = entry(taskViewDef({ projectId: 'project-1', taskId: 'c' }), undefined, 'C');
+    for (const item of [firstA, x, secondA, b, c]) history.record(item);
+    history.back(() => true);
+
+    history.prune((item) => item.key === 'X');
+
+    expect(history.current).toBe(b);
+    expect(history.entries).toEqual([secondA, b, c]);
+  });
+
+  it('keeps the later duplicate when pruning between the current page and its duplicate', () => {
+    const history = new NavigationHistoryStore();
+    const x = entry(projectViewDef({ projectId: 'x' }), undefined, 'X');
+    const firstA = entry(homeViewDef(), undefined, 'A');
+    const b = entry(settingsViewDef(), undefined, 'B');
+    const secondA = entry(homeViewDef(), undefined, 'A');
+    history.replace([x, firstA, b, secondA], 1);
+
+    history.prune((item) => item.key === 'B');
+
+    expect(history.entries).toEqual([x, secondA]);
+    expect(history.current).toBe(secondA);
+  });
+
+  it('keeps the current page whenever pruning removes a different page', () => {
+    const page = fc.constantFrom('A', 'B', 'C');
+    // Few pages, each repeated up to three times in a row, so that merging moves the cursor often.
+    const keysWithRepeats = fc
+      .array(fc.tuple(page, fc.integer({ min: 1, max: 3 })), { minLength: 1, maxLength: 10 })
+      .map((runs) => runs.flatMap(([key, count]) => Array<string>(count).fill(key)));
+    fc.assert(
+      fc.property(keysWithRepeats, fc.nat(), page, (keys, rawIndex, removedKey) => {
+        const history = new NavigationHistoryStore();
+        const entries = keys.map((key) => entry(homeViewDef(), undefined, key));
+        const index = rawIndex % entries.length;
+        history.replace(entries, index);
+        const currentKey = history.current!.key;
+
+        history.prune((item) => item.key === removedKey);
+
+        const survivingKeys: string[] = [];
+        for (const key of keys) {
+          if (key === removedKey || survivingKeys.at(-1) === key) continue;
+          survivingKeys.push(key);
+        }
+        expect(history.entries.map((entry) => entry.key)).toEqual(survivingKeys);
+
+        if (currentKey !== removedKey) {
+          expect(history.current?.key).toBe(currentKey);
+          return;
+        }
+
+        const nearestEarlier = keys
+          .slice(0, index)
+          .reverse()
+          .find((key) => key !== removedKey);
+        const nearestLater = keys.slice(index + 1).find((key) => key !== removedKey);
+        expect(history.current?.key).toBe(nearestEarlier ?? nearestLater);
+      }),
+      { numRuns: 500 }
+    );
   });
 
   it('finds the nearest matching entry before the cursor', () => {

@@ -28,12 +28,14 @@ async function reconcileSettingsRuntimeState(
   }
 }
 
-async function updateSetting<K extends AppSettingsKey>(
+/** Re-applies every setting the main process holds a copy of outside the settings service. */
+export async function applySettingsRuntimeState(
   service: AppSettingsService,
-  key: K,
-  value: AppSettings[K]
+  runtime: SettingsRuntimePort
 ): Promise<void> {
-  await service.update(key, value);
+  for (const key of ['theme', 'keyboard', 'browser', 'interface'] as const) {
+    await reconcileSettingsRuntimeState(service, runtime, key);
+  }
 }
 
 async function resetSettingField<K extends AppSettingsKey>(
@@ -50,10 +52,9 @@ export function createAppSettingsWireController(
 ): Controller {
   return createController(appSettingsContract, {
     get: ({ key }) => service.get(key),
-    getAll: () => service.getAll(),
     getWithMeta: ({ key }) => service.getWithMeta(key),
     update: async ({ key, value }) => {
-      await updateSetting(service, key, value);
+      await service.update(key, value);
       await reconcileSettingsRuntimeState(service, runtime, key);
     },
     reset: async ({ key }) => {

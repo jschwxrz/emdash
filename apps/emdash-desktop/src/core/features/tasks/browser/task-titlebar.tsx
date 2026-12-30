@@ -116,6 +116,7 @@ const ActiveTaskTitlebar = observer(function ActiveTaskTitlebar({
 
   const {
     isPublished,
+    upstreamGone,
     aheadCount,
     behindCount,
     fetch,
@@ -232,7 +233,7 @@ const ActiveTaskTitlebar = observer(function ActiveTaskTitlebar({
                           <Button
                             className="w-full"
                             variant="secondary"
-                            disabled={isPushing || aheadCount === 0}
+                            disabled={isPushing || (aheadCount === 0 && !upstreamGone)}
                             size="xs"
                             onClick={() => push()}
                           >
@@ -242,7 +243,7 @@ const ActiveTaskTitlebar = observer(function ActiveTaskTitlebar({
                             ) : (
                               <span className="flex items-center gap-1">
                                 Push
-                                <Badge>{aheadCount}</Badge>
+                                {upstreamGone ? null : <Badge>{aheadCount}</Badge>}
                               </span>
                             )}
                           </Button>
@@ -250,9 +251,11 @@ const ActiveTaskTitlebar = observer(function ActiveTaskTitlebar({
                         <Tooltip.Content>
                           {isPushing
                             ? 'Pushing...'
-                            : aheadCount === 0
-                              ? 'Nothing to push'
-                              : 'Push changes'}
+                            : upstreamGone
+                              ? 'Push to create the missing remote branch'
+                              : aheadCount === 0
+                                ? 'Nothing to push'
+                                : 'Push changes'}
                         </Tooltip.Content>
                       </Tooltip.Root>
                     </>
@@ -299,7 +302,6 @@ const ActiveTaskTitlebar = observer(function ActiveTaskTitlebar({
                 }}
                 projectId={projectId}
                 repositoryUrl={getGitRepositoryStore(projectId)?.canonicalRepositoryUrl ?? ''}
-                projectPath={workspace.path}
                 excludeTaskId={taskId}
               />
             </Popover.Content>
@@ -443,7 +445,7 @@ function LinkedIssueBadge({ issue }: { issue: LinkedIssue }) {
             onClick={() => {
               if (issue.url) void openExternal(issue.url);
             }}
-            className="hover:bg-muted/30 flex items-center gap-1 rounded-md border border-border px-1.5 py-0.5 text-xs text-foreground-muted disabled:cursor-default disabled:opacity-60"
+            className="flex items-center gap-1 rounded-md border border-border px-1.5 py-0.5 text-xs text-foreground-muted hover:bg-muted/30 disabled:cursor-default disabled:opacity-60"
           >
             <ProviderLogo provider={issue.provider} className="h-3 w-3" />
             {displayIdentifier ? (

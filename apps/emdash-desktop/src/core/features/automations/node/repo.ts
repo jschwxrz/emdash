@@ -42,23 +42,20 @@ export async function getAutomation(db: AppDb, id: string): Promise<Automation |
   return row ? mapAutomationRow(row) : null;
 }
 
-export async function automationExists(db: AppDb, id: string): Promise<boolean> {
-  const [row] = await db
-    .select({ id: automations.id })
-    .from(automations)
-    .where(eq(automations.id, id))
-    .limit(1);
-  return row !== undefined;
-}
-
 /** Rows carrying a pending deletion tombstone (`deletedAt`) — durable host-cleanup intent. */
 export async function listTombstonedAutomations(
-  db: AppDb
+  db: AppDb,
+  projectId?: string
 ): Promise<{ id: string; projectId: string | null }[]> {
   return db
     .select({ id: automations.id, projectId: automations.projectId })
     .from(automations)
-    .where(isNotNull(automations.deletedAt));
+    .where(
+      and(
+        isNotNull(automations.deletedAt),
+        projectId === undefined ? undefined : eq(automations.projectId, projectId)
+      )
+    );
 }
 
 export async function projectExists(db: AppDb, projectId: string): Promise<boolean> {
@@ -89,9 +86,11 @@ export async function insertAutomation(db: AppDb, automation: Automation): Promi
   return mapAutomationRow(row);
 }
 
+/** Replaces the row if it still has `expectedRevision`; the new revision may skip ahead of it. */
 export async function replaceAutomation(
   db: AppDb,
-  automation: Automation
+  automation: Automation,
+  expectedRevision = automation.revision - 1
 ): Promise<Automation | null> {
   const [row] = await db
     .update(automations)
@@ -108,7 +107,7 @@ export async function replaceAutomation(
     .where(
       and(
         eq(automations.id, automation.id),
-        eq(automations.revision, automation.revision - 1),
+        eq(automations.revision, expectedRevision),
         isNull(automations.deletedAt)
       )
     )

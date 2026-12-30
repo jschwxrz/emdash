@@ -53,7 +53,11 @@ import {
 import { openModal } from '@core/manifests/browser/modal-api';
 import { projectAvailabilityUi } from '@core/manifests/browser/project-availability-ui';
 import { openExternal } from '@core/primitives/desktop-host/browser/host-client';
-import { issueMentionToken, parseIssueMentionToken } from '@core/primitives/issues/api';
+import {
+  buildIssueMentionHiddenContext,
+  issueMentionToken,
+  parseIssueMentionToken,
+} from '@core/primitives/issues/api';
 import { resolveIssueMentionSource } from '@core/primitives/issues/api/issue-context';
 import { linkedIssueMentionName, type LinkedIssue } from '@core/primitives/linked-issues/api';
 import { log } from '@core/primitives/logging/browser/logger';
@@ -70,7 +74,6 @@ import { AcpModelPicker } from './acp-model-picker';
 import { openSubagentTab } from './acp-subagent-tabs';
 import { useAgentIconLookup } from './agent-icon-src';
 import { appendDraftCommentsContext } from './draft-comments-context';
-import { buildIssueMentionHiddenContext } from './issue-mention-context';
 import { openLinkedConversation } from './open-linked-conversation';
 import { createTranscriptFileCommands } from './transcript-file-commands';
 
@@ -305,9 +308,15 @@ const ComposerForStore = observer(function ComposerForStore({
     fileInputRef.current?.click();
   }, []);
 
+  // The composer reports a dropped image twice in one event: as an image, then with all files.
+  const mentionedFilesRef = useRef(new WeakSet<File>());
+
+  /** Attaches everything that is not a supported image; returns the files it attached. */
   const addFileMentions = useCallback(
-    async (files: File[]) => {
+    async (files: File[]): Promise<File[]> => {
       const regularFiles = files.filter((file) => !shouldUseAcpImageAttachment(file));
+      for (const file of regularFiles) mentionedFilesRef.current.add(file);
+      const attached: File[] = [];
       const refs = await Promise.all(
         regularFiles.map(async (file) => {
           try {
@@ -335,7 +344,9 @@ const ComposerForStore = observer(function ComposerForStore({
           name: ref.name,
           kind: 'file',
         });
+        attached.push(regularFiles[index]!);
       }
+      return attached;
     },
     [store]
   );
@@ -343,9 +354,14 @@ const ComposerForStore = observer(function ComposerForStore({
   const addImageFiles = useCallback(
     async (files: File[]) => {
       const supportedFiles = files.filter((file) => toAcpImageAttachmentMimeType(file) !== null);
-      if (supportedFiles.length < files.length) {
-        const unsupportedNames = files
-          .filter((file) => toAcpImageAttachmentMimeType(file) === null)
+      // Let the rest of a drop event run, so images it attaches as files are known by now.
+      await Promise.resolve();
+      const unsupportedFiles = files.filter(
+        (file) =>
+          toAcpImageAttachmentMimeType(file) === null && !mentionedFilesRef.current.has(file)
+      );
+      if (unsupportedFiles.length > 0) {
+        const unsupportedNames = unsupportedFiles
           .map((file) => file.name || 'unnamed image')
           .join(', ');
         toast.error('Unsupported image format', {
@@ -367,7 +383,21 @@ const ComposerForStore = observer(function ComposerForStore({
       const imagesMissingBrowserMime = files.filter(
         (file) => !file.type.toLowerCase().startsWith('image/') && shouldUseAcpImageAttachment(file)
       );
-      await Promise.all([addImageFiles(imagesMissingBrowserMime), addFileMentions(files)]);
+      const [, attached] = await Promise.all([
+        addImageFiles(imagesMissingBrowserMime),
+        addFileMentions(files),
+      ]);
+      const images = attached.filter((file) => file.type.toLowerCase().startsWith('image/'));
+      if (images.length > 0) {
+        const single = images.length === 1;
+        toast.info(single ? 'Image attached as a file' : 'Images attached as files', {
+          description: `${images.map((file) => file.name).join(', ')} ${
+            single
+              ? 'is not a PNG, JPEG, GIF, or WebP image'
+              : 'are not PNG, JPEG, GIF, or WebP images'
+          }.`,
+        });
+      }
     },
     [addFileMentions, addImageFiles]
   );
@@ -604,7 +634,7 @@ const ComposerForStore = observer(function ComposerForStore({
       {!disabledReason &&
         store.loadError &&
         !(launch?.error && store.loadError.kind === 'generic') && (
-          <div className="border-destructive/30 bg-destructive/5 mx-3 mb-1 flex items-center justify-between gap-2 rounded-md border px-2 py-1 text-xs">
+          <div className="mx-3 mb-1 flex items-center justify-between gap-2 rounded-md border border-destructive/30 bg-destructive/5 px-2 py-1 text-xs">
             <span className="truncate text-foreground-muted">{store.loadError.message}</span>
             <Button
               variant="secondary"

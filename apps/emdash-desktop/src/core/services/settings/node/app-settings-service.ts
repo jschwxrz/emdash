@@ -13,10 +13,6 @@ export class AppSettingsService {
     return this.store.get(key);
   }
 
-  getAll(): Promise<AppSettings> {
-    return this.store.getAll();
-  }
-
   getWithMeta<K extends AppSettingsKey>(key: K) {
     return this.store.getWithMeta(key);
   }
@@ -38,6 +34,12 @@ export class AppSettingsService {
 
   initialize(): Promise<void> {
     return this.store.initialize();
+  }
+
+  /** Call after the `app_settings` rows were replaced without going through this service. */
+  reload(): void {
+    this.store.clearCache();
+    for (const key of this.store.keys()) this.events.emit('app-settings:changed', key);
   }
 
   on(event: 'app-settings:changed', listener: (key: AppSettingsKey) => void): void {

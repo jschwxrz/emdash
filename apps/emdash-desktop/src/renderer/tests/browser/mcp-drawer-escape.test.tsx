@@ -4,6 +4,7 @@ import type { McpServer } from '@emdash/core/primitives/mcp/api';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { userEvent } from 'vitest/browser';
 import { McpDrawer } from '@core/features/mcp/browser/components/McpDrawer';
 import { settingsScope } from '@core/features/settings/contributions/scopes';
 import { COMMAND_CATALOG } from '@core/manifests/shared/command-catalog';
@@ -32,7 +33,8 @@ describe('MCP drawer Escape routing', () => {
 
   async function saveEdit(
     server: McpServer,
-    onSave: (saved: McpServer) => Promise<void>
+    onSave: (saved: McpServer) => Promise<void>,
+    edit?: (sheet: HTMLElement) => Promise<void>
   ): Promise<void> {
     await act(async () => {
       root.render(
@@ -50,6 +52,7 @@ describe('MCP drawer Escape routing', () => {
     });
 
     const sheet = document.querySelector<HTMLElement>('[data-slot="sheet-content"]');
+    if (edit) await act(async () => edit(sheet!));
     const save = [...(sheet?.querySelectorAll<HTMLButtonElement>('button') ?? [])].find((button) =>
       button.textContent?.includes('Save')
     );
@@ -146,6 +149,71 @@ describe('MCP drawer Escape routing', () => {
         timeout: 60_000,
       })
     );
+  });
+
+  it('preserves empty and multiline arguments when the argument field is unchanged', async () => {
+    const onSave = vi.fn(async (_server: McpServer) => undefined);
+    const args = ['server.js', '', 'one\ntwo', '--flag'];
+
+    await saveEdit(
+      { name: 'local', transport: 'stdio', command: 'node', args, providers: ['rovo'] },
+      onSave
+    );
+
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ args }));
+  });
+
+  it('uses the new lines when the argument field is edited', async () => {
+    const onSave = vi.fn(async (_server: McpServer) => undefined);
+
+    await saveEdit(
+      { name: 'local', transport: 'stdio', command: 'node', args: ['old'], providers: ['rovo'] },
+      onSave,
+      (sheet) => userEvent.fill(sheet.querySelector('textarea')!, 'new script.js\n--flag')
+    );
+
+    expect(onSave).toHaveBeenCalledWith(
+      expect.objectContaining({ args: ['new script.js', '--flag'] })
+    );
+  });
+
+  it('keeps explicit empty environment variables and headers when saving an edit', async () => {
+    const onSave = vi.fn(async (_server: McpServer) => undefined);
+    const env = { NO_PROXY: '', LOG_LEVEL: 'info' };
+    const headers = { 'X-Option': '', 'X-Version': '2' };
+
+    await saveEdit(
+      {
+        name: 'docs',
+        transport: 'http',
+        url: 'https://example.com/mcp',
+        env,
+        headers,
+        providers: ['prime-agent'],
+      },
+      onSave
+    );
+
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ env, headers }));
+  });
+
+  it('still omits a cleared value while keeping an existing empty variable', async () => {
+    const onSave = vi.fn(async (_server: McpServer) => undefined);
+
+    await saveEdit(
+      {
+        name: 'local',
+        transport: 'stdio',
+        command: 'node',
+        env: { LOG_LEVEL: 'info', NO_PROXY: '' },
+        providers: ['prime-agent'],
+      },
+      onSave,
+      (sheet) =>
+        userEvent.clear(sheet.querySelector<HTMLInputElement>('input[placeholder="value"]')!)
+    );
+
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ env: { NO_PROXY: '' } }));
   });
 
   it('preserves hidden OAuth settings when saving an HTTP edit', async () => {

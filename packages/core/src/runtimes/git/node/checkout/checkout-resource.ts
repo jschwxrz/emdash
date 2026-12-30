@@ -57,7 +57,6 @@ export type CheckoutResourceOptions = Readonly<{
   watchIgnore: readonly string[];
   onError?: (context: string, error: unknown) => void;
   clock?: Clock;
-  maxFileContentStates?: number;
 }>;
 
 /** One canonical checkout, including commands, live state, ordering, and reconciliation. */
@@ -79,11 +78,7 @@ export class CheckoutResource {
   private readonly onError: (context: string, error: unknown) => void;
   private disposed = false;
 
-  static async create(options: CheckoutResourceOptions): Promise<CheckoutResource> {
-    return new CheckoutResource(options);
-  }
-
-  private constructor(options: CheckoutResourceOptions) {
+  constructor(options: CheckoutResourceOptions) {
     this.identity = options.identity;
     this.commands = options.commands;
     this.repository = options.repository;
@@ -96,7 +91,6 @@ export class CheckoutResource {
     this.fileContents = new GitFileContentRegistry({
       commands: this.commands,
       execute: (run, signal) => this.repository.readContent(signal, run),
-      maxEntries: options.maxFileContentStates,
       onError: this.onError,
     });
     this.worktreeWatch = this.attachWorktreeWatch(options.watcher, options.watchIgnore);
@@ -169,32 +163,44 @@ export class CheckoutResource {
 
   async stage(context: CheckoutMutationContext<'stage'>) {
     const result = await this.execute(() => this.commands.stage(context.input.paths));
-    if (result.success) await this.settleIndexChange(context, context.input.paths);
+    if (result.success) {
+      await this.settleAfterMutation('status', () =>
+        this.settleIndexChange(context, context.input.paths)
+      );
+    }
     return result;
   }
 
   async unstage(context: CheckoutMutationContext<'unstage'>) {
     const result = await this.execute(() => this.commands.unstage(context.input.paths));
-    if (result.success) await this.settleIndexChange(context, context.input.paths);
+    if (result.success) {
+      await this.settleAfterMutation('status', () =>
+        this.settleIndexChange(context, context.input.paths)
+      );
+    }
     return result;
   }
 
   async stageAll(context: CheckoutMutationContext<'stageAll'>) {
     const result = await this.execute(() => this.commands.stageAll());
-    if (result.success) await this.settleIndexChange(context, 'all');
+    if (result.success) {
+      await this.settleAfterMutation('status', () => this.settleIndexChange(context, 'all'));
+    }
     return result;
   }
 
   async unstageAll(context: CheckoutMutationContext<'unstageAll'>) {
     const result = await this.execute(() => this.commands.unstageAll());
-    if (result.success) await this.settleIndexChange(context, 'all');
+    if (result.success) {
+      await this.settleAfterMutation('status', () => this.settleIndexChange(context, 'all'));
+    }
     return result;
   }
 
   async revert(context: CheckoutMutationContext<'revert'>) {
     const result = await this.execute(() => this.commands.revert(context.input.paths));
     this.fileContents.invalidate(context.input.paths, 'index');
-    if (result.success) await this.settleContentChange(context);
+    if (result.success) await this.observeMutationState(context, 'status');
     else this.invalidate('status');
     return result;
   }
@@ -202,7 +208,7 @@ export class CheckoutResource {
   async revertAll(context: CheckoutMutationContext<'revertAll'>) {
     const result = await this.execute(() => this.commands.revertAll());
     this.fileContents.invalidate('all', 'index');
-    if (result.success) await this.settleContentChange(context);
+    if (result.success) await this.observeMutationState(context, 'status');
     else this.invalidate('status');
     return result;
   }
@@ -219,7 +225,7 @@ export class CheckoutResource {
   async push(options: Parameters<GitCheckout['push']>[0], context: GitOperationContext) {
     const result = await this.execute(() => this.commands.push(options, context));
     if (result.success) {
-      await this.refresh('head');
+      await this.settleAfterMutation('head', () => this.refresh('head'));
       this.repository.invalidate('refs');
     }
     return result;
@@ -228,7 +234,7 @@ export class CheckoutResource {
   async publish(remote: string, context: GitOperationContext) {
     const result = await this.execute(() => this.commands.publish(remote, context));
     if (result.success) {
-      await this.refresh('head');
+      await this.settleAfterMutation('head', () => this.refresh('head'));
       this.repository.invalidate('refs');
     }
     return result;
@@ -279,10 +285,16 @@ export class CheckoutResource {
     this.fileContents.invalidate(paths, 'index');
   }
 
-  private settleContentChange(
-    context: CheckoutMutationContext<'revert' | 'revertAll'>
+  private async settleAfterMutation(
+    name: CheckoutStateName,
+    settle: () => Promise<void | Revision>
   ): Promise<void> {
-    return this.observeMutationState(context, 'status');
+    try {
+      await settle();
+    } catch (error) {
+      this.onError(`observe ${name} after mutation in ${this.identity.checkoutRoot}`, error);
+      this.invalidate(name);
+    }
   }
 
   private async settleHistoryChange(context: CheckoutMutationContext<'commit'>): Promise<void> {
@@ -328,14 +340,10 @@ export class CheckoutResource {
 
   private attachWorktreeWatch(watcher: IWatchService, ignore: readonly string[]): WatchHandle {
     const context = `watch ${this.identity.checkoutRoot}`;
-    const handle = watcher.watch(
-      this.identity.checkoutRoot,
-      (events) => this.onWorktreeEvents(events),
-      {
-        ignore: [...ignore],
-        onResync: () => this.onWorktreeResync(),
-      }
-    );
+    const handle = watcher.watch(this.identity.checkoutRoot, () => this.invalidate('status'), {
+      ignore: [...ignore],
+      onResync: () => this.onWorktreeResync(),
+    });
     void handle.ready().then(
       (attached) => {
         if (this.disposed) return;
@@ -382,10 +390,6 @@ export class CheckoutResource {
       }
     );
     return handle;
-  }
-
-  private onWorktreeEvents(_events: { path: string }[]): void {
-    this.invalidate('status');
   }
 
   private onWorktreeResync(): void {

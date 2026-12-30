@@ -24,15 +24,13 @@ import type { AcpSetOptionResult, ExpectedIdle } from '#runtimes/acp/api/schemas
 import type { AcpRuntime } from '#runtimes/acp/node/runtime/runtime';
 import { isAcpWakeFailure, type AcpWakeFailure } from '#runtimes/acp/node/runtime/session-manager';
 
-export type SessionDescriptorInput = AcpStartInputWire;
-
 export function createAcpProcedures(runtime: AcpRuntime) {
   return {
-    attach(input: SessionDescriptorInput): ReturnType<AcpRuntime['attachSession']> {
+    attach(input: AcpStartInputWire): ReturnType<AcpRuntime['attachSession']> {
       return runtime.attachSession(input);
     },
     startSession(
-      input: SessionDescriptorInput & { mode: AcpSessionStartMode; launch?: InitialLaunch },
+      input: AcpStartInputWire & { mode: AcpSessionStartMode; launch?: InitialLaunch },
       meta?: CallMeta
     ): ReturnType<AcpRuntime['startSession']> {
       const { mode, launch, ...descriptor } = input;
@@ -133,8 +131,6 @@ export function createAcpProcedures(runtime: AcpRuntime) {
     },
   };
 }
-
-export type AcpProcedures = ReturnType<typeof createAcpProcedures>;
 
 function wakeFailureCause(failure: AcpWakeFailure): SerializedError {
   if ('cause' in failure.error && failure.error.cause) return failure.error.cause;

@@ -1,5 +1,6 @@
 import type { HostRef } from '@emdash/core/primitives/host/api';
-import { CardGridSection } from '@emdash/ui/react/components';
+import { CardGridSection, EmptyState } from '@emdash/ui/react/components';
+import { Button } from '@emdash/ui/react/primitives';
 import { Loader2 } from 'lucide-react';
 import React from 'react';
 import { McpCard } from '@core/features/mcp/browser/components/McpCard';
@@ -31,7 +32,7 @@ export const McpServersList: React.FC<McpServersListProps> = ({
       description: `This will remove "${serverName}" from all agents. This action cannot be undone.`,
       confirmLabel: 'Remove',
     }).then((outcome) => {
-      if (outcome.success) void mcp.removeServer(serverName);
+      if (outcome.success) mcp.removeServer(serverName);
     });
   };
 
@@ -58,8 +59,25 @@ export const McpServersList: React.FC<McpServersListProps> = ({
   if (mcp.isLoading) {
     return (
       <div className="flex min-h-64 items-center justify-center text-foreground">
-        <Loader2 className="text-muted-foreground h-6 w-6 animate-spin" />
+        <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
       </div>
+    );
+  }
+
+  // Without the installed list, servers the user already has would be offered as new ones.
+  if (mcp.installedError !== undefined) {
+    return (
+      <EmptyState
+        bare
+        className="min-h-64"
+        label="Could not load MCP servers."
+        description={mcp.installedError instanceof Error ? mcp.installedError.message : undefined}
+        action={
+          <Button variant="secondary" size="sm" onClick={mcp.reloadInstalled}>
+            Retry
+          </Button>
+        }
+      />
     );
   }
 
@@ -106,7 +124,7 @@ export const McpServersList: React.FC<McpServersListProps> = ({
 
         {filteredInstalled.length === 0 && filteredCatalog.length === 0 && (
           <div className="py-12 text-center">
-            <p className="text-muted-foreground text-sm">
+            <p className="text-sm text-muted-foreground">
               {search ? 'No servers match your search.' : 'No servers available.'}
             </p>
           </div>

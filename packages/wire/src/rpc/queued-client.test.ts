@@ -1,3 +1,4 @@
+import { deferred } from '@emdash/shared/testing';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { z } from 'zod';
 import type { ContractClient } from '../api/client';
@@ -19,22 +20,6 @@ const contract = defineContract({
   state: liveModel({ key: keySchema, states: { state: liveState({ data: stateSchema }) } }),
   output: liveLog({ key: keySchema }),
 });
-
-type Deferred<T> = {
-  promise: Promise<T>;
-  resolve(value: T): void;
-  reject(error: unknown): void;
-};
-
-function deferred<T>(): Deferred<T> {
-  let resolve!: (value: T) => void;
-  let reject!: (error: unknown) => void;
-  const promise = new Promise<T>((promiseResolve, promiseReject) => {
-    resolve = promiseResolve;
-    reject = promiseReject;
-  });
-  return { promise, resolve, reject };
-}
 
 function createReadyWire() {
   const model = new LiveStateSource({ count: 0 });
@@ -79,6 +64,18 @@ describe('queuedClient', () => {
 
     await expect(pendingIncrement).resolves.toEqual({ count: 1 });
     await expect(pendingEcho).resolves.toBe('hello');
+  });
+
+  it('queued call honours abort before ready', async () => {
+    const ready = deferred<ContractClient<typeof contract>>();
+    const queued = queuedClient(contract, () => ready.promise);
+    const controller = new AbortController();
+
+    const pending = queued.increment({ id: 'task' }, { signal: controller.signal });
+    controller.abort();
+
+    await expect(pending).rejects.toMatchObject({ code: 'CANCELLED' });
+    ready.resolve(createReadyWire().client);
   });
 
   it('rejects queued and future calls with the readiness failure', async () => {

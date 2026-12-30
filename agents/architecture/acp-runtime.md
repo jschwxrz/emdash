@@ -140,10 +140,16 @@ prompt id follows the existing queue and synthesized user transcript message so 
 can be reconciled without matching text. Wire marks failures known to occur before posting as
 "not-sent", including held-call overflow and cancellation or disposal before posting. This evidence
 survives gateway forwarding, allowing the desktop to report rejection and restore the draft.
-Failures without that evidence remain uncertain and do not restore or resubmit the prompt.
-This is not a durable outbox:
-provider-replayed history may lack the correlation id after a worker restart, leaving delivery
-explicitly uncertain. No receipt journal or new persistence authority is introduced.
+Failures without that evidence remain uncertain, and the desktop never resubmits the prompt. It
+keeps the text in the saved draft, unseen in the composer, and reattaches. Once history has loaded
+and a fresh read of the session state after it shows the prompt in neither the queue, the returned
+prompts nor the transcript, the text goes back into the composer. History that is unavailable proves
+nothing, so the prompt then stays uncertain. Provider-replayed history may
+lack the correlation id after a worker restart; there, one more user message with the same text
+than before the send counts as delivery.
+This is not a durable outbox, and it fails toward showing text twice rather than losing it: a prompt
+the host still has not accepted at that last read, or one uncertain when the chat closes, is back in
+the composer even if it was delivered. No receipt journal or new persistence authority is introduced.
 The changed acknowledgement semantics require protocol major 8. Older clients or servers must
 upgrade through the existing protocol-incompatibility flow; there is no legacy sending fallback.
 
@@ -396,6 +402,11 @@ trusted fresh descriptor and publishes the retained presentation. Terminating an
 deletes its intent without starting a provider. Legacy or over-broad intents are parsed through a
 restricted migration and rewritten in the safe schema.
 
+A conversation can be deleted or opened while reconcile runs, so the intents it read may be out of
+date. It neither indexes nor rewrites a conversation deleted or opened since the read. A delete waits
+for a rewrite already in progress before it removes the intent, and cancels an `attach` or
+`startSession` that is still waiting for reconcile.
+
 `startSession` and `sendPrompt` materialize a suspended activation.
 Mode, model, and effort changes update desired state and persist without waking when suspended or
 materializing; the latest revision is applied after load and before the first queued prompt. Other
@@ -440,11 +451,17 @@ new connection. Cancellation still starts promptly before waiting for closure an
 
 Materialization is server-side and coalesced by the handle's lifecycle cell. A prompt submitted
 while materializing joins that activation and dispatches once after the latest desired configuration
-has been applied. Active mode and config changes use shorter leases. Eviction, termination, and runtime
-disposal abort pending materialization and interrupt the cell and provider session before waiting
-for leases, then continue after a bounded drain timeout if a provider does not settle. Process-close
-callbacks carry a connection generation so a stale process cannot suspend sessions on its
-replacement.
+has been applied. Eviction, termination, and runtime disposal abort pending materialization and
+interrupt the cell and provider session before waiting for leases, then continue after a bounded
+drain timeout if a provider does not settle. Process-close callbacks carry a connection generation
+so a stale process cannot suspend sessions on its replacement.
+
+An active option change runs in the lifecycle cell's queue, so later prompts wait for it, and so does
+teardown. The agent may never answer one, so every `session/set_config_option` call has a time limit:
+a requested change and the options reapplied after it share one that ends before Wire callers give up.
+Stop and eviction give an unanswered call the drain timeout and then end it; delete and disposal end
+it at once. An ended or timed-out change fails with `set_config_failed` and is not saved. If the agent
+answers a timed-out change later, the live session shows the configuration it reports.
 
 Provider close acknowledgement is part of teardown. The conversation handle retains a close barrier
 across a bounded timeout; subsequent activation attempts must wait for that same close, retry a
@@ -504,9 +521,8 @@ owned by the runtime composition root.
 
 Desktop relies on Electron's `child_process.fork` behavior, which runs children
 with `ELECTRON_RUN_AS_NODE`. The packaged app must keep the `RunAsNode` fuse
-enabled while this fork model is used. If the app later disables that fuse for
-macOS hardening, the wire package exposes the Electron
-`utilityProcessSpawner()` seam for utility-process generations.
+enabled while this fork model is used. The wire package has no utility-process
+spawner, so disabling that fuse (for example for macOS hardening) needs one first.
 
 ACP terminal callbacks execute as client-hosted sibling processes rather than operating-system
 children of the provider process. Their environment therefore starts from the provider process's

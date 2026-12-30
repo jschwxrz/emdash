@@ -8,6 +8,7 @@ import {
   type TimerHandle,
 } from '@emdash/shared/scheduling';
 import { cell, peek, type Cell, type Readable } from '@emdash/wire/state';
+import type { ExclusionMatcher } from '#primitives/exclusion-policy/api';
 import {
   ROOT_RELATIVE_PATH,
   type HostAbsolutePath,
@@ -16,10 +17,10 @@ import {
 import type { PathSearchError } from '#runtimes/file-search/api';
 import type { IWatchService, WatchEvent } from '#services/fs-watch/api';
 import { toExpectedRootOrIndexError } from '../../error-mapping';
-import type { FileSearchExclusions } from '../../exclusions';
 import { hostAbsolutePathFromNative } from '../../native-paths';
 import type { StoredFileSearchRoot } from '../../root/registered-root';
 import { affectedSubtrees } from './affected-subtrees';
+import { respellLetterCase } from './letter-case';
 import type {
   PathIndexBuild,
   PathIndexEntry,
@@ -42,7 +43,7 @@ type RootIndexOptions = Readonly<{
   store: PathIndexStore;
   watcher: IWatchService;
   scanner: PathScanner;
-  exclusions: FileSearchExclusions;
+  exclusions: ExclusionMatcher;
   scope: Scope;
   runScan: RunLimited;
   runWatchStart: RunLimited;
@@ -116,12 +117,8 @@ export class RootIndex {
     return this.currentStatus;
   }
 
-  get exclusions(): FileSearchExclusions {
+  get exclusions(): ExclusionMatcher {
     return this.options.exclusions;
-  }
-
-  get watcherHealth(): WatchSupervisorHealth {
-    return this.supervisor.health;
   }
 
   get watcherHealthChanges(): Readable<WatchSupervisorHealth> {
@@ -235,13 +232,13 @@ export class RootIndex {
 
   private enqueueEvents(events: WatchEvent[]): void {
     if (this.scope.state !== 'open' || events.length === 0) return;
+    const status = peek(this.currentStatus);
+    if (status.kind === 'failed') {
+      this.requestReconcile();
+      return;
+    }
     if (events.every((event) => event.kind === 'update')) {
-      const status = peek(this.currentStatus);
       if (status.kind === 'ready') return;
-      if (status.kind === 'failed') {
-        this.requestReconcile();
-        return;
-      }
     }
 
     const previous = this.eventQueue;
@@ -254,8 +251,9 @@ export class RootIndex {
       }
 
       const patches: PathIndexPatch[] = [];
+      const patched = new Set<PortableRelativePath>();
       for (const relativePath of paths) {
-        patches.push(await this.patchForPath(relativePath, signal));
+        patches.push(...(await this.patchesForPath(relativePath, patched, signal)));
       }
       if (patches.length === 0 || this.awaitsFirstGeneration()) return;
 
@@ -271,26 +269,63 @@ export class RootIndex {
     });
   }
 
-  private async patchForPath(
+  /**
+   * `patched` holds the stored spellings this batch already covers. A host that ignores letter
+   * case reports a rename from `Foo` to `foo` under both names, and both find the same subtree.
+   */
+  private async patchesForPath(
     relativePath: PortableRelativePath,
+    patched: Set<PortableRelativePath>,
     signal: AbortSignal
-  ): Promise<PathIndexPatch> {
+  ): Promise<PathIndexPatch[]> {
     const entries: PathIndexEntry[] = [];
     await this.options.runScan(signal, async () => {
-      for await (const entry of this.options.scanner.scan(
-        this.options.root.rootPath,
-        relativePath,
-        { signal, exclusions: this.options.exclusions }
-      )) {
+      for await (const entry of this.scan(relativePath, signal)) {
         entries.push(entry);
+        // The scanned path comes first, so a subtree already covered is not walked again.
+        if (patched.has(entries[0].path)) break;
       }
     });
+    if (entries.length === 0) return [{ kind: 'delete-subtree', path: relativePath }];
 
-    if (entries.length === 1 && entries[0].path === relativePath && entries[0].kind === 'file') {
-      return { kind: 'upsert', entry: entries[0] };
+    const stored = entries[0].path;
+    const patches: PathIndexPatch[] = [];
+    if (stored !== relativePath) patches.push({ kind: 'delete-subtree', path: relativePath });
+    if (patched.has(stored)) return patches;
+    patched.add(stored);
+
+    if (await this.ignoresLetterCase(stored, signal)) {
+      patches.push({ kind: 'delete-case-variants', path: stored });
     }
-    if (entries.length === 0) return { kind: 'delete-subtree', path: relativePath };
-    return { kind: 'replace-subtree', path: relativePath, entries };
+    patches.push(
+      entries.length === 1 && entries[0].kind === 'file'
+        ? { kind: 'upsert', entry: entries[0] }
+        : { kind: 'replace-subtree', path: stored, entries }
+    );
+    return patches;
+  }
+
+  /**
+   * Whether the directory holding `stored` ignores letter case, which makes every other spelling
+   * of `stored` in the index stale. Only such a directory finds `stored` under a second spelling.
+   */
+  private async ignoresLetterCase(
+    stored: PortableRelativePath,
+    signal: AbortSignal
+  ): Promise<boolean> {
+    const respelled = respellLetterCase(stored);
+    if (respelled === null) return false;
+    return this.options.runScan(signal, async () => {
+      for await (const entry of this.scan(respelled, signal)) return entry.path === stored;
+      return false;
+    });
+  }
+
+  private scan(relativePath: PortableRelativePath, signal: AbortSignal) {
+    return this.options.scanner.scan(this.options.root.rootPath, relativePath, {
+      signal,
+      exclusions: this.options.exclusions,
+    });
   }
 
   /** Before any build has published, the coming full scan sees what an event reports. */

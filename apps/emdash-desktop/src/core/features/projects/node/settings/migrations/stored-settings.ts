@@ -1,11 +1,12 @@
 import { isDeepEqual } from '@emdash/shared';
+import { log } from '@emdash/shared/logger';
 import {
   resolveEffectiveSettings,
   type RepoFacts,
   type StoredBaseProjectSettings,
   type StoredDefaultBranch,
 } from '@core/primitives/project-settings/api';
-import { compactUndefined } from '../project-settings-json';
+import { compactUndefined, readJson } from '../project-settings-json';
 import {
   legacyBaseProjectSettingsSchema,
   legacyLifecycleSettingsFromStored,
@@ -13,31 +14,38 @@ import {
   type LegacyBaseProjectSettings,
 } from './legacy-stored-project-settings';
 
-export type StoredSettingsMigrationResult = {
-  next: StoredBaseProjectSettings;
-  changed: boolean;
-};
-
-/** Canonical tolerant-version reader shared by execution, settings pages and account usage. */
+/**
+ * Canonical tolerant-version reader shared by execution, settings pages and account usage.
+ * An unreadable row reads as empty settings.
+ */
 export function readStoredProjectSettings(
   json: string,
   repoFacts: RepoFacts | null = null
 ): StoredBaseProjectSettings {
   return migrateStoredBaseProjectSettings(
-    legacyBaseProjectSettingsSchema.parse(JSON.parse(json)),
+    readJson(json, legacyBaseProjectSettingsSchema, 'base project settings'),
     repoFacts
-  ).next;
+  );
+}
+
+/** Whether a stored row parses. Only an explicit save may replace a row that does not. */
+export function isStoredProjectSettingsReadable(json: string): boolean {
+  try {
+    return legacyBaseProjectSettingsSchema.safeParse(JSON.parse(json)).success;
+  } catch {
+    return false;
+  }
 }
 
 /**
  * Normalizes a historical DB JSON row into the current stored model. Pure: callers
- * may persist `next` when `changed`, or use it as a tolerant lazy reader.
+ * may persist the result, or use it as a tolerant lazy reader.
  */
 export function migrateStoredBaseProjectSettings(
   raw: LegacyBaseProjectSettings,
   repoFacts: RepoFacts | null,
   options: { tmuxDefault?: boolean } = {}
-): StoredSettingsMigrationResult {
+): StoredBaseProjectSettings {
   const {
     remote: legacyRemote,
     worktreeDirectory: legacyWorktreeDirectory,
@@ -78,10 +86,7 @@ export function migrateStoredBaseProjectSettings(
     next.tmuxDefaultMigrated = true;
   }
 
-  return {
-    next,
-    changed: !isDeepEqual(compactUndefined({ ...raw }), compactUndefined({ ...next })),
-  };
+  return next;
 }
 
 function migrateDefaultBranch(
@@ -135,10 +140,18 @@ function demoteIfMatchesInference(next: StoredBaseProjectSettings, repoFacts: Re
 
 /** Keep pending lifecycle migration sources until their explicit finalizer succeeds. */
 export function serializeStoredProjectSettings(
+  projectId: string,
   stored: StoredBaseProjectSettings,
   previousJson: string
 ): string {
-  const legacy = legacyBaseProjectSettingsSchema.parse(JSON.parse(previousJson));
+  if (!isStoredProjectSettingsReadable(previousJson)) {
+    // Never the content: it can hold secrets.
+    log.error('Replacing an unreadable project settings row', {
+      projectId,
+      length: previousJson.length,
+    });
+  }
+  const legacy = readJson(previousJson, legacyBaseProjectSettingsSchema, 'base project settings');
   return JSON.stringify(
     compactUndefined(
       withLegacyLifecycleSettings(stored, legacyLifecycleSettingsFromStored(legacy, {}))

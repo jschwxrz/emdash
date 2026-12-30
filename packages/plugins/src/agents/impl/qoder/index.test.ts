@@ -1,10 +1,10 @@
-import type { PluginFs } from '@emdash/core/services/agent-plugins/api/plugins';
 import {
   buildNestedEntry,
   makeStdinHookCommand,
 } from '@emdash/core/services/agent-plugins/api/plugins/helpers';
 import { describe, expect, it } from 'vitest';
 import { withDecodedHookScripts } from '../../testing/decode-hook-text';
+import { createMemoryFs } from '../../testing/memory-fs';
 import { QODER_SETTINGS_PATH } from './hooks';
 import { provider } from './index';
 
@@ -17,20 +17,6 @@ const baseContext = {
   isResuming: false,
   model: '',
 };
-
-function createMemoryFs(files = new Map<string, string>()): PluginFs {
-  return {
-    read: async (path) => files.get(path) ?? null,
-    write: async (path, content) => {
-      files.set(path, content);
-    },
-    delete: async (path) => {
-      files.delete(path);
-    },
-    exists: async (path) => files.has(path),
-    list: async () => [],
-  };
-}
 
 describe('qoder provider', () => {
   it('continues the latest session before Qoder reports its session id', () => {
@@ -60,14 +46,6 @@ describe('qoder provider', () => {
     });
   });
 
-  it('declares global config hooks', () => {
-    expect(provider.capabilities.hooks).toEqual({
-      kind: 'config',
-      scope: 'global',
-      supportedEvents: ['notification', 'stop', 'session', 'start', 'tool-use', 'tool-use-failure'],
-    });
-  });
-
   it('installs Qoder lifecycle hooks in global settings', async () => {
     const files = new Map<string, string>();
     const fs = createMemoryFs(files);
@@ -87,7 +65,11 @@ describe('qoder provider', () => {
     expect(settings.hooks.Notification).toEqual([
       buildNestedEntry(makeStdinHookCommand('notification')),
     ]);
+    expect(settings.hooks.PostToolUseFailure).toEqual([
+      buildNestedEntry(makeStdinHookCommand('start')),
+    ]);
     expect(settings.hooks.Stop).toEqual([buildNestedEntry(makeStdinHookCommand('stop'))]);
+    expect(settings.hooks.StopFailure).toEqual([buildNestedEntry(makeStdinHookCommand('error'))]);
 
     const hooksJson = withDecodedHookScripts(JSON.stringify(settings.hooks));
     expect(hooksJson).toContain('EMDASH_HOOK_NONCE');

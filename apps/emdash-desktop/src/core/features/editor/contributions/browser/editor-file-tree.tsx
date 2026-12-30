@@ -271,21 +271,24 @@ export const EditorFileTree = observer(function EditorFileTree() {
   const selectionTargetNode = selectionAnchorPath ? nodeByPath.get(selectionAnchorPath) : undefined;
   const creationTargetPath = creationTargetForNode(selectionTargetNode, workspace.path);
 
+  // The request may arrive before the input mounts, so both the ref and the effect serve it.
+  const focusRequestedSearch = useCallback(() => {
+    const input = searchInputRef.current;
+    if (!input || editorView.fileSearchFocusRequest === 0) return;
+    input.focus();
+    input.select();
+    editorView.consumeFileSearchFocusRequest();
+  }, [editorView]);
+
   const setSearchInputRef = useCallback(
     (input: HTMLInputElement | null) => {
       searchInputRef.current = input;
-      if (!input || focusRequest === 0) return;
-      input.focus();
-      input.select();
+      focusRequestedSearch();
     },
-    [focusRequest]
+    [focusRequestedSearch]
   );
 
-  React.useEffect(() => {
-    if (focusRequest === 0) return;
-    searchInputRef.current?.focus();
-    searchInputRef.current?.select();
-  }, [focusRequest]);
+  React.useEffect(focusRequestedSearch, [focusRequest, focusRequestedSearch]);
 
   React.useEffect(() => {
     files?.setExclusions(filesSettings?.treeExclude);
@@ -370,12 +373,6 @@ export const EditorFileTree = observer(function EditorFileTree() {
     },
     [files]
   );
-  const expandAll = () => {
-    const directoryPaths = [...nodeByPath.values()]
-      .filter(isExpandableFileTreeNode)
-      .map((node) => node.path);
-    editorView.expandPaths(directoryPaths);
-  };
 
   const refresh = async () => {
     if (!files || isRefreshing) return;
@@ -446,26 +443,6 @@ export const EditorFileTree = observer(function EditorFileTree() {
     toast(moved === 1 ? 'Item moved' : `${moved} items moved`);
   };
 
-  const closeDeletedFileTabs = (nodes: readonly FileTreeNode[]) => {
-    for (const { pane } of taskView.paneLayout.groups) {
-      for (const tab of pane.resolvedTabs) {
-        if (tab.kind !== 'file') continue;
-        const resource = tab.resource as FileTabResource;
-        if (
-          nodes.some((node) =>
-            isPathWithin(
-              resource.path,
-              node.path,
-              node.type === 'directory' || isExpandableFileTreeNode(node)
-            )
-          )
-        ) {
-          void pane.closeTab(tab.tabId);
-        }
-      }
-    }
-  };
-
   const confirmDelete = (nodes: readonly FileTreeNode[]) => {
     void (async () => {
       if (!files) return;
@@ -499,8 +476,12 @@ export const EditorFileTree = observer(function EditorFileTree() {
           toast.error('Delete failed', { description: resultErrorMessage(result.error) });
           return;
         }
+        // Per item, so the ones already deleted are cleaned up when a later one fails.
+        await editorView.discardDeleted({
+          ref: hostFileRefFromNativePath(node.path, workspace.sshConnectionId),
+          includeDescendants: node.type === 'directory' || isExpandableFileTreeNode(node),
+        });
       }
-      closeDeletedFileTabs(targets);
       setSelectedPaths(new Set());
       setSelectionAnchorPath(null);
       toast(
@@ -790,10 +771,8 @@ export const EditorFileTree = observer(function EditorFileTree() {
   );
 
   const headerContext: FileTreeHeaderContext = {
-    targetPath: creationTargetPath,
     startDraft,
     collapseAll,
-    expandAll,
   };
 
   const content =
@@ -848,9 +827,6 @@ export const EditorFileTree = observer(function EditorFileTree() {
           }
           return items;
         }}
-        renderHeader={() => null}
-        onCollapseAll={collapseAll}
-        onExpandAll={(paths) => editorView.expandPaths([...paths])}
         // Opening a folder subscribes to its listing; collapsing it releases it.
         onToggleExpand={(node, expanded) => {
           if (expanded) editorView.expandPath(node.path);
@@ -1036,7 +1012,7 @@ function HeaderAction({
       type="button"
       aria-label={label}
       title={label}
-      className="text-muted-foreground flex size-7 shrink-0 items-center justify-center rounded-md hover:bg-background-1 hover:text-foreground"
+      className="flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-background-1 hover:text-foreground"
       disabled={disabled}
       onClick={onClick}
     >
@@ -1137,12 +1113,9 @@ function toFileTreeNode(node: RenderableFileNode): FileTreeNode {
     name: node.name,
     parentId: node.parentId,
     parentPath: node.parentPath,
-    depth: node.depth,
     type: node.type,
-    symlink: Boolean(node.symlink),
     symlinkTargetKind: node.symlink?.targetType,
     isHidden: node.isHidden,
-    extension: node.extension,
   };
 }
 
@@ -1208,12 +1181,6 @@ function fileTreeGitStatusColor(status: GitChangeStatus): string {
     case 'renamed':
       return 'var(--em-foreground-diff-modified)';
   }
-}
-
-function isPathWithin(path: string, deletedPath: string, closesDescendants: boolean) {
-  return closesDescendants
-    ? path === deletedPath || path.startsWith(`${deletedPath}/`)
-    : path === deletedPath;
 }
 
 function basenameFromPath(path: string): string {

@@ -1,6 +1,7 @@
 import { parse as parseTOML, stringify as stringifyTOML } from 'smol-toml';
+import type { McpServerRegistration } from '#primitives/mcp/api';
 import type { PluginFs } from '#primitives/plugin-fs/api';
-import type { McpServerRegistration } from '#services/agent-plugins/api/plugins/capabilities/mcp';
+import { backupTomlConfig } from './hook-config';
 
 // ── Internal helpers ────────────────────────────────────────────────────────
 
@@ -11,7 +12,9 @@ import type { McpServerRegistration } from '#services/agent-plugins/api/plugins/
 const UNSAFE_PATH_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype']);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
-  return value != null && typeof value === 'object';
+  return (
+    value != null && typeof value === 'object' && !Array.isArray(value) && !(value instanceof Date)
+  );
 }
 
 function ownValue(obj: unknown, key: string): unknown {
@@ -38,15 +41,12 @@ function setNestedValue(obj: Record<string, unknown>, path: string, value: unkno
   const target = keys.reduce<Record<string, unknown>>((cur, key) => {
     const next = ownValue(cur, key);
     if (isRecord(next)) return next;
+    if (next !== undefined) throw new Error(`Expected an object at '${key}' in '${path}'`);
     const created: Record<string, unknown> = {};
     cur[key] = created;
     return created;
   }, obj);
   target[last] = value;
-}
-
-function deepClone<T>(obj: T): T {
-  return structuredClone(obj);
 }
 
 const INJECTED_ACCEPT = 'application/json, text/event-stream';
@@ -67,14 +67,12 @@ function stripInjectedHeaders(entry: Record<string, unknown>): void {
 // ── McpConfigShape ──────────────────────────────────────────────────────────
 
 type McpConfigShape = {
-  /** Primary config path: the only file written to. */
+  /** Primary config path: the only file servers are added to or edited in. */
   configPath: string;
-  /** Extra paths read for migration only — never written. */
+  /** Extra paths read for migration; rewritten only to remove a server. */
   legacyReadPaths?: string[];
   /** Optional server key used only by legacyReadPaths. */
   legacyServersKey?: string;
-  /** Treat legacyServersKey as a literal key instead of a dot-delimited object path. */
-  legacyServersKeyIsLiteral?: boolean;
   format: 'json' | 'toml';
   serversKey: string;
   /** Treat serversKey as a literal key instead of a dot-delimited object path. */
@@ -117,10 +115,6 @@ export function createMcpAdapter(shape: McpConfigShape) {
   };
 
   const legacyServersKey = shape.legacyServersKey ?? shape.serversKey;
-  const legacyServersKeyIsLiteral =
-    shape.legacyServersKey === undefined
-      ? shape.serversKeyIsLiteral
-      : shape.legacyServersKeyIsLiteral;
 
   async function readFromPath(
     fs: PluginFs,
@@ -132,13 +126,14 @@ export function createMcpAdapter(shape: McpConfigShape) {
     if (!content) return new Map();
     try {
       const parsed = parseMcpFile(content, shape.format);
-      const servers = getServers(parsed, serversKey, serversKeyIsLiteral) ?? {};
-      return new Map(
-        Object.entries(servers as Record<string, unknown>).map(([name, raw]) => [
-          name,
-          shape.fromNative(name, raw as Record<string, unknown>),
-        ])
-      );
+      const servers = getServers(parsed, serversKey, serversKeyIsLiteral);
+      if (!isRecord(servers)) return new Map();
+      const registrations = new Map<string, McpServerRegistration>();
+      for (const [name, raw] of Object.entries(servers)) {
+        if (!isRecord(raw)) continue;
+        registrations.set(name, { ...shape.fromNative(name, raw), name });
+      }
+      return registrations;
     } catch {
       return new Map();
     }
@@ -153,20 +148,21 @@ export function createMcpAdapter(shape: McpConfigShape) {
   ): Promise<void> {
     const content = await fs.read(filePath);
     if (!content) return;
+    let parsed: Record<string, unknown>;
     try {
-      const parsed = parseMcpFile(content, shape.format);
-      const servers = getServers(parsed, serversKey, serversKeyIsLiteral) ?? {};
-      if (!isRecord(servers) || !Object.hasOwn(servers, name)) return;
-      const filtered = Object.fromEntries(
-        Object.entries(servers as Record<string, unknown>).filter(([k]) => k !== name)
-      );
-      setServers(parsed, filtered, serversKey, serversKeyIsLiteral);
-      const output =
-        shape.format === 'json' ? JSON.stringify(parsed, null, 2) + '\n' : stringifyTOML(parsed);
-      await fs.write(filePath, output);
+      parsed = parseMcpFile(content, shape.format);
     } catch {
-      // ignore parse errors in legacy files
+      // Skip malformed files, but let failures saving a removal reach the caller.
+      return;
     }
+    const servers = getServers(parsed, serversKey, serversKeyIsLiteral) ?? {};
+    if (!isRecord(servers) || !Object.hasOwn(servers, name)) return;
+    const filtered = Object.fromEntries(Object.entries(servers).filter(([k]) => k !== name));
+    setServers(parsed, filtered, serversKey, serversKeyIsLiteral);
+    const output =
+      shape.format === 'json' ? JSON.stringify(parsed, null, 2) + '\n' : stringifyTOML(parsed);
+    if (shape.format === 'toml') await backupTomlConfig(fs, filePath);
+    await fs.write(filePath, output);
   }
 
   return {
@@ -174,12 +170,7 @@ export function createMcpAdapter(shape: McpConfigShape) {
       const serverMap = new Map<string, McpServerRegistration>();
       // Legacy paths first (lower priority — canonical wins on name conflict)
       for (const legacyPath of shape.legacyReadPaths ?? []) {
-        for (const [name, reg] of await readFromPath(
-          fs,
-          legacyPath,
-          legacyServersKey,
-          legacyServersKeyIsLiteral
-        )) {
+        for (const [name, reg] of await readFromPath(fs, legacyPath, legacyServersKey)) {
           if (!serverMap.has(name)) serverMap.set(name, reg);
         }
       }
@@ -190,10 +181,22 @@ export function createMcpAdapter(shape: McpConfigShape) {
       return Array.from(serverMap.values());
     },
     async writeServers(fs: PluginFs, servers: McpServerRegistration[]): Promise<void> {
-      // Always write the canonical path only; legacy paths are read-only
+      // Write the canonical path only; legacy paths change only in removeServer
       const content = await fs.read(shape.configPath);
       const parsed: Record<string, unknown> = content ? parseMcpFile(content, shape.format) : {};
+      if (!isRecord(parsed)) throw new Error(`Expected an object in ${shape.configPath}`);
       const currentServers = getServers(parsed);
+      if (currentServers !== undefined && !isRecord(currentServers)) {
+        throw new Error(`Expected an object at '${shape.serversKey}' in ${shape.configPath}`);
+      }
+      // A full rewrite would discard entries skipped while listing servers.
+      for (const [name, entry] of Object.entries(currentServers ?? {})) {
+        if (!isRecord(entry)) {
+          throw new Error(
+            `Expected an object at '${shape.serversKey}.${name}' in ${shape.configPath}`
+          );
+        }
+      }
       // Object.fromEntries defines own properties, so any server name is stored as data.
       const native = Object.fromEntries(
         servers.map((server) => {
@@ -204,6 +207,7 @@ export function createMcpAdapter(shape: McpConfigShape) {
       setServers(parsed, native);
       const output =
         shape.format === 'json' ? JSON.stringify(parsed, null, 2) + '\n' : stringifyTOML(parsed);
+      if (shape.format === 'toml') await backupTomlConfig(fs, shape.configPath);
       await fs.write(shape.configPath, output);
     },
     async removeServer(fs: PluginFs, name: string): Promise<void> {
@@ -211,7 +215,7 @@ export function createMcpAdapter(shape: McpConfigShape) {
       await removeFromPath(fs, shape.configPath, name);
       // Remove from all legacy paths so a stale copy cannot resurface on next read
       for (const legacyPath of shape.legacyReadPaths ?? []) {
-        await removeFromPath(fs, legacyPath, name, legacyServersKey, legacyServersKeyIsLiteral);
+        await removeFromPath(fs, legacyPath, name, legacyServersKey);
       }
     },
   };
@@ -230,10 +234,10 @@ export function passthroughMcpAdapter(configPath: string, legacyReadPaths?: stri
       const { name: _n, ...rest } = s;
       // `oauth: false` is an OpenCode opt-out; Claude skips a server whose oauth is not an object.
       if (rest.oauth === false) delete rest.oauth;
-      return rest as Record<string, unknown>;
+      return rest;
     },
     fromNative(name, raw) {
-      return { name, ...raw } as McpServerRegistration;
+      return { ...raw, name } as McpServerRegistration;
     },
   });
 }
@@ -248,15 +252,15 @@ export function cursorMcpAdapter(configPath = '.cursor/mcp.json') {
     format: 'json',
     serversKey: 'mcpServers',
     toNative(s) {
-      const { name: _n, type: _t, ...rest } = s as McpServerRegistration & { type?: string };
-      return rest as Record<string, unknown>;
+      const { name: _n, type: _t, ...rest } = s;
+      return rest;
     },
     fromNative(name, raw) {
-      const entry = deepClone(raw);
+      const entry = structuredClone(raw);
       if ('url' in entry && !('command' in entry)) {
-        (entry as Record<string, unknown>).type = 'http';
+        entry.type = 'http';
       }
-      return { name, ...entry } as McpServerRegistration;
+      return { ...entry, name } as McpServerRegistration;
     },
   });
 }
@@ -288,7 +292,7 @@ export function bobMcpAdapter(configPath = '.bob/settings/mcp.json') {
     format: 'json',
     serversKey: 'mcpServers',
     toNative(s, current) {
-      const preserved = current ? deepClone(current) : {};
+      const preserved = current ? structuredClone(current) : {};
       for (const key of BOB_MANAGED_KEYS) delete preserved[key];
 
       const entry: Record<string, unknown> = {};
@@ -312,13 +316,21 @@ export function bobMcpAdapter(configPath = '.bob/settings/mcp.json') {
       return { ...entry, ...preserved };
     },
     fromNative(name, raw) {
-      const { disabled, ...entry } = deepClone(raw);
+      const { disabled, ...entry } = structuredClone(raw);
       if (typeof entry.url === 'string' && typeof entry.command !== 'string') {
         entry.transport = 'http';
         entry.type = 'http';
+        // Undo toNative's opt-out. An object with more keys holds user settings, so it stays.
+        if (
+          isRecord(entry.oauth) &&
+          Object.keys(entry.oauth).length === 1 &&
+          entry.oauth.enabled === false
+        ) {
+          entry.oauth = false;
+        }
       }
       if (disabled === true) entry.enabled = false;
-      return { name, ...entry } as McpServerRegistration;
+      return { ...entry, name } as McpServerRegistration;
     },
   });
 }
@@ -333,7 +345,7 @@ export function codexMcpAdapter(configPath = '.codex/config.toml') {
     format: 'toml',
     serversKey: 'mcp_servers',
     toNative(s) {
-      const entry = deepClone(s) as Record<string, unknown>;
+      const entry = structuredClone(s) as Record<string, unknown>;
       const isHttp =
         entry.transport === 'http' ||
         entry.type === 'http' ||
@@ -353,7 +365,7 @@ export function codexMcpAdapter(configPath = '.codex/config.toml') {
       return entry;
     },
     fromNative(name, raw) {
-      const entry = deepClone(raw) as Record<string, unknown>;
+      const entry = structuredClone(raw);
       const isHttp = typeof entry.url === 'string' && typeof entry.command !== 'string';
 
       if (isHttp) {
@@ -365,7 +377,7 @@ export function codexMcpAdapter(configPath = '.codex/config.toml') {
         entry.type = 'http';
       }
 
-      return { name, ...entry } as McpServerRegistration;
+      return { ...entry, name } as McpServerRegistration;
     },
   });
 }
@@ -390,28 +402,28 @@ export function grokMcpAdapter(configPath = '.grok/config.toml') {
       return entry;
     },
     fromNative(name, raw) {
-      const entry = deepClone(raw) as Record<string, unknown>;
+      const entry = structuredClone(raw);
       const isHttp = typeof entry.url === 'string' && typeof entry.command !== 'string';
       if (isHttp) {
         entry.transport = 'http';
         entry.type = 'http';
       }
-      return { name, ...entry } as McpServerRegistration;
+      return { ...entry, name } as McpServerRegistration;
     },
   });
 }
 
 /**
- * Gemini adapter — HTTP servers use httpUrl instead of url; Accept header is injected.
- * Config: ~/.gemini/settings.json, key: mcpServers, JSON.
+ * Qwen adapter — HTTP servers use httpUrl instead of url; Accept header is injected.
+ * Config: ~/.qwen/settings.json, key: mcpServers, JSON.
  */
-export function geminiMcpAdapter(configPath = '.gemini/settings.json') {
+export function qwenMcpAdapter(configPath = '.qwen/settings.json') {
   return createMcpAdapter({
     configPath,
     format: 'json',
     serversKey: 'mcpServers',
     toNative(s) {
-      const entry = deepClone(s) as Record<string, unknown>;
+      const entry = structuredClone(s) as Record<string, unknown>;
       delete entry.name;
       if (entry.type === 'http') {
         // Keep every other field (timeout, enabled, oauth, trust, ...) so saving does not drop them.
@@ -426,24 +438,16 @@ export function geminiMcpAdapter(configPath = '.gemini/settings.json') {
       return entry;
     },
     fromNative(name, raw) {
-      const entry = deepClone(raw) as Record<string, unknown>;
+      const entry = structuredClone(raw);
       if ('httpUrl' in entry) {
         const { httpUrl, ...rest } = entry;
         const result = { ...rest, type: 'http', url: httpUrl } as Record<string, unknown>;
         stripInjectedHeaders(result);
-        return { name, ...result } as McpServerRegistration;
+        return { ...result, name } as McpServerRegistration;
       }
-      return { name, ...entry } as McpServerRegistration;
+      return { ...entry, name } as McpServerRegistration;
     },
   });
-}
-
-/**
- * Qwen adapter — same as Gemini (httpUrl ↔ url, Accept header).
- * Config: ~/.qwen/settings.json, key: mcpServers, JSON.
- */
-export function qwenMcpAdapter(configPath = '.qwen/settings.json') {
-  return geminiMcpAdapter(configPath);
 }
 
 /**
@@ -460,7 +464,7 @@ export function opencodeMcpAdapter(
     format: 'json',
     serversKey: 'mcp',
     toNative(s) {
-      const entry = deepClone(s) as Record<string, unknown>;
+      const entry = structuredClone(s) as Record<string, unknown>;
       delete entry.name;
       const enabled = typeof entry.enabled === 'boolean' ? entry.enabled : true;
       if (entry.type === 'http') {
@@ -491,12 +495,12 @@ export function opencodeMcpAdapter(
       return result;
     },
     fromNative(name, raw) {
-      const entry = deepClone(raw) as Record<string, unknown>;
+      const entry = structuredClone(raw);
       if (entry.type === 'remote') {
         const { type: _t, ...rest } = entry;
         const result = { ...rest, type: 'http' } as Record<string, unknown>;
         stripInjectedHeaders(result);
-        return { name, ...result } as McpServerRegistration;
+        return { ...result, name } as McpServerRegistration;
       }
       if (entry.type === 'local' && Array.isArray(entry.command)) {
         const cmdArr = entry.command as string[];
@@ -509,9 +513,9 @@ export function opencodeMcpAdapter(
         if (typeof entry.enabled === 'boolean') result.enabled = entry.enabled;
         if (typeof entry.cwd === 'string') result.cwd = entry.cwd;
         if (typeof entry.timeout === 'number') result.timeout = entry.timeout;
-        return { name, ...result } as McpServerRegistration;
+        return { ...result, name } as McpServerRegistration;
       }
-      return { name, ...entry } as McpServerRegistration;
+      return { ...entry, name } as McpServerRegistration;
     },
   });
 }
@@ -544,16 +548,16 @@ export function copilotMcpAdapter(
     serversKey: 'mcpServers',
     toNative(s) {
       const { name: _n, ...rest } = s;
-      const entry = deepClone(rest) as Record<string, unknown>;
+      const entry = structuredClone(rest) as Record<string, unknown>;
       if (!('tools' in entry)) entry.tools = ['*'];
       return entry;
     },
     fromNative(name, raw) {
-      const entry = deepClone(raw) as Record<string, unknown>;
+      const entry = structuredClone(raw);
       if (Array.isArray(entry.tools) && entry.tools.length === 1 && entry.tools[0] === '*') {
         delete entry.tools;
       }
-      return { name, ...entry } as McpServerRegistration;
+      return { ...entry, name } as McpServerRegistration;
     },
   });
 }
@@ -586,10 +590,10 @@ export function ampMcpAdapter(
     serversKeyIsLiteral: true,
     toNative(s) {
       const { name: _n, ...rest } = s;
-      return rest as Record<string, unknown>;
+      return rest;
     },
     fromNative(name, raw) {
-      return { name, ...raw } as McpServerRegistration;
+      return { ...raw, name } as McpServerRegistration;
     },
   });
 }
@@ -612,7 +616,7 @@ export function crushMcpAdapter(configPath = '.config/crush/crush.json') {
       return entry;
     },
     fromNative(name, raw) {
-      return { name, ...raw } as McpServerRegistration;
+      return { ...raw, name } as McpServerRegistration;
     },
   });
 }

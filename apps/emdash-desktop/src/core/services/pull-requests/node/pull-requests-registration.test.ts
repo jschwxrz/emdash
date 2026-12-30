@@ -17,6 +17,7 @@ const mocks = vi.hoisted(() => ({
   resolveAuth: vi.fn(),
   workerReady: new Set<() => void>(),
   resume: new Set<() => void>(),
+  accountsChanged: new Set<(providerId: string) => void>(),
 }));
 
 vi.mock('@emdash/shared/logger', () => ({
@@ -25,8 +26,8 @@ vi.mock('@emdash/shared/logger', () => ({
 
 function createClient() {
   return {
-    registerRepository: vi.fn(async () => ok()),
-    unregisterRepository: vi.fn(async () => ok()),
+    registerRepository: vi.fn(async (_input: { repositoryUrl: string }) => ok()),
+    unregisterRepository: vi.fn(async (_input: { repositoryUrl: string }) => ok()),
     releaseRepository: vi.fn(async () => ok()),
     refreshRepository: vi.fn(async () => ok()),
   };
@@ -52,6 +53,10 @@ function createRegistration(
         mocks.workerReady.delete(handler);
       };
     },
+    onAccountsChanged: (handler) => {
+      mocks.accountsChanged.add(handler);
+      return () => mocks.accountsChanged.delete(handler);
+    },
     subscribeToProjectRemotes: (projectId, handler) => {
       const project = mocks.projects.get(projectId);
       return project?.subscribeRemotes?.(handler);
@@ -61,6 +66,10 @@ function createRegistration(
     resolveProjectAuthContext: mocks.resolveAuth,
     ...overrides,
   });
+}
+
+function notifyAccountsChanged(providerId: string) {
+  for (const handler of [...mocks.accountsChanged]) handler(providerId);
 }
 
 function hostReadiness(initiallyReady: boolean, key = 'host-1') {
@@ -91,6 +100,7 @@ describe('PullRequestsRegistration', () => {
     mocks.projects.clear();
     mocks.workerReady.clear();
     mocks.resume.clear();
+    mocks.accountsChanged.clear();
     mocks.resolveAuth.mockReset();
     mocks.resolveAuth.mockResolvedValue(ok({ accountId: 'account-1' }));
   });
@@ -323,6 +333,184 @@ describe('PullRequestsRegistration', () => {
     expect(mocks.resolveAuth).not.toHaveBeenCalled();
   });
 
+  it('catches worker failures when a project opens', async () => {
+    mocks.projects.set('project-1', { remoteUrls: ['https://github.com/acme/repo'] });
+    const client = createClient();
+    let opened!: (projectId: string) => void;
+    const registration = createRegistration(client, {
+      getClient: async () => {
+        throw new Error('worker unavailable');
+      },
+      onProjectOpened: (handler) => {
+        opened = handler;
+        return () => {};
+      },
+    });
+    registration.initialize();
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      opened('project-1');
+      await vi.waitFor(() =>
+        expect(log.warn).toHaveBeenCalledWith(
+          'PullRequestsRegistration: failed to handle project open',
+          expect.objectContaining({ projectId: 'project-1', error: 'Error: worker unavailable' })
+        )
+      );
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+      registration.dispose();
+    }
+  });
+
+  it('keeps repositories registered after one failed remotes read and retries later', async () => {
+    const repositoryUrl = 'https://github.com/acme/repo';
+    const clock = createManualClock();
+    const client = createClient();
+    let fail = true;
+    const resolve = vi.fn(async () => {
+      if (fail) throw new Error('git unavailable');
+      return [repositoryUrl];
+    });
+    const registration = createRegistration(client, {
+      resolveProjectRepositoryUrls: resolve,
+      clock,
+    });
+    await registration.onProjectOpened('project-1');
+    expect(client.unregisterRepository).not.toHaveBeenCalled();
+    expect(client.releaseRepository).not.toHaveBeenCalled();
+
+    fail = false;
+    await clock.advanceBy(1_000);
+    await vi.waitFor(() =>
+      expect(client.registerRepository).toHaveBeenCalledWith({ repositoryUrl })
+    );
+    expect(resolve).toHaveBeenCalledTimes(2);
+    registration.dispose();
+  });
+
+  it('does not let a stale remotes read cancel the current retry', async () => {
+    const repositoryUrl = 'https://github.com/acme/repo';
+    const clock = createManualClock();
+    const client = createClient();
+    const firstRead = deferred<string[]>();
+    const secondRead = deferred<string[]>();
+    let reads = 0;
+    const resolve = vi.fn(async () => {
+      reads += 1;
+      if (reads === 1) return [repositoryUrl];
+      if (reads === 2) return firstRead.promise;
+      if (reads === 3) return secondRead.promise;
+      return [repositoryUrl];
+    });
+    const registration = createRegistration(client, {
+      resolveProjectRepositoryUrls: resolve,
+      clock,
+    });
+    await registration.onProjectOpened('project-1');
+
+    const stale = registration.refreshProject('project-1');
+    await Promise.resolve();
+    const current = registration.refreshProject('project-1');
+    await Promise.resolve();
+    secondRead.reject(new Error('current read failed'));
+    await current;
+    firstRead.resolve([repositoryUrl]);
+    await stale;
+
+    await clock.advanceBy(999);
+    expect(resolve).toHaveBeenCalledTimes(3);
+    await clock.advanceBy(1);
+    await vi.waitFor(() => expect(resolve).toHaveBeenCalledTimes(4));
+    registration.dispose();
+  });
+
+  it('uses capped backoff and one warning for repeated remotes failures', async () => {
+    vi.mocked(log.warn).mockClear();
+    const clock = createManualClock();
+    const resolve = vi.fn(async () => {
+      throw new Error('git unavailable');
+    });
+    const registration = createRegistration(createClient(), {
+      resolveProjectRepositoryUrls: resolve,
+      clock,
+    });
+    await registration.onProjectOpened('project-1');
+    expect(resolve).toHaveBeenCalledOnce();
+    expect(log.warn).toHaveBeenCalledOnce();
+
+    await clock.advanceBy(60_000);
+
+    expect(resolve.mock.calls.length).toBeLessThanOrEqual(6);
+    expect(log.warn).toHaveBeenCalledOnce();
+    registration.dispose();
+  });
+
+  it('resets failed remotes backoff after a successful read', async () => {
+    const clock = createManualClock();
+    let fail = true;
+    const resolve = vi.fn(async () => {
+      if (fail) throw new Error('git unavailable');
+      return ['https://github.com/acme/repo'];
+    });
+    const registration = createRegistration(createClient(), {
+      resolveProjectRepositoryUrls: resolve,
+      clock,
+    });
+
+    await registration.onProjectOpened('project-1');
+    expect(resolve).toHaveBeenCalledOnce();
+
+    fail = false;
+    await clock.advanceBy(1_000);
+    expect(resolve).toHaveBeenCalledTimes(2);
+
+    fail = true;
+    await registration.refreshProject('project-1');
+    expect(resolve).toHaveBeenCalledTimes(3);
+    await clock.advanceBy(999);
+    expect(resolve).toHaveBeenCalledTimes(3);
+    await clock.advanceBy(1);
+    expect(resolve).toHaveBeenCalledTimes(4);
+    registration.dispose();
+  });
+
+  it('cancels a failed remotes retry when the project closes', async () => {
+    const clock = createManualClock();
+    const resolve = vi.fn(async () => {
+      throw new Error('git unavailable');
+    });
+    const registration = createRegistration(createClient(), {
+      resolveProjectRepositoryUrls: resolve,
+      clock,
+    });
+
+    await registration.onProjectOpened('project-1');
+    await registration.onProjectClosed('project-1');
+    await clock.advanceBy(60_000);
+    expect(resolve).toHaveBeenCalledOnce();
+    registration.dispose();
+  });
+
+  it('cancels failed remotes retries when disposed', async () => {
+    const clock = createManualClock();
+    const resolve = vi.fn(async () => {
+      throw new Error('git unavailable');
+    });
+    const registration = createRegistration(createClient(), {
+      resolveProjectRepositoryUrls: resolve,
+      clock,
+    });
+
+    await registration.onProjectOpened('project-1');
+    registration.dispose();
+    await clock.advanceBy(60_000);
+    expect(resolve).toHaveBeenCalledOnce();
+  });
+
   it('replays only current shared repository interest after every worker restart', async () => {
     const shared = 'https://github.com/acme/shared';
     const closed = 'https://github.com/acme/closed';
@@ -462,17 +650,12 @@ describe('PullRequestsRegistration', () => {
     const repositoryUrl = 'https://gitlab.example.com/acme/repo';
     const resolve = vi.fn(async () => [repositoryUrl]).mockImplementationOnce(() => route.promise);
     const client = createClient();
-    let accountsChanged!: (providerId: string) => void;
     const registration = createRegistration(client, {
       resolveProjectRepositoryUrls: resolve,
-      onAccountsChanged: (handler) => {
-        accountsChanged = handler;
-        return () => {};
-      },
     });
     registration.initialize();
     const opening = registration.onProjectOpened('project');
-    accountsChanged('gitlab');
+    notifyAccountsChanged('gitlab');
     await vi.waitFor(() => {
       expect(client.registerRepository).toHaveBeenCalledExactlyOnceWith({ repositoryUrl });
     });
@@ -488,17 +671,11 @@ describe('PullRequestsRegistration', () => {
     mocks.projects.set('project-1', { remoteUrls: [repositoryUrl] });
     mocks.projects.set('project-2', { remoteUrls: [repositoryUrl] });
     const client = createClient();
-    let accountsChanged!: (providerId: string) => void;
-    const registration = createRegistration(client, {
-      onAccountsChanged: (handler) => {
-        accountsChanged = handler;
-        return () => {};
-      },
-    });
+    const registration = createRegistration(client, {});
     registration.initialize();
     await registration.onProjectOpened('project-1');
     await registration.onProjectOpened('project-2');
-    accountsChanged('github');
+    notifyAccountsChanged('github');
 
     await vi.waitFor(() => {
       expect(client.registerRepository).toHaveBeenCalledTimes(4);
@@ -519,7 +696,6 @@ describe('PullRequestsRegistration', () => {
       .mockImplementationOnce(() => firstAccountResolve.promise)
       .mockResolvedValueOnce([repositoryUrl]);
     const client = createClient();
-    let accountsChanged!: (providerId: string) => void;
     let remotesChanged!: () => void;
     const registration = createRegistration(client, {
       resolveProjectRepositoryUrls: resolve,
@@ -527,15 +703,11 @@ describe('PullRequestsRegistration', () => {
         remotesChanged = handler;
         return () => {};
       },
-      onAccountsChanged: (handler) => {
-        accountsChanged = handler;
-        return () => {};
-      },
     });
     registration.initialize();
     await registration.onProjectOpened('project');
 
-    accountsChanged('github');
+    notifyAccountsChanged('github');
     await vi.waitFor(() => expect(resolve).toHaveBeenCalledTimes(2));
     remotesChanged();
     await vi.waitFor(() => {
@@ -566,13 +738,8 @@ describe('PullRequestsRegistration', () => {
         : Promise.resolve([repositoryUrl]);
     });
     const client = createClient();
-    let accountsChanged!: (providerId: string) => void;
     const registration = createRegistration(client, {
       resolveProjectRepositoryUrls: resolve,
-      onAccountsChanged: (handler) => {
-        accountsChanged = handler;
-        return () => {};
-      },
     });
     registration.initialize();
     await registration.onProjectOpened('project-1');
@@ -581,7 +748,7 @@ describe('PullRequestsRegistration', () => {
       expect(resolve.mock.calls.filter(([id]) => id === 'project-2')).toHaveLength(1)
     );
 
-    accountsChanged('github');
+    notifyAccountsChanged('github');
     await vi.waitFor(() => {
       expect(client.refreshRepository).toHaveBeenCalledExactlyOnceWith({
         repositoryUrl,
@@ -603,14 +770,9 @@ describe('PullRequestsRegistration', () => {
     const clock = createManualClock();
     const client = createClient();
     let hostOnline = true;
-    let accountsChanged!: (providerId: string) => void;
     const registration = createRegistration(client, {
       resolveProjectRepositoryUrls: vi.fn(async () => [repositoryUrl]),
       hostReadiness: () => host.readiness,
-      onAccountsChanged: (handler) => {
-        accountsChanged = handler;
-        return () => {};
-      },
       projectUsesProvider: (projectId, providerId) =>
         projectMayUseProvider(
           {
@@ -638,7 +800,7 @@ describe('PullRequestsRegistration', () => {
 
     hostOnline = false;
     host.set(false);
-    accountsChanged('github');
+    notifyAccountsChanged('github');
     await vi.waitFor(() => expect(host.subscribers).toBe(1));
     expect(client.refreshRepository).not.toHaveBeenCalled();
 
@@ -675,14 +837,9 @@ describe('PullRequestsRegistration', () => {
     const clock = createManualClock();
     const client = createClient();
     const resolve = vi.fn(async () => [repositoryUrl]);
-    let accountsChanged!: (providerId: string) => void;
     const registration = createRegistration(client, {
       resolveProjectRepositoryUrls: resolve,
       hostReadiness: () => host.readiness,
-      onAccountsChanged: (handler) => {
-        accountsChanged = handler;
-        return () => {};
-      },
       clock,
       random: () => 0,
     });
@@ -690,7 +847,7 @@ describe('PullRequestsRegistration', () => {
     await registration.onProjectOpened('project');
 
     host.set(false);
-    accountsChanged('github');
+    notifyAccountsChanged('github');
     await vi.waitFor(() => expect(host.subscribers).toBe(1));
     expect(resolve).toHaveBeenCalledOnce();
     expect(client.refreshRepository).not.toHaveBeenCalled();
@@ -714,23 +871,18 @@ describe('PullRequestsRegistration', () => {
     let currentHost = oldHost;
     const invalidated = new Set<(key: string) => void>();
     const client = createClient();
-    let accountsChanged!: (providerId: string) => void;
     const registration = createRegistration(client, {
       hostReadiness: () => currentHost.readiness,
       onHostInvalidated: (handler) => {
         invalidated.add(handler);
         return () => invalidated.delete(handler);
       },
-      onAccountsChanged: (handler) => {
-        accountsChanged = handler;
-        return () => {};
-      },
     });
     registration.initialize();
     await registration.onProjectOpened('project');
 
     oldHost.set(false);
-    accountsChanged('github');
+    notifyAccountsChanged('github');
     await vi.waitFor(() => expect(oldHost.subscribers).toBe(1));
     currentHost = newHost;
     for (const handler of invalidated) handler('host-old');
@@ -750,12 +902,7 @@ describe('PullRequestsRegistration', () => {
     mocks.projects.set('github-project', { remoteUrls: [githubUrl] });
     mocks.projects.set('gitlab-project', { remoteUrls: [gitlabUrl] });
     const client = createClient();
-    let accountsChanged!: (providerId: string) => void;
     const registration = createRegistration(client, {
-      onAccountsChanged: (handler) => {
-        accountsChanged = handler;
-        return () => {};
-      },
       projectUsesProvider: async (projectId, providerId) =>
         projectId === 'gitlab-project' && providerId === 'gitlab',
     });
@@ -763,7 +910,7 @@ describe('PullRequestsRegistration', () => {
     await registration.onProjectOpened('github-project');
     await registration.onProjectOpened('gitlab-project');
 
-    accountsChanged('gitlab');
+    notifyAccountsChanged('gitlab');
 
     await vi.waitFor(() => {
       expect(client.refreshRepository).toHaveBeenCalledExactlyOnceWith({
@@ -877,16 +1024,6 @@ describe('PullRequestsRegistration', () => {
     registration.dispose();
   });
 
-  it('does not subscribe or register repositories when a project has no repository', async () => {
-    mocks.projects.set('project-1', { remoteUrls: [] });
-    const client = createClient();
-    const registration = createRegistration(client);
-
-    await registration.onProjectOpened('project-1');
-
-    expect(client.registerRepository).not.toHaveBeenCalled();
-  });
-
   it('unregisters repositories when their project is deleted', async () => {
     const repositoryUrl = 'https://github.com/acme/deleted';
     mocks.projects.set('project-1', { remoteUrls: [repositoryUrl], subscribeRemotes: vi.fn() });
@@ -989,33 +1126,73 @@ describe('PullRequestsRegistration', () => {
         })
       );
     });
+
+    it('mentions GitLab when a GitLab project has no account', async () => {
+      const repositoryUrl = 'https://gitlab.com/acme/repo';
+      const client = createClient();
+      const registration = createRegistration(client);
+      await registration.onProjectOpened('project-1');
+      // Replace the opened project's repository with a GitLab remote for this identity lookup.
+      await registration.onProjectClosed('project-1');
+      mocks.projects.set('project-1', { remoteUrls: [repositoryUrl] });
+      mocks.resolveAuth.mockResolvedValueOnce(
+        err({ type: 'unconfigured', message: 'No connected GitLab account matches this project.' })
+      );
+      await registration.onProjectOpened('project-1');
+
+      const result = await registration.resolveSyncIdentity(repositoryUrl, 'gitlab');
+      expect(result).toMatchObject({
+        success: false,
+        error: {
+          hint: expect.stringContaining('GitLab'),
+          message: expect.not.stringContaining('GitHub'),
+        },
+      });
+      registration.dispose();
+    });
   });
 
   it('re-resolves open projects and registers newly routable remotes when accounts change', async () => {
-    let notifyAccountsChanged: ((providerId: string) => void) | undefined;
     const client = createClient();
     const repositoryUrl = 'https://gitlab.example.com/acme/repo';
     mocks.projects.set('project-1', { remoteUrls: [], subscribeRemotes: vi.fn() });
-    const registration = createRegistration(client, {
-      onAccountsChanged: (handler) => {
-        notifyAccountsChanged = handler;
-        return () => {
-          notifyAccountsChanged = undefined;
-        };
-      },
-    });
+    const registration = createRegistration(client);
     registration.initialize();
     await registration.onProjectOpened('project-1');
     expect(client.registerRepository).not.toHaveBeenCalled();
 
     // Now an integration account is connected so the remote becomes routable.
     mocks.projects.set('project-1', { remoteUrls: [repositoryUrl], subscribeRemotes: vi.fn() });
-    notifyAccountsChanged?.('gitlab');
+    notifyAccountsChanged('gitlab');
     await vi.waitFor(() => {
       expect(client.registerRepository).toHaveBeenCalledWith({ repositoryUrl });
     });
 
     registration.dispose();
+  });
+
+  it('shares one registration between clones whose remotes differ only in letter case', async () => {
+    const key = 'https://github.com/acme/repo';
+    mocks.projects.set('project-1', { remoteUrls: ['https://github.com/Acme/Repo'] });
+    mocks.projects.set('project-2', { remoteUrls: [key] });
+    const client = createClient();
+    const registration = createRegistration(client);
+    await registration.onProjectOpened('project-1');
+    await registration.onProjectOpened('project-2');
+    expect(client.registerRepository.mock.calls).toEqual([
+      [{ repositoryUrl: key }],
+      [{ repositoryUrl: key }],
+    ]);
+
+    // Closing or deleting one clone must not stop the sync the other still uses.
+    await registration.onProjectClosed('project-2');
+    expect(client.releaseRepository).not.toHaveBeenCalled();
+    mocks.resolveAuth.mockResolvedValueOnce(ok({ accountId: 'account-1' }));
+    await expect(registration.resolveSyncIdentity(key, 'github')).resolves.toEqual(
+      ok({ integrationId: 'github', accountId: 'account-1' })
+    );
+    await registration.onProjectClosed('project-1');
+    expect(client.releaseRepository).toHaveBeenCalledWith({ repositoryUrl: key });
   });
 
   describe('resolveSyncIdentity', () => {

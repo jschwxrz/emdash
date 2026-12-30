@@ -13,9 +13,8 @@ import type {
   ConnectionTestResult,
   SshConfig,
   SshConfigHost,
-  SshHealthState,
 } from '@core/primitives/ssh/api';
-import { runDesktopLiveJob } from '@core/primitives/wire/browser/run-live-job';
+import { runLiveJob } from '@core/primitives/wire/api/run-live-job';
 import { getHostsClient, type HostsClient } from '@core/services/hosts/api/client';
 import { sshContract, type SshConnectionsRuntime } from '@core/services/ssh/api';
 import { getSshClient as getSshDomainClient, type SshClient } from '@core/services/ssh/api/client';
@@ -44,9 +43,6 @@ export class MachinesStore {
   private runtimeData: SshConnectionsRuntime = {};
   private modelScope: Scope | undefined;
   private startPromise: Promise<void> | undefined;
-  private sshClientPromise: Promise<SshClient> | undefined;
-  private hostsClientPromise: Promise<Pick<HostsClient, 'disconnect' | 'requestReady'>> | undefined;
-  private machinesClientPromise: Promise<MachinesClient> | undefined;
   private readonly sshClientOverride?: SshClient;
   private readonly machinesClientOverride?: MachinesClient;
   private readonly hostsClientOverride?: Pick<HostsClient, 'disconnect' | 'requestReady'>;
@@ -68,8 +64,6 @@ export class MachinesStore {
         pendingMutations: observable,
         started: observable,
         connections: computed,
-        connectionStates: computed,
-        healthStates: computed,
         isLoading: computed,
         start: action,
         dispose: action,
@@ -79,18 +73,6 @@ export class MachinesStore {
 
   get connections(): SshConfig[] {
     return this.connectionsResource.data ?? [];
-  }
-
-  get connectionStates(): Record<string, ConnectionState> {
-    return Object.fromEntries(
-      Object.entries(this.runtime).map(([connectionId, value]) => [connectionId, value.state])
-    );
-  }
-
-  get healthStates(): Record<string, SshHealthState> {
-    return Object.fromEntries(
-      Object.entries(this.runtime).map(([connectionId, value]) => [connectionId, value.health])
-    );
   }
 
   get isLoading(): boolean {
@@ -119,11 +101,7 @@ export class MachinesStore {
   }
 
   stateFor(connectionId: string): ConnectionState {
-    return this.runtime[connectionId]?.state ?? 'disconnected';
-  }
-
-  healthFor(connectionId: string): SshHealthState {
-    return this.runtime[connectionId]?.health ?? { status: 'ok' };
+    return this.runtimeData[connectionId]?.state ?? 'disconnected';
   }
 
   async connect(connectionId: string): Promise<void> {
@@ -190,11 +168,16 @@ export class MachinesStore {
 
   async deleteConnection(id: string): Promise<void> {
     await this.withMutation(async () => {
-      await (await this.getMachinesClient()).deleteMachine({ id });
-      const currentConnections = this.connectionsResource.data ?? [];
-      this.connectionsResource.setValue(
-        currentConnections.filter((connection) => connection.id !== id)
-      );
+      const client = await this.getMachinesClient();
+      try {
+        await client.deleteMachine({ id });
+      } catch (error) {
+        // The machine may already be gone: credential cleanup runs after its row is deleted.
+        const machines = await client.getMachines(undefined).catch(() => undefined);
+        if (machines && !machines.some((machine) => machine.id === id)) this.dropConnection(id);
+        throw error;
+      }
+      this.dropConnection(id);
     });
   }
 
@@ -210,29 +193,16 @@ export class MachinesStore {
     return await runSystemDependencyInstall(await this.getMachinesClient(), input);
   }
 
-  private get runtime(): SshConnectionsRuntime {
-    return this.runtimeData;
+  private async getSshClient(): Promise<SshClient> {
+    return this.sshClientOverride ?? getSshDomainClient();
   }
 
-  private getSshClient(): Promise<SshClient> {
-    this.sshClientPromise ??= this.sshClientOverride
-      ? Promise.resolve(this.sshClientOverride)
-      : getSshDomainClient();
-    return this.sshClientPromise;
+  private async getMachinesClient(): Promise<MachinesClient> {
+    return this.machinesClientOverride ?? getMachinesDomainClient();
   }
 
-  private getMachinesClient(): Promise<MachinesClient> {
-    this.machinesClientPromise ??= this.machinesClientOverride
-      ? Promise.resolve(this.machinesClientOverride)
-      : getMachinesDomainClient();
-    return this.machinesClientPromise;
-  }
-
-  private getHostsClient(): Promise<Pick<HostsClient, 'disconnect' | 'requestReady'>> {
-    this.hostsClientPromise ??= this.hostsClientOverride
-      ? Promise.resolve(this.hostsClientOverride)
-      : getHostsClient();
-    return this.hostsClientPromise;
+  private async getHostsClient(): Promise<Pick<HostsClient, 'disconnect' | 'requestReady'>> {
+    return this.hostsClientOverride ?? getHostsClient();
   }
 
   private async initializeConnectionsModel(): Promise<void> {
@@ -274,6 +244,11 @@ export class MachinesStore {
     if (!this.modelReady) throw new Error('SSH connections model is not ready');
   }
 
+  private dropConnection(id: string): void {
+    const current = this.connectionsResource.data ?? [];
+    this.connectionsResource.setValue(current.filter((connection) => connection.id !== id));
+  }
+
   private upsertConnection(savedConnection: SshConfig): SshConfig[] {
     const current = this.connectionsResource.data ?? [];
     const index = current.findIndex((connection) => connection.id === savedConnection.id);
@@ -310,7 +285,7 @@ async function runSystemDependencyInstall(
   client: MachinesClient,
   input: InstallMachineSystemDependenciesInput
 ): Promise<InstallMachineSystemDependenciesResult> {
-  const result = await runDesktopLiveJob(
+  const result = await runLiveJob(
     machinesContract.installSystemDependencies,
     client.installSystemDependencies,
     input

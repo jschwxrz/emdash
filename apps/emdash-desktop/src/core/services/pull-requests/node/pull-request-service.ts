@@ -1,8 +1,5 @@
-import type {
-  PullRequest,
-  PullRequestFile,
-  PullRequestMergeOptions,
-} from '@emdash/plugins/pull-requests/schemas';
+import { parseRepositoryRef, repositoryUrlKey } from '@emdash/core/primitives/repository/api';
+import type { PullRequest, PullRequestMergeOptions } from '@emdash/plugins/pull-requests/schemas';
 import type {
   Observed,
   PullRequestMetadata,
@@ -24,6 +21,7 @@ import {
   type Readable,
 } from '@emdash/wire/state';
 import {
+  normalizePullRequestUrl,
   normalizeRepositoryUrl,
   type CreatePullRequestInput,
   type GitPlatformAuthContract,
@@ -36,7 +34,7 @@ import {
   type RefreshPullRequestInput,
 } from '../api';
 import type { PullRequestError } from '../api/errors';
-import { PullRequestEngine } from './engine';
+import { PullRequestEngine } from './engine/pull-request-engine';
 import type { PullRequestStore } from './store';
 
 type SyncResult = Result<void, PullRequestError>;
@@ -46,6 +44,8 @@ type SyncStateKey = { repositoryUrl: string };
 const FRESHNESS_MS = 60_000;
 const DEFAULT_MAX_SYNC_COUNT = 300;
 const DEFAULT_ARCHIVE_AGE_MONTHS = 6;
+/** Stops the absent-PR reads of one inventory sync once the provider looks unhealthy. */
+const MAX_CONSECUTIVE_ABSENT_FAILURES = 3;
 
 type RepositoryRead = {
   repository: PullRequestRepositoryClient;
@@ -469,7 +469,10 @@ export class PullRequestService {
   ): Result<{ prs: PullRequest[] }, PullRequestError> {
     const normalizedRepository = normalizeRepositoryUrl(repositoryUrl);
     if (!normalizedRepository) return err({ type: 'invalid_repository', input: repositoryUrl });
-    const normalizedHeadRepository = normalizeRepositoryUrl(headRepositoryUrl);
+    // Stored heads use the base repository's host spelling; the push remote may use another.
+    const normalizedHeadRepository = repositoryUrlKey(headRepositoryUrl, {
+      aliasOf: parseRepositoryRef(normalizedRepository)?.host,
+    });
     if (!normalizedHeadRepository) {
       return err({ type: 'invalid_repository', input: headRepositoryUrl });
     }
@@ -490,9 +493,10 @@ export class PullRequestService {
   }
 
   /**
-   * Breadcrumb validation read: the synced PR with that canonical URL belonging to
-   * this repository, or null — an unknown URL is an ordinary miss, never an error,
-   * so stale breadcrumbs self-correct at the association layer.
+   * Breadcrumb validation read: the synced PR with that URL belonging to this
+   * repository, or null — an unknown URL is an ordinary miss, never an error,
+   * so stale breadcrumbs self-correct at the association layer. The URL is a PR's
+   * key or its provider page, whose repository name or port can differ from the key.
    */
   getPullRequestByUrl(
     repositoryUrl: string,
@@ -503,8 +507,9 @@ export class PullRequestService {
     try {
       const registered = this.options.store.getRegisteredRepository(normalized);
       if (!registered) return ok({ pr: null });
-      const pr = this.options.store.getPullRequestByUrl(url);
-      return ok({ pr: pr && pr.repositoryUrl === normalized ? pr : null });
+      const pr = this.options.store.getPullRequestByUrl(normalizePullRequestUrl(url));
+      if (pr?.repositoryUrl === normalized) return ok({ pr });
+      return ok({ pr: this.options.store.getPullRequestByWebUrl(normalized, url) });
     } catch (error) {
       return err({
         type: 'task_pull_requests_failed',
@@ -634,19 +639,6 @@ export class PullRequestService {
     return result;
   }
 
-  async getPullRequestFiles(
-    repositoryUrl: string,
-    number: number,
-    signal: AbortSignal
-  ): Promise<Result<{ files: PullRequestFile[] }, PullRequestError>> {
-    const normalized = normalizeRepositoryUrl(repositoryUrl);
-    if (!normalized) return err({ type: 'invalid_repository', input: repositoryUrl });
-    if (!this.options.store.getRegisteredRepository(normalized))
-      return err({ type: 'repository_not_registered', repositoryUrl: normalized });
-    const result = await this.engine.getPullRequestFiles(normalized, number, signal);
-    return result.success ? ok({ files: result.data }) : result;
-  }
-
   private async refreshAfterMutation(
     repositoryUrl: string,
     number: number,
@@ -765,6 +757,13 @@ export class PullRequestService {
     return observed.success ? ok(this.acceptMetadata(read, observed.data, signal)) : observed;
   }
 
+  /** The provider no longer has this PR. A later inventory that lists it again reopens it. */
+  private closeVanished(read: RepositoryRead, number: number, signal: AbortSignal): void {
+    const pr = this.options.store.getPullRequestByNumber(read.repository.repositoryUrl, number);
+    if (!pr) return;
+    this.acceptMetadata(read, { data: { ...pr, status: 'closed' }, fetchedAt: Date.now() }, signal);
+  }
+
   private async syncOpen(
     repositoryUrl: string,
     signal: AbortSignal,
@@ -807,12 +806,27 @@ export class PullRequestService {
         return err({ type: 'sync_failed', message: 'Incomplete PR inventory pagination' });
       cursor = page.endCursor;
     }
-    // Absence has meaning only after a complete inventory; never infer a terminal status.
+    // Absence has meaning only after a complete inventory, and only the provider's own answer for
+    // that PR decides its status. One unreadable PR must not keep the others stale.
+    let failure: PullRequestError | undefined;
+    let consecutiveFailures = 0;
     for (const number of previous) {
       if (seen.has(number)) continue;
       const result = await this.fetchMetadata(read, number, signal);
-      if (!result.success) return result;
+      this.assertCurrent(read, signal);
+      if (result.success) {
+        consecutiveFailures = 0;
+      } else if (result.error.type === 'not_found_or_no_access') {
+        this.closeVanished(read, number, signal);
+        consecutiveFailures = 0;
+      } else if (isRepositoryWideError(result.error)) {
+        return result;
+      } else {
+        failure ??= result.error;
+        if (++consecutiveFailures >= MAX_CONSECUTIVE_ABSENT_FAILURES) break;
+      }
     }
+    if (failure) return err(failure);
     this.assertCurrent(read, signal);
     this.repositoryEntry(repositoryUrl).inventory.fetchedAt = observedAt ?? Date.now();
     return ok();
@@ -1050,6 +1064,19 @@ function isAccessRejection(error: PullRequestError): boolean {
     error.type === 'account_host_mismatch' ||
     error.type === 'token_missing' ||
     error.type === 'auth_required'
+  );
+}
+
+/** Errors about the repository, account, or host: reading another PR would fail the same way. */
+function isRepositoryWideError(error: PullRequestError): boolean {
+  return (
+    isAccessRejection(error) ||
+    error.type === 'sso_required' ||
+    error.type === 'forbidden' ||
+    error.type === 'rate_limited' ||
+    error.type === 'host_unreachable' ||
+    error.type === 'invalid_repository' ||
+    error.type === 'cross_host_pr'
   );
 }
 

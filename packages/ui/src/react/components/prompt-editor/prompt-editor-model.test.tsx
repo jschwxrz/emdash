@@ -15,6 +15,38 @@ function editorIn(element: HTMLElement): Editor {
 }
 
 describe('conversation-owned prompt editor models', () => {
+  it.each([
+    [{ type: 'mention', attrs: { id: 'src/a.ts', label: 'src/a.ts', name: 'a.ts', kind: 'file' } }],
+    [
+      {
+        type: 'mention',
+        attrs: { id: 'src/a.ts', label: 'src/a.ts', kind: 'file', serializedText: '@a.ts' },
+      },
+    ],
+    [{ type: 'slashCommand', attrs: { id: 'review', name: 'review' } }],
+  ])('reads the same text through the editor and the model for %j', (node) => {
+    const model = new PromptEditorModel();
+    const result = render(<PromptEditor model={model} />);
+    const editor = editorIn(result.container);
+    act(() => void editor.commands.insertContentAt(1, [node, { type: 'text', text: ' x' }]));
+    expect(model.getText()).toMatch(/^[@/].+ x$/u);
+    expect(editor.getText()).toBe(model.getText());
+    result.unmount();
+    model.dispose();
+  });
+
+  it('selection offset counts a trailing empty line', () => {
+    const model = new PromptEditorModel({ text: 'a\n' });
+    const result = render(<PromptEditor model={model} />);
+    const editor = editorIn(result.container);
+    act(() => {
+      editor.commands.setTextSelection(editor.state.doc.content.size - 1);
+    });
+    expect(model.getSelection()).toEqual({ from: 2, to: 2 });
+    result.unmount();
+    model.dispose();
+  });
+
   it('recreates an internally owned editor safely during StrictMode setup replay', () => {
     const onChange = vi.fn();
     const result = render(

@@ -35,15 +35,6 @@ export const plugin = definePlugin(
           },
         ],
       },
-      updates: {
-        kind: 'supported',
-        releaseSource: {
-          kind: 'none',
-        },
-        update: {
-          kind: 'package-manager',
-        },
-      },
     },
     prompt: {
       kind: 'argv',
@@ -66,6 +57,7 @@ export const provider = registerPluginBehavior(plugin, {
         initialPromptFlag: '--task',
         // Checked against junie: it reads the word after `--task` as the prompt, whatever it starts with.
         promptForm: 'as-is',
+        resumeFlag: '--session-id',
         sessionIdFlag: '--session-id',
       }),
   },

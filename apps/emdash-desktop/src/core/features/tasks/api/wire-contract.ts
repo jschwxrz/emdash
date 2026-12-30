@@ -1,35 +1,19 @@
 import type { Result } from '@emdash/shared';
-import {
-  defineContract,
-  fallible,
-  liveModel,
-  liveState,
-  mutation,
-  procedure,
-} from '@emdash/wire/rpc';
+import { defineContract, liveModel, liveState, mutation, procedure } from '@emdash/wire/rpc';
 import z from 'zod';
 import type { LinkedIssue } from '@core/primitives/linked-issues/api';
-import {
-  taskLifecycleStatuses,
-  type CreateTaskError,
-  type CreateTaskParams,
-  type CreateTaskSuccess,
-  type DeletePreflightResult,
-  type DeleteTaskOptions,
-  type RenameTaskError,
-  type RenameTaskSuccess,
-  type Task,
-  type TaskListData,
-  type TaskStatsData,
+import type {
+  CreateTaskError,
+  CreateTaskParams,
+  CreateTaskSuccess,
+  DeletePreflightResult,
+  DeleteTaskOptions,
+  RenameTaskError,
+  RenameTaskSuccess,
+  Task,
+  TaskListData,
+  TaskStatsData,
 } from '@core/primitives/tasks/api';
-import { mutationAckSchema, mutationErrorSchema } from '@core/primitives/wire/api/mutations';
-
-export const deleteTaskInputSchema = z.object({
-  taskId: z.string(),
-  deleteWorktree: z.boolean().optional(),
-  deleteBranch: z.boolean().optional(),
-  deleteConversations: z.boolean().optional(),
-});
 
 const taskIdInputSchema = z.object({
   taskId: z.string(),
@@ -46,35 +30,21 @@ export const tasksWireContract = defineContract({
     input: z.object({ projectId: z.string(), taskIds: z.array(z.string()) }),
     output: z.custom<DeletePreflightResult>(),
   }),
-  // Deleting (`deleteTask`, `deleteTasks`, `delete`) and tearing down a task wait for host
-  // work with no fixed bound — teardown scripts, worktree removal — so they carry no call
-  // deadline. Main bounds the teardown itself.
-  deleteTask: procedure({
-    input: z.object({
-      projectId: z.string(),
-      taskId: z.string(),
-      options: z.custom<DeleteTaskOptions>().optional(),
-    }),
-    output: z.void(),
-    callTimeoutMs: 0,
-  }),
+  // Deleting tasks waits for host work with no fixed bound — teardown scripts, worktree
+  // removal — so it carries no call deadline.
   deleteTasks: procedure({
     input: z.object({
       projectId: z.string(),
       taskIds: z.array(z.string()),
       options: z.custom<DeleteTaskOptions>().optional(),
     }),
-    // Tasks that were deleted while their worktree stayed on the host, one message each, and
-    // the tasks whose worktree this deletion removed from disk.
+    // Tasks that were deleted while their worktree stayed on the host, one message each, the
+    // tasks whose worktree this deletion removed from disk, and the tasks that were not deleted.
     output: z.object({
       worktreeErrors: z.array(z.string()),
       removedWorktreeTaskIds: z.array(z.string()),
+      failures: z.array(z.object({ taskId: z.string(), message: z.string() })),
     }),
-    callTimeoutMs: 0,
-  }),
-  teardownTask: procedure({
-    input: z.object({ projectId: z.string(), taskId: z.string() }),
-    output: z.custom<Result<void, { type: string; message: string; timeout?: number }>>(),
     callTimeoutMs: 0,
   }),
   generateTaskName: procedure({
@@ -91,11 +61,6 @@ export const tasksWireContract = defineContract({
         input: z.object({ taskId: z.string(), newName: z.string() }),
         data: z.custom<RenameTaskSuccess>(),
         error: z.custom<RenameTaskError>(),
-      }),
-      setStatus: mutation({
-        input: z.object({ taskId: z.string(), status: taskLifecycleStatuses }),
-        data: z.void(),
-        error: z.never(),
       }),
       setPinned: mutation({
         input: z.object({ taskId: z.string(), isPinned: z.boolean() }),
@@ -130,13 +95,4 @@ export const tasksWireContract = defineContract({
       stats: liveState({ data: z.custom<TaskStatsData>() }),
     },
   }),
-  delete: fallible({
-    input: deleteTaskInputSchema,
-    data: mutationAckSchema,
-    error: mutationErrorSchema,
-    callTimeoutMs: 0,
-  }),
 });
-
-export type DeleteTaskInput = z.infer<typeof deleteTaskInputSchema>;
-export type TasksWireContract = typeof tasksWireContract;

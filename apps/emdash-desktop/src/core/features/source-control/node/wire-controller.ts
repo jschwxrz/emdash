@@ -1,3 +1,10 @@
+import { gitContract } from '@emdash/core/runtimes/git/api';
+import {
+  runtimeResolveErrorAsError,
+  type HostRuntimesClient,
+  type RuntimeBroker,
+  type RuntimeResolveError,
+} from '@emdash/core/services/runtime-broker/api';
 import { err, ok, type Result } from '@emdash/shared';
 import {
   createLiveJobReplicaCache,
@@ -14,7 +21,7 @@ import {
   type LiveJobEndpointDef,
   type LiveSource,
 } from '@emdash/wire/rpc';
-import { createController, WireError, type CallMeta, type Controller } from '@emdash/wire/rpc';
+import { createController, type CallMeta, type Controller } from '@emdash/wire/rpc';
 import type {
   GitOperationCredentialsLease,
   GitCredentialsService,
@@ -30,18 +37,13 @@ import { hostPathFromNative } from '@core/primitives/desktop-runtime/api';
 import type { ProviderAccountRef } from '@core/primitives/provider-accounts/api';
 import { forwardModelMutation } from '@core/services/runtime-clients/node/forward-live-model';
 import { sourceControlContract } from '../api';
-import {
-  sourceControlGitRuntimeContract as gitContract,
-  throwSourceControlRuntimeResolveError,
-  type SourceControlHostRuntimesClient as HostRuntimesClient,
-  type SourceControlRuntimeBroker,
-  type SourceControlRuntimeResolveError as RuntimeResolveError,
-  type SourceControlWorkspaceIdentity as WorkspaceIdentity,
-  type SourceControlWorkspaceIdentityResolver,
+import type {
+  SourceControlWorkspaceIdentity as WorkspaceIdentity,
+  SourceControlWorkspaceIdentityResolver,
 } from '../api/runtime-adapter';
 
 export type CreateSourceControlWireControllerOptions = Readonly<{
-  runtimes: SourceControlRuntimeBroker;
+  runtimes: Pick<RuntimeBroker, 'client'>;
   workspaceIdentity: SourceControlWorkspaceIdentityResolver;
   projects: Pick<ProjectAttachmentManager, 'requireAttached'>;
   /**
@@ -52,13 +54,12 @@ export type CreateSourceControlWireControllerOptions = Readonly<{
   mintOperationCredentials: GitCredentialsService['mintOperationCredentials'];
   /**
    * The stored push-remote pin from a plain settings read (no repo facts, no
-   * placement context). When absent, push/publish keep main's behavior.
+   * placement context). When absent, push/publish use the remote the renderer sent.
    */
   loadStoredPushRemote?: (projectId: string) => Promise<string | undefined>;
 }>;
 
 export type PushRemoteDecision =
-  | { kind: 'pass' }
   | { kind: 'force'; remote: string }
   | { kind: 'refuse'; remote: string };
 
@@ -69,10 +70,9 @@ export type PushRemoteDecision =
  * pin never reaches any of this.
  */
 export function decidePushRemote(
-  storedPin: string | undefined,
+  storedPin: string,
   remoteNames: readonly string[] | null
 ): PushRemoteDecision {
-  if (!storedPin) return { kind: 'pass' };
   if (remoteNames === null) return { kind: 'force', remote: storedPin };
   return remoteNames.includes(storedPin)
     ? { kind: 'force', remote: storedPin }
@@ -97,18 +97,9 @@ export function createSourceControlWireController(
           git.repository.getDefaultBranch(mapped, callOptions(meta))
         ),
       deletePrRef: (input, meta) =>
-        withRepositoryRuntime(options, input, async (git, mapped) => {
-          try {
-            return await git.repository.deletePrRef(mapped, callOptions(meta));
-          } catch (error) {
-            // Workspace servers before protocol 13.1 do not serve deletePrRef;
-            // best-effort cleanup treats an older server as a quiet no-op.
-            if (error instanceof WireError && error.code === 'UNKNOWN_PROCEDURE') {
-              return ok();
-            }
-            throw error;
-          }
-        }),
+        withRepositoryRuntime(options, input, (git, mapped) =>
+          git.repository.deletePrRef(mapped, callOptions(meta))
+        ),
       fetch: job<typeof sourceControlContract.repository.fetch>((input, context) =>
         runRepositoryJob(
           options,
@@ -199,27 +190,15 @@ function createRepositoryModelProvider({
         project.git.repository.model.state(project.repository, name).asLiveSource()
       ),
     async runMutation(name, envelope) {
-      return withAttachedProject(projects, envelope.key.projectId, async (project) => {
-        try {
-          return await forwardModelMutation(
-            project.git.repository.model,
-            sourceControlContract.repository.model,
-            name,
-            envelope,
-            project.repository
-          );
-        } catch (error) {
-          // Workspace servers before protocol 12.3 do not serve removeRemote.
-          if (error instanceof WireError && error.code === 'UNKNOWN_PROCEDURE') {
-            return err({
-              type: 'git_error' as const,
-              message:
-                'The Emdash workspace server on this machine is too old for this Git action. Update it.',
-            });
-          }
-          throw error;
-        }
-      }) as ReturnType<LiveModelProvider<typeof contract>['runMutation']>;
+      return withAttachedProject(projects, envelope.key.projectId, (project) =>
+        forwardModelMutation(
+          project.git.repository.model,
+          sourceControlContract.repository.model,
+          name,
+          envelope,
+          project.repository
+        )
+      ) as ReturnType<LiveModelProvider<typeof contract>['runMutation']>;
     },
   };
 }
@@ -311,7 +290,7 @@ async function withCheckoutRuntime<T extends { workspaceId: string }, R, E>(
 }
 
 async function withIdentityRuntime<T, E>(
-  runtimes: SourceControlRuntimeBroker,
+  runtimes: Pick<RuntimeBroker, 'client'>,
   identityPromise: Promise<WorkspaceIdentity | null>,
   work: (client: HostRuntimesClient, identity: WorkspaceIdentity) => Promise<Result<T, E>>
 ): Promise<Result<T, E | RuntimeResolveError>> {
@@ -322,13 +301,13 @@ async function withIdentityRuntime<T, E>(
 }
 
 async function resolveRuntimeSource(
-  runtimes: SourceControlRuntimeBroker,
+  runtimes: Pick<RuntimeBroker, 'client'>,
   identityPromise: Promise<WorkspaceIdentity | null>,
   source: (client: HostRuntimesClient, identity: WorkspaceIdentity) => LiveSource
 ): Promise<LiveSource> {
   const identity = await requireIdentity(identityPromise);
   const runtime = await runtimes.client(identity.host);
-  if (!runtime.success) throwSourceControlRuntimeResolveError(runtime.error);
+  if (!runtime.success) throw runtimeResolveErrorAsError(runtime.error);
   return source(runtime.data, identity);
 }
 
@@ -408,7 +387,6 @@ export async function pinnedPushRemotePatch<Rest extends object>(
       message: `Pinned push remote "${decision.remote}" no longer exists.`,
     });
   }
-  if (decision.kind === 'pass') return ok(rest);
   return ok(
     guard === 'publish'
       ? { ...rest, remote: decision.remote }

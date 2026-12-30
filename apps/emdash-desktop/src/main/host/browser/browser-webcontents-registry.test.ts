@@ -1,7 +1,7 @@
 import type { WebContents } from 'electron';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { browserEvents } from '@core/features/browser/node';
-import { desktopHostEvents } from '@core/features/workbench/node';
+import { desktopHostEvents } from '@core/features/workbench/node/event-host';
 import { BrowserWebContentsRegistry } from './browser-webcontents-registry';
 
 const sessionsByPartition = new Map<string, object>();
@@ -11,7 +11,13 @@ vi.mock('electron', () => ({
     fromPartition: (partition: string) => {
       let value = sessionsByPartition.get(partition);
       if (!value) {
-        value = { partition, getUserAgent: () => 'base-ua', clearData: vi.fn() };
+        value = {
+          partition,
+          getUserAgent: () => 'base-ua',
+          clearData: vi.fn(),
+          clearStorageData: vi.fn(),
+          clearCache: vi.fn(),
+        };
         sessionsByPartition.set(partition, value);
       }
       return value;
@@ -24,7 +30,7 @@ vi.mock('@core/features/browser/node', () => ({
     emit: vi.fn(),
   },
 }));
-vi.mock('@core/features/workbench/node', () => ({
+vi.mock('@core/features/workbench/node/event-host', () => ({
   desktopHostEvents: {
     emit: vi.fn(),
   },
@@ -73,10 +79,28 @@ function fakeWebContents(partition: string = PROFILE_PARTITION): FakeWebContents
   return fake as unknown as FakeWebContents;
 }
 
+function createBoundRegistry(): {
+  registry: BrowserWebContentsRegistry;
+  webContents: FakeWebContents;
+} {
+  const registry = new BrowserWebContentsRegistry();
+  registry.registerSession({ browserId: 'browser-1', partition: PROFILE_PARTITION });
+  const webContents = fakeWebContents();
+  registry.handleWebviewAttached(webContents);
+  registry.bindWebContents('browser-1', webContents);
+  return { registry, webContents };
+}
+
 function sessionFor(partition: string): object {
   let value = sessionsByPartition.get(partition);
   if (!value) {
-    value = { partition, getUserAgent: () => 'base-ua', clearData: vi.fn() };
+    value = {
+      partition,
+      getUserAgent: () => 'base-ua',
+      clearData: vi.fn(),
+      clearStorageData: vi.fn(),
+      clearCache: vi.fn(),
+    };
     sessionsByPartition.set(partition, value);
   }
   return value;
@@ -112,7 +136,6 @@ describe('BrowserWebContentsRegistry', () => {
 
     expect(registry.openDevTools('browser-1')).toBe(true);
     expect(first.openDevTools).toHaveBeenCalled();
-    expect(registry.getActiveBrowser()).toBe('browser-2');
   });
 
   it('rejects binding for unknown browsers, unattached or already-bound webContents', () => {
@@ -147,12 +170,7 @@ describe('BrowserWebContentsRegistry', () => {
   });
 
   it('allows OAuth popups as hardened windows and routes tab links in-app', () => {
-    const registry = new BrowserWebContentsRegistry();
-    registry.registerSession({ browserId: 'browser-1', partition: PROFILE_PARTITION });
-
-    const webContents = fakeWebContents();
-    registry.handleWebviewAttached(webContents);
-    registry.bindWebContents('browser-1', webContents);
+    const { webContents } = createBoundRegistry();
 
     const handler = webContents.windowOpenHandler!;
     const popup = handler({
@@ -217,27 +235,15 @@ describe('BrowserWebContentsRegistry', () => {
   });
 
   it('cleans up bindings when the webContents is destroyed', () => {
-    const registry = new BrowserWebContentsRegistry();
-    registry.registerSession({ browserId: 'browser-1', partition: PROFILE_PARTITION });
-
-    const webContents = fakeWebContents();
-    registry.handleWebviewAttached(webContents);
-    registry.bindWebContents('browser-1', webContents);
-    expect(registry.getActiveBrowser()).toBe('browser-1');
+    const { registry, webContents } = createBoundRegistry();
 
     webContents.destroy();
 
-    expect(registry.getActiveBrowser()).toBeNull();
     expect(registry.openDevTools('browser-1')).toBe(false);
   });
 
   it('emits tab navigation shortcuts from focused browser webContents', () => {
-    const registry = new BrowserWebContentsRegistry();
-    registry.registerSession({ browserId: 'browser-1', partition: PROFILE_PARTITION });
-
-    const webContents = fakeWebContents();
-    registry.handleWebviewAttached(webContents);
-    registry.bindWebContents('browser-1', webContents);
+    const { webContents } = createBoundRegistry();
 
     const keyEvent = { preventDefault: vi.fn() };
     webContents.emitEvent('before-input-event', keyEvent, {
@@ -258,12 +264,7 @@ describe('BrowserWebContentsRegistry', () => {
   });
 
   it('emits app shortcuts from focused browser webContents', () => {
-    const registry = new BrowserWebContentsRegistry();
-    registry.registerSession({ browserId: 'browser-1', partition: PROFILE_PARTITION });
-
-    const webContents = fakeWebContents();
-    registry.handleWebviewAttached(webContents);
-    registry.bindWebContents('browser-1', webContents);
+    const { webContents } = createBoundRegistry();
 
     const keyEvent = { preventDefault: vi.fn() };
     webContents.emitEvent('before-input-event', keyEvent, {
@@ -284,13 +285,8 @@ describe('BrowserWebContentsRegistry', () => {
   });
 
   it('does not emit disabled app shortcuts from focused browser webContents', () => {
-    const registry = new BrowserWebContentsRegistry();
+    const { registry, webContents } = createBoundRegistry();
     registry.setKeyboardSettings({ commandPalette: null });
-    registry.registerSession({ browserId: 'browser-1', partition: PROFILE_PARTITION });
-
-    const webContents = fakeWebContents();
-    registry.handleWebviewAttached(webContents);
-    registry.bindWebContents('browser-1', webContents);
 
     const keyEvent = { preventDefault: vi.fn() };
     webContents.emitEvent('before-input-event', keyEvent, {
@@ -310,12 +306,7 @@ describe('BrowserWebContentsRegistry', () => {
   });
 
   it('does not claim text-input-gated shortcuts from browser webContents', () => {
-    const registry = new BrowserWebContentsRegistry();
-    registry.registerSession({ browserId: 'browser-1', partition: PROFILE_PARTITION });
-
-    const webContents = fakeWebContents();
-    registry.handleWebviewAttached(webContents);
-    registry.bindWebContents('browser-1', webContents);
+    const { webContents } = createBoundRegistry();
 
     const keyEvent = { preventDefault: vi.fn() };
     webContents.emitEvent('before-input-event', keyEvent, {
@@ -335,12 +326,7 @@ describe('BrowserWebContentsRegistry', () => {
   });
 
   it('does not consume Escape in focused browser webContents', () => {
-    const registry = new BrowserWebContentsRegistry();
-    registry.registerSession({ browserId: 'browser-1', partition: PROFILE_PARTITION });
-
-    const webContents = fakeWebContents();
-    registry.handleWebviewAttached(webContents);
-    registry.bindWebContents('browser-1', webContents);
+    const { webContents } = createBoundRegistry();
 
     const keyEvent = { preventDefault: vi.fn() };
     webContents.emitEvent('before-input-event', keyEvent, {
@@ -360,12 +346,7 @@ describe('BrowserWebContentsRegistry', () => {
   });
 
   it('does not consume shortcuts ignored in focused browser webContents', () => {
-    const registry = new BrowserWebContentsRegistry();
-    registry.registerSession({ browserId: 'browser-1', partition: PROFILE_PARTITION });
-
-    const webContents = fakeWebContents();
-    registry.handleWebviewAttached(webContents);
-    registry.bindWebContents('browser-1', webContents);
+    const { webContents } = createBoundRegistry();
 
     const keyEvent = { preventDefault: vi.fn() };
     webContents.emitEvent('before-input-event', keyEvent, {
@@ -394,6 +375,34 @@ describe('BrowserWebContentsRegistry', () => {
       | { clearData: ReturnType<typeof vi.fn> }
       | undefined;
     expect(profileSession?.clearData).toHaveBeenCalled();
+  });
+
+  it('clears both storage and cache for a registered browser', async () => {
+    const registry = new BrowserWebContentsRegistry();
+    registry.registerSession({ browserId: 'browser-1', partition: PROFILE_PARTITION });
+
+    await expect(registry.clearData('browser-1', 'storage')).resolves.toBe(true);
+
+    const profileSession = sessionsByPartition.get(PROFILE_PARTITION) as {
+      clearStorageData: ReturnType<typeof vi.fn>;
+      clearCache: ReturnType<typeof vi.fn>;
+    };
+    expect(profileSession.clearStorageData).toHaveBeenCalledWith();
+    expect(profileSession.clearCache).toHaveBeenCalledWith();
+  });
+
+  it('routes cookie and cache clears through clearData', async () => {
+    const registry = new BrowserWebContentsRegistry();
+    registry.registerSession({ browserId: 'browser-1', partition: PROFILE_PARTITION });
+
+    await registry.clearData('browser-1', 'cookies');
+    await registry.clearData('browser-1', 'cache');
+
+    const profileSession = sessionsByPartition.get(PROFILE_PARTITION) as {
+      clearData: ReturnType<typeof vi.fn>;
+    };
+    expect(profileSession.clearData).toHaveBeenNthCalledWith(1, { dataTypes: ['cookies'] });
+    expect(profileSession.clearData).toHaveBeenNthCalledWith(2, { dataTypes: ['cache'] });
   });
 
   it('clears the requested browsing data category across every passed partition', async () => {

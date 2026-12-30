@@ -8,7 +8,6 @@ import { CommitRangeCommitsList } from './commits-list';
 const mocks = vi.hoisted(() => ({ getLog: vi.fn() }));
 
 vi.mock('@core/features/source-control/api/browser/client', () => ({
-  checkoutSelector: (workspaceId: string) => ({ workspaceId }),
   getSourceControlClient: async () => ({ checkout: { getLog: mocks.getLog } }),
 }));
 vi.mock('@core/features/tasks/contributions/browser/task-view-context', () => ({
@@ -25,7 +24,7 @@ vi.mock(
   })
 );
 vi.mock('@core/features/source-control/browser/diff-view/pane-selectors', () => ({
-  activeDiffEntry: () => null,
+  activeDiffResource: () => null,
 }));
 vi.mock('@emdash/ui/react/components', () => ({
   EmptyState: ({ label }: { label: string }) => React.createElement('div', null, label),

@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { scriptsContract } from '#runtimes/scripts/api';
 // oxlint-disable-next-line emdash/core-module-boundaries -- see above
 import type { ScriptRuns, ScriptRunState, StopScriptRunInput } from '#runtimes/scripts/api';
+import { eventually } from './registry-test-support';
 import {
   createScriptsPlaneRunner,
   ScriptRunsObserver,
@@ -17,19 +18,6 @@ import {
 // Unit tests for the observation seam: the observer surfaces run transitions exactly
 // once, and a run vanishing from the model without settling (a scripts worker
 // restart) surfaces as a synthetic cancelled transition.
-
-async function eventually(assertion: () => void, timeoutMs = 5_000): Promise<void> {
-  const started = Date.now();
-  for (;;) {
-    try {
-      assertion();
-      return;
-    } catch (error) {
-      if (Date.now() - started > timeoutMs) throw error;
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    }
-  }
-}
 
 function run(partial: Partial<ScriptRunState> & Pick<ScriptRunState, 'runId'>): ScriptRunState {
   return {
@@ -155,6 +143,24 @@ describe('ScriptRunsObserver', () => {
     expect(seen[0]?.status).toBe('succeeded');
   });
 
+  it('a failed run write is retried and does not poison refresh', async () => {
+    observer.dispose();
+    let attempts = 0;
+    observer = new ScriptRunsObserver({
+      client: wire.client,
+      onRun: async () => {
+        attempts += 1;
+        if (attempts === 1) throw new Error('temporary write failure');
+      },
+    });
+    const observed = run({ runId: 'r1', status: 'succeeded', finishedAt: 2 });
+
+    await expect(observer.settle('/ws/a', observed)).rejects.toThrow('temporary write failure');
+    await expect(observer.settle('/ws/a', observed)).resolves.toBeUndefined();
+    await expect(observer.refresh('/ws/a')).resolves.toMatchObject({});
+    expect(attempts).toBe(2);
+  });
+
   it('a settled run vanishing from the model is not a cancellation', async () => {
     observer.sync(new Set(['/ws/a']));
     states({ workspacePath: '/ws/a' }).update(() => ({
@@ -203,7 +209,7 @@ describe('createScriptsPlaneRunner', () => {
       command: 'pnpm install',
       shellSetup: '',
       env: {},
-    } as never);
+    });
 
     expect(outcome).toMatchObject({ status: 'cancelled' });
     expect(wait).not.toHaveBeenCalled();

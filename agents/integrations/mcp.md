@@ -12,7 +12,11 @@
 
 - MCP server configs are read, adapted, merged, and written across supported agent ecosystems
 - provider-specific config formats are handled through adapters in `src/main/core/mcp/utils/`
-- the renderer MCP UI manages installed servers and catalog entries
+- The shared MCP adapter expects an object for the config root and the server map. It skips
+  malformed maps and individual non-object entries when listing servers. A save refuses to
+  overwrite a malformed map or an entry skipped from the list.
+- the renderer MCP UI manages installed servers and catalog entries. Saving an existing stdio
+  server preserves its original arguments unless the arguments field changes.
 - ACP chats send each new or loaded session the provider's synced servers as `mcpServers`, except
   when the provider's MCP capability sets `agentLoadsConfig`. Such an agent loads its own config
   file and applies its own server review and disable rules. Rovo Dev sets it. The optional
@@ -136,8 +140,8 @@ before starting a different action.
 - Worktree branches stay local to the destination. Normal project lifecycle scripts
   and Git checkout hooks can run when both the root and caller have Full access and
   the request inherits or selects Full access outside plan mode. Restricted worktrees
-  skip these steps, including on retry. Remote restricted worktrees require protocol
-  13.7 or later. On older servers use an existing task or update the server.
+  skip these steps, including on retry. Remote restricted worktrees require the
+  `restrictedWorktrees` capability. Without it, use an existing task or update the server.
 - The desktop assigns stable IDs to the initial prompts of interactive tasks across
   attach and start. Automation queues receive no such authority. The coordinator
   checks the worker's active prompt, turn and generation against the desktop's human

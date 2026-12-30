@@ -27,13 +27,7 @@ function SyncStatusCard({ icon, label, content, actions, status, className }: Sy
   );
 }
 
-function SyncErrorStatusCard({
-  error,
-  actions,
-}: {
-  error: string | null | undefined;
-  actions?: ReactNode;
-}) {
+function SyncErrorStatusCard({ error, actions }: { error: string; actions?: ReactNode }) {
   return (
     <SyncStatusCard
       status="destructive"
@@ -41,8 +35,8 @@ function SyncErrorStatusCard({
       icon={<AlertCircle className="size-3.5 shrink-0 text-foreground-destructive" />}
       label={<span className="font-medium text-foreground-destructive">Sync failed</span>}
       content={
-        <span className="block truncate text-foreground-destructive/80" title={error ?? undefined}>
-          {error ?? 'Unknown error'}
+        <span className="block truncate text-foreground-destructive/80" title={error}>
+          {error}
         </span>
       }
       actions={actions}
@@ -81,6 +75,11 @@ export const PrSyncStatusCard = observer(function PrSyncStatusCard({
     setShowSuccess(false);
   }, [state?.lastSyncedAt, state?.phase, state?.outcome]);
 
+  // Dismissing hides one failure; a new run may fail the same way and must say so.
+  useEffect(() => {
+    if (state?.phase === 'running') setDismissedError(null);
+  }, [state?.phase]);
+
   if (manualError && !canCancelHistory && (!state || state.phase === 'idle')) {
     return <SyncErrorStatusCard error={manualError} />;
   }
@@ -107,7 +106,7 @@ export const PrSyncStatusCard = observer(function PrSyncStatusCard({
       (!canCancelHistory || state?.kind === 'history') && state?.total != null && state.total > 0;
     return (
       <SyncStatusCard
-        icon={<Loader2 className="text-muted-foreground size-3.5 shrink-0 animate-spin" />}
+        icon={<Loader2 className="size-3.5 shrink-0 animate-spin text-muted-foreground" />}
         label={kindLabel}
         content={
           hasProgress

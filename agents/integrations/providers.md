@@ -137,7 +137,9 @@ you select an OrcaRouter model from the OpenCode model picker.
   commands first run with user privileges and may be explicitly retried with passwordless sudo
   after a permission-classified failure. Homebrew and user-local installers must remain
   `never`-elevated.
-- A provider self-update command runs directly as argv against the selected PATH binary. There is no
+- A provider self-update command runs directly as argv against the selected PATH binary. The backend
+  supports it (`agents.update`), but nothing looks up newer versions, so there is currently no UI
+  for it: settings neither checks for nor offers agent updates. There is no
   interpolated shell command and no uninstall/install lifecycle in provider metadata. Future managed
   sources such as Nix should add new source and selection variants without changing runtime spawn
   injection.
@@ -150,6 +152,17 @@ you select an OrcaRouter model from the OpenCode model picker.
   with a `command` field. Overrides accept executable files or PATH names; use a wrapper script for
   commands with arguments, such as `srt claude`.
 - Claude uses deterministic `--session-id` values for conversation isolation.
+- Bob, Continue, Devin, Hermes, Kilo Code, Letta, MiMo Code and OpenCode reopen the latest session
+  when a terminal resume cannot name one (`--continue`, `--resume`, or Letta started without
+  `--new`). Beside another conversation of the provider in the same folder and host that session
+  may be the other one's, so `TuiConversationProvider` starts a new session instead. The TUI
+  runtime does the same before it respawns a crashed agent: when the resume command would not name
+  the session and another conversation of the provider launched in that folder. Kilo Code, MiMo
+  Code and OpenCode report a native `ses…` id through their plugin and resume it with `--session`,
+  so they are guarded only until it is captured. Emdash captures no id from the others, so beside a
+  sibling they start empty on every reopen; alone they resume as before. `cn --resume` reopens the
+  latest Continue session of the host whatever its folder, so every other Continue conversation on
+  the host counts as a sibling.
 - Static plugin model catalogs supply suggestions before a conversation starts. Keep their IDs
   compatible with the provider's ACP catalog and terminal model flag. Preserve saved IDs that are
   absent from the static suggestions; only the live ACP catalog can determine whether a chat
@@ -189,8 +202,10 @@ you select an OrcaRouter model from the OpenCode model picker.
   The initial prompt follows `--` because Bob rejects a positional that looks like an option.
   Emdash never passes `--accept-license` or `--trust`; auto-trusted worktrees are recorded in
   `~/.bob/trustedFolders.json`, and MCP servers sync to `~/.bob/settings/mcp.json`.
-- Rovo Dev runs `rovo run` in terminal mode and `rovo acp` in chat mode. MCP servers sync to
-  `~/.rovo/mcp.json`, the file `rovo mcp` opens, and each new one names its `transport`. An SSE
+- Rovo Dev runs `rovo run` in terminal mode and `rovo acp` in chat mode. A terminal conversation
+  with a model passes it to `rovo run` with `--model`. MCP servers sync to
+  `~/.rovo/mcp.json`, the file `rovo mcp` opens, and each new one names its `transport`.
+  The key in `mcpServers` identifies the server. A nested `name` is preserved as metadata. An SSE
   server keeps `transport: "sse"` when it is saved again. A command server with no `transport`
   is stdio to Rovo, so a server without one gets none added while it stays a command or URL
   server. Rovo loads synced servers itself (`agentLoadsConfig`), so review and

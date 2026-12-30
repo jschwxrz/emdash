@@ -7,36 +7,17 @@ import {
   executeDeleteWorktree,
   isCreatedByRegistry,
   leftoverRemovalRefusal,
+  replacedWorktreeRefusal,
   type DeleteWorktreeExecution,
 } from './delete-worktree';
 import { createRegistryGitContext } from './git-context';
+import { WorktreeWriteLocks } from './git-schedule';
+import { exists, git } from './registry-test-support';
 
 // A `git worktree remove --force` that fails part-way (a busy or unwritable file) has already
 // deleted the worktree's admin entry, so the directory stays with a `.git` file git no longer
 // resolves. Deleting the record again finishes that removal, and refuses everything else with
 // a reason saying what was found. Each refusal below is reached only through its own check.
-
-function git(cwd: string, ...args: string[]): string {
-  return execFileSync('git', args, {
-    cwd,
-    encoding: 'utf8',
-    env: {
-      ...process.env,
-      GIT_AUTHOR_NAME: 'Test',
-      GIT_AUTHOR_EMAIL: 'test@example.com',
-      GIT_COMMITTER_NAME: 'Test',
-      GIT_COMMITTER_EMAIL: 'test@example.com',
-      GIT_TERMINAL_PROMPT: '0',
-    },
-  }).trim();
-}
-
-async function exists(target: string): Promise<boolean> {
-  return fs.lstat(target).then(
-    () => true,
-    () => false
-  );
-}
 
 function canMount(): boolean {
   if (process.platform !== 'linux') return false;
@@ -91,8 +72,7 @@ function execution(
     git: gitContext,
     repositoryPath: repo,
     worktreePath,
-    deleteBranch: true,
-    branchHint: `branch-${path.basename(worktreePath)}`,
+    branchToDelete: `branch-${path.basename(worktreePath)}`,
     createdByRegistry: true,
     ...overrides,
   };
@@ -150,6 +130,84 @@ describe('deleting a worktree left behind by a failed removal', () => {
     );
     expect(isCreatedByRegistry({ ...created, lastCreateOutcome: null })).toBe(false);
   });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'returns a failure when the late path check is unreadable',
+    async () => {
+      const worktree = path.join(root, 'late-path-check');
+      git(repo, 'worktree', 'add', '-b', 'late-path-check', worktree, 'main');
+      const mode = (await fs.stat(root)).mode & 0o777;
+      class UnreadablePathLocks extends WorktreeWriteLocks {
+        override async withWriter<T>(key: string, task: () => Promise<T> | T): Promise<T> {
+          void key;
+          await fs.chmod(root, 0o000);
+          try {
+            return await task();
+          } finally {
+            await fs.chmod(root, mode);
+          }
+        }
+      }
+      const context = { ...gitContext, locks: new UnreadablePathLocks() };
+
+      await expect(
+        executeDeleteWorktree(execution(worktree, { git: context }))
+      ).resolves.toMatchObject({
+        status: 'failed',
+        class: 'transient',
+        message: expect.stringContaining('EACCES'),
+      });
+      expect(await exists(worktree)).toBe(true);
+    }
+  );
+});
+
+describe('a record without an admin name whose path leads through a link', () => {
+  async function linkedPool() {
+    git(repo, 'worktree', 'add', '-b', 'branch-wt', path.join(root, 'pool', 'wt'), 'main');
+    git(repo, 'worktree', 'add', '-b', 'sibling', path.join(root, 'other', 'wt'), 'main');
+    return path.join(root, 'pool', 'wt');
+  }
+
+  it('refuses a sibling reached through a replaced parent directory', async () => {
+    const worktree = await linkedPool();
+    await fs.rm(path.join(root, 'pool'), { recursive: true });
+    await fs.symlink(path.join(root, 'other'), path.join(root, 'pool'), 'junction');
+
+    expect(
+      await executeDeleteWorktree(execution(worktree, { unfinishedBranch: 'branch-wt' }))
+    ).toMatchObject({ status: 'failed', class: 'terminal' });
+    expect(await exists(path.join(root, 'other', 'wt', 'README.md'))).toBe(true);
+  });
+
+  it('removes its own worktree through a linked parent, by recorded path or unfinished branch', async () => {
+    const worktree = await linkedPool();
+    await fs.rename(path.join(root, 'pool'), path.join(root, 'moved'));
+    await fs.symlink(path.join(root, 'moved'), path.join(root, 'pool'), 'junction');
+    expect(await replacedWorktreeRefusal(execution(worktree))).toBeNull();
+
+    git(repo, 'worktree', 'repair', path.join(root, 'moved', 'wt'));
+    expect(await replacedWorktreeRefusal(execution(worktree))).toContain('a link');
+    expect(
+      await executeDeleteWorktree(execution(worktree, { unfinishedBranch: 'branch-wt' }))
+    ).toEqual({ status: 'succeeded' });
+    expect(await exists(path.join(root, 'moved', 'wt'))).toBe(false);
+  });
+});
+
+describe('a record path replaced by a link to a sibling that took over its branch', () => {
+  it.each([undefined, 'branch-wt'])('refuses (unfinished branch %s)', async (unfinishedBranch) => {
+    const worktree = path.join(root, 'wt');
+    const sibling = path.join(root, 'sibling');
+    git(repo, 'worktree', 'add', '-b', 'branch-wt', sibling, 'main');
+    await fs.symlink(sibling, worktree, 'junction');
+
+    expect(await executeDeleteWorktree(execution(worktree, { unfinishedBranch }))).toMatchObject({
+      status: 'failed',
+      class: 'terminal',
+    });
+    expect(await exists(path.join(sibling, 'README.md'))).toBe(true);
+  });
 });
 
 describe('leftover refusals', () => {
@@ -158,8 +216,8 @@ describe('leftover refusals', () => {
 
   it('a path through a symbolic link: the directory itself or an ancestor', async () => {
     const leftover = await makeLeftover(repo, path.join(root, 'wt'));
-    await fs.symlink(leftover, path.join(root, 'alias'));
-    await fs.symlink(root, path.join(outside, 'root-alias'));
+    await fs.symlink(leftover, path.join(root, 'alias'), 'junction');
+    await fs.symlink(root, path.join(outside, 'root-alias'), 'junction');
     expect(await refusal(path.join(root, 'alias'))).toBe('its path passes through a symbolic link');
     expect(await refusal(path.join(outside, 'root-alias', 'wt'))).toBe(
       'its path passes through a symbolic link'
@@ -224,6 +282,23 @@ describe('leftover refusals', () => {
     await fs.mkdir(adminEntry, { recursive: true });
     expect(await refusal(leftover)).toBe(`git still has its admin entry ${adminEntry}`);
   });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'an unreadable admin entry refuses removal',
+    async () => {
+      const leftover = await makeLeftover(repo, path.join(root, 'wt'));
+      const adminParent = path.join(repo, '.git', 'worktrees');
+      await fs.chmod(adminParent, 0o000);
+      try {
+        const result = await executeDeleteWorktree(execution(leftover));
+        expect(result).toMatchObject({ status: 'failed' });
+        expect(result.status === 'failed' && result.message).toContain('could not be checked');
+        expect(await exists(leftover)).toBe(true);
+      } finally {
+        await fs.chmod(adminParent, 0o755);
+      }
+    }
+  );
 
   it('a worktree git lists that it is, contains or sits inside, also of other repositories', async () => {
     // Listed itself: a live worktree whose .git file was pointed at a missing entry.
@@ -299,7 +374,7 @@ describe('leftover refusals', () => {
     // Below a link is never scanned or deleted: a repository there does not refuse.
     await fs.rm(path.join(leftover, 'modules'), { recursive: true });
     await makeRepo(path.join(outside, 'linked-repo'));
-    await fs.symlink(path.join(outside, 'linked-repo'), path.join(leftover, 'linked'));
+    await fs.symlink(path.join(outside, 'linked-repo'), path.join(leftover, 'linked'), 'junction');
     expect(await refusal(leftover)).toBeNull();
   });
 
@@ -314,6 +389,23 @@ describe('leftover refusals', () => {
       await fs.chmod(locked, 0o755);
     }
   });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'a filesystem error during path validation is a classified failure',
+    async () => {
+      const locked = path.join(root, 'locked');
+      await fs.mkdir(locked);
+      await fs.chmod(locked, 0o000);
+      try {
+        const result = await executeDeleteWorktree(
+          execution(path.join(locked, 'worktree'), { worktreePath: path.join(locked, 'worktree') })
+        );
+        expect(result).toMatchObject({ status: 'failed', class: 'transient' });
+      } finally {
+        await fs.chmod(locked, 0o755);
+      }
+    }
+  );
 
   // Needs mount privileges, e.g. `unshare -rm pnpm exec vitest run <this file>`; skipped otherwise.
   it.skipIf(!canMount())('a mount point below it', async () => {

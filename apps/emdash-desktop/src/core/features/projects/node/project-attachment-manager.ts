@@ -193,13 +193,14 @@ export class ProjectAttachmentManagerService implements ProjectAttachmentManager
     if (!entry) return;
     const cleanup = await Promise.allSettled([
       this.cancelAttempt(entry),
-      this.disposeProvider(entry),
+      // The settings that say whether to keep sessions running were replaced too, so keep them.
+      this.disposeProvider(entry, cause === 'database-replaced' ? 'detach' : undefined),
       entry.hostScope?.dispose() ?? Promise.resolve(),
     ]);
     entry.hostScope = undefined;
     entry.project = undefined;
     entry.state.set({ kind: 'absent' });
-    if (cause !== 'deletion' && cause !== 'owner-released' && cause !== 'shutdown') {
+    if (cause !== 'deletion') {
       await this.initializeEntry(entry);
     }
     for (const result of cleanup) {
@@ -210,6 +211,12 @@ export class ProjectAttachmentManagerService implements ProjectAttachmentManager
         error: result.reason,
       });
     }
+  }
+
+  async invalidateAll(cause: AttachmentInvalidationCause): Promise<void> {
+    await Promise.allSettled(
+      [...this.entries.keys()].map((projectId) => this.invalidate(projectId, cause))
+    );
   }
 
   on<K extends keyof ProjectAttachmentManagerHooks>(
@@ -417,11 +424,14 @@ export class ProjectAttachmentManagerService implements ProjectAttachmentManager
         !ready.success ||
         ready.data.generation !== attempt.hostGeneration
       ) {
-        if (entry.attempt === attempt) {
+        uncommittedProvider = undefined;
+        try {
+          // Disposal stops the project's tasks and previews, so it must end before a new attempt
+          // can attach and start others.
+          await opened.data.dispose();
+        } finally {
           this.rejectStaleAttempt(entry, attempt, currentProject);
         }
-        uncommittedProvider = undefined;
-        await opened.data.dispose();
         return;
       }
       entry.attempt = undefined;
@@ -485,10 +495,8 @@ export class ProjectAttachmentManagerService implements ProjectAttachmentManager
     if (entry.attempt !== attempt) return;
     entry.attempt = undefined;
     entry.project = currentProject;
-    entry.state.set({
-      kind: 'absent',
-      attemptedHostGeneration: attempt.hostGeneration,
-    });
+    // The attempt used an outdated record, so this generation stays open for the current one.
+    entry.state.set({ kind: 'absent' });
     void attempt.scope.dispose();
     if (currentProject) this.bindHost(entry, currentProject);
   }
@@ -508,13 +516,13 @@ export class ProjectAttachmentManagerService implements ProjectAttachmentManager
     await attempt.scope.dispose();
   }
 
-  private async disposeProvider(entry: AttachmentEntry): Promise<void> {
+  private async disposeProvider(entry: AttachmentEntry, mode?: 'detach'): Promise<void> {
     const provider = entry.provider;
     if (!provider) return;
     entry.provider = undefined;
     entry.providerReleased = true;
     try {
-      await provider.dispose();
+      await provider.dispose(mode);
     } finally {
       this.hooks.callHookBackground('projectClosed', entry.projectId);
     }

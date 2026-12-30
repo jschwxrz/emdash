@@ -58,6 +58,5 @@ export type AttachmentInvalidationCause =
   | 'deletion'
   | 'relink'
   | 'repository-changed'
-  | 'retry'
-  | 'owner-released'
-  | 'shutdown';
+  /** An import replaced every row, the Project's own settings included. */
+  | 'database-replaced';

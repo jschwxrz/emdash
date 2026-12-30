@@ -23,17 +23,16 @@ export type DeleteWorkspaceInput = z.infer<typeof deleteWorkspaceInputSchema>;
 
 export const deleteWorktreeInputSchema = z.object({
   workspaceId: z.string().min(1),
-  /** The branch is deletable independently of its worktree. */
+  /**
+   * Also delete the branch the worktree was created with. A branch checked out there later is
+   * never deleted.
+   */
   deleteBranch: z.boolean().default(false),
+  /** That branch, for a record that does not know its own creation (registered or adopted). */
+  branch: z.string().min(1).optional(),
 });
 export type DeleteWorktreeInput = z.infer<typeof deleteWorktreeInputSchema>;
 
-/**
- * Fast-forward one worktree's checkout to `sourceRef` fetched from `remote` (spec:
- * pr-workspace-model staleness, manual update). Instruction-as-input: the host never
- * reads the durable record's `gitSetup` for this verb, which is what makes workspaces
- * created before the model shipped updatable with the exact same call.
- */
 export const updateWorktreeInputSchema = z.object({
   workspaceId: z.string().min(1),
   remote: z.string().min(1),

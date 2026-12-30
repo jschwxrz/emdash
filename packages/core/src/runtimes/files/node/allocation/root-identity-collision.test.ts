@@ -11,16 +11,15 @@ import {
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { ok } from '@emdash/shared';
 import { client, connect, memoryTransportPair, serve } from '@emdash/wire/rpc';
 import { peek } from '@emdash/wire/state';
-import { afterEach, describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { ROOT_RELATIVE_PATH } from '#primitives/path/api';
 import { filesContract, listingEntryKey, type FolderListing } from '#runtimes/files/api';
 import { createFilesController } from '#runtimes/files/node/api/controller';
 import { FilesRuntime } from '#runtimes/files/node/files-runtime';
-import { runtimeRoot } from '#runtimes/files/node/testing/paths';
-import type { IWatchService } from '#services/fs-watch/api';
+import { makeRoot, runtimeRoot } from '#runtimes/files/node/testing/paths';
+import { SilentWatcher } from '#runtimes/files/node/testing/watchers';
 import { FilesAllocationGraph } from './allocation-graph';
 import { resolveAbsoluteFileLocation, resolveRootIdentity } from './identity';
 
@@ -140,12 +139,6 @@ const OPERATIONS: Operation[] = [
   },
 ];
 
-const cleanup: string[] = [];
-
-afterEach(async () => {
-  await Promise.all(cleanup.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
-});
-
 /**
  * Why two look-alike names cannot be two directories under the temp directory, or null when they
  * can. Decided by the file system, not the platform: default macOS volumes (APFS, HFS+) store both
@@ -201,6 +194,20 @@ describe('files root identity of look-alike directories', () => {
           await expect(
             api.fs.readText({ path: at(layout.project, 'secret.css') })
           ).resolves.toMatchObject({ success: true, data: { content: PROJECT_CSS } });
+        } finally {
+          await dispose();
+        }
+      });
+
+      test('serves the project its own file through a relative symlink inside it', async () => {
+        const layout = await makeLayout(project, sibling);
+        // Windows allows links to files only with an extra permission.
+        await symlink('../secret.css', path.join(layout.project, 'sub', 'via-sub.css'));
+        const { api, dispose } = await makeRuntime();
+        try {
+          await expect(
+            api.fs.readText({ path: at(layout.project, 'to-out/secret.css') })
+          ).resolves.toMatchObject({ success: true, data: { content: SIBLING_CSS } });
           await expect(
             api.fs.readText({ path: at(layout.project, 'sub/via-sub.css') })
           ).resolves.toMatchObject({ success: true, data: { content: PROJECT_CSS } });
@@ -314,7 +321,7 @@ describe('files root identity of one directory', () => {
       const real = path.join(base, CAFE_NFC);
       const alias = path.join(base, CAFE_NFD);
       await mkdir(real);
-      await symlink(real, alias, 'dir');
+      await symlink(real, alias, 'junction');
       await writeFile(path.join(real, 'a.txt'), 'a');
 
       const viaReal = await resolveRootIdentity(runtimeRoot(real));
@@ -355,9 +362,7 @@ describe('files root identity of one directory', () => {
 type Layout = { project: string; sibling: string };
 
 async function makeBase(): Promise<string> {
-  const base = await realpath(await mkdtemp(path.join(tmpdir(), 'emdash-files-rootid-')));
-  cleanup.push(base);
-  return base;
+  return makeRoot('emdash-files-rootid-');
 }
 
 async function makeLayout(project: string, sibling: string): Promise<Layout> {
@@ -368,8 +373,7 @@ async function makeLayout(project: string, sibling: string): Promise<Layout> {
   await mkdir(path.join(layout.project, 'sub'), { recursive: true });
   await writeFile(path.join(layout.project, 'secret.css'), PROJECT_CSS);
   await writeFile(path.join(layout.project, 'only-in-project.txt'), 'project\n');
-  await symlink(layout.sibling, path.join(layout.project, 'to-out'), 'dir');
-  await symlink('../secret.css', path.join(layout.project, 'sub', 'via-sub.css'));
+  await symlink(layout.sibling, path.join(layout.project, 'to-out'), 'junction');
   // The filesystem keeps the two names apart; otherwise this test proves nothing.
   expect(await realpath(layout.project)).not.toBe(await realpath(layout.sibling));
   return layout;
@@ -397,13 +401,4 @@ async function makeRuntime() {
       await runtime.dispose();
     },
   };
-}
-
-/** Accepts watch registrations but never reports any filesystem events. */
-class SilentWatcher implements IWatchService {
-  watch() {
-    return { ready: async () => ok(undefined), release: async () => {} };
-  }
-
-  async dispose(): Promise<void> {}
 }

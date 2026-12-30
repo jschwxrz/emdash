@@ -19,6 +19,7 @@ import {
   legacyProjectConfigSchema,
   type LegacyBaseProjectSettings,
 } from './legacy-stored-project-settings';
+import { isStoredProjectSettingsReadable } from './stored-settings';
 
 export type AncientProjectConfigMigrationArgs = {
   projectId: string;
@@ -135,8 +136,10 @@ export async function migrateAncientProjectConfig({
 
   if (legacy && !shareableAlreadyMigrated) {
     if ((await git?.isFileCleanlyTracked(configPath)) === false) {
-      const legacyShareable = emdashConfigSchema.parse(legacy);
-      nextShareable = legacyShareable;
+      // Commands stay in the file: copied into personal settings, they would run without the
+      // approval that `.emdash.json` commands need.
+      const { preservePatterns } = emdashConfigSchema.parse(legacy);
+      nextShareable = preservePatterns === undefined ? {} : { preservePatterns };
     }
   }
 
@@ -156,7 +159,11 @@ export async function migrateAncientProjectConfig({
         }
       );
     }
-    if (!latest.legacyConfigMigratedAt) {
+    // An unreadable row stays as it is, and stays unmigrated, until a save replaces it.
+    if (
+      !latest.legacyConfigMigratedAt &&
+      isStoredProjectSettingsReadable(latest.baseProjectSettingsJson)
+    ) {
       const latestBase = readJson(
         latest.baseProjectSettingsJson,
         legacyBaseProjectSettingsSchema,

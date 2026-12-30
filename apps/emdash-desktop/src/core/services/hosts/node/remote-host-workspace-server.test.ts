@@ -1,10 +1,12 @@
 import { PROTOCOL_VERSION, type WireInitializeResult } from '@emdash/core/workspace-server';
 import { createScope } from '@emdash/shared/concurrency';
+import { TimeoutError } from '@emdash/shared/scheduling';
 import { deferred } from '@emdash/shared/testing';
 import { defineContract } from '@emdash/wire/rpc';
 import { peek } from '@emdash/wire/state';
 import { createTestWire } from '@emdash/wire/testing';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
+import { SshConnectionFailure } from '@core/primitives/ssh/api/node/connection-control';
 import { hostsContract } from '../api/contract';
 import { RemoteHostWorkspaceServer } from './remote-host-workspace-server';
 import { HostStateModel } from './state-model';
@@ -107,7 +109,9 @@ describe('RemoteHostWorkspaceServer', () => {
 
   it('reports an installed but unreachable workspace server as stopped', async () => {
     const fixture = createFixture();
-    fixture.wire.dialOnce.mockRejectedValueOnce(new Error('socket missing'));
+    fixture.wire.dialOnce.mockRejectedValueOnce(
+      new Error('(SSH) Channel open failure: open failed')
+    );
 
     await fixture.operations.refresh();
 
@@ -117,6 +121,20 @@ describe('RemoteHostWorkspaceServer', () => {
       latestVersion: '1.2.4',
       updateAvailable: true,
     });
+    await fixture.dispose();
+  });
+
+  it.each([
+    ['a dial timeout', new TimeoutError(5_000)],
+    ['an SSH disconnect', new SshConnectionFailure('transport', 'SSH connection dropped')],
+  ])('%s as a failed refresh instead of stopped', async (_name, error) => {
+    const fixture = createFixture();
+    fixture.wire.dialOnce.mockRejectedValueOnce(error);
+
+    await expect(fixture.operations.refresh()).resolves.toBeUndefined();
+
+    expect(fixture.status('ssh-1')).toMatchObject({ status: 'failed' });
+    expect(fixture.status('ssh-1')?.status).not.toBe('stopped');
     await fixture.dispose();
   });
 
@@ -165,21 +183,24 @@ describe('RemoteHostWorkspaceServer', () => {
     await fixture.dispose();
   });
 
-  it('preserves the latest available version when latest-version resolution fails', async () => {
+  it('preserves a cached latest version when forced resolution fails', async () => {
     const fixture = createFixture();
+    await fixture.operations.refresh();
     fixture.installer.availableVersion.mockRejectedValueOnce(new Error('metadata unavailable'));
 
-    await fixture.operations.refresh();
+    await fixture.operations.refresh({ force: true });
 
     expect(fixture.status('ssh-1')).toEqual({
       status: 'healthy',
       version: '1.2.3',
+      latestVersion: '1.2.4',
+      updateAvailable: true,
       startedAt: 100,
     });
     await fixture.dispose();
   });
 
-  it('publishes an older fallback version without offering a downgrade', async () => {
+  it('does not offer a downgrade when the latest version is older', async () => {
     const fixture = createFixture();
     fixture.installer.installedVersion.mockResolvedValue('1.2.4-canary.42');
     fixture.installer.availableVersion.mockResolvedValue('1.2.3');
@@ -214,13 +235,12 @@ describe('RemoteHostWorkspaceServer', () => {
     await fixture.dispose();
   });
 
-  it('invalidates the wire client before stopping the daemon', async () => {
+  it('stops the daemon and publishes the stopped state', async () => {
     const fixture = createFixture();
 
     await fixture.operations.stop();
 
     expect(fixture.provision.drop).toHaveBeenCalledWith();
-    expect(fixture.wire.invalidateConnection).toHaveBeenCalledWith('ssh-1');
     expect(fixture.daemon.stop).toHaveBeenCalledOnce();
     expect(fixture.status('ssh-1')).toEqual({ status: 'stopped', version: '1.2.3' });
     await fixture.dispose();
@@ -261,7 +281,6 @@ describe('RemoteHostWorkspaceServer', () => {
       expect(fixture.daemon.start).not.toHaveBeenCalled();
       expect(fixture.daemon.stop).not.toHaveBeenCalled();
       expect(fixture.wire.dialOnce).not.toHaveBeenCalled();
-      expect(fixture.wire.invalidateConnection).not.toHaveBeenCalled();
       await fixture.dispose();
     }
   );
@@ -288,7 +307,6 @@ function createFixture(options: { platform?: 'posix' | 'win32' } = {}) {
   };
   const wire = {
     dialOnce: vi.fn(async () => handshake()),
-    invalidateConnection: vi.fn(async () => {}),
   };
   const provision = {
     drop: vi.fn(),
@@ -312,7 +330,7 @@ function createFixture(options: { platform?: 'posix' | 'win32' } = {}) {
     wire,
     provision,
     status(connectionId: string) {
-      return state.snapshot()[connectionId];
+      return state.get(connectionId);
     },
     async dispose() {
       state.dispose();

@@ -64,7 +64,9 @@ class Real {
       },
     };
     this.manager = new TaskSessionManager({
-      db: {} as never,
+      // No task but the mounted ones: tasks that were not opened are covered by
+      // task-session-shared-workspace.property.db.test.ts.
+      db: { select: () => ({ from: () => ({ where: async () => [] }) }) } as never,
       deactivateWorkspaceParticipants: async () => undefined,
       workspaceIdentity: {
         resolve: async (workspaceId: string) => ({
@@ -80,12 +82,10 @@ class Real {
     } as never);
   }
 
-  task(taskId: TaskId, taskBranch: string | undefined): TaskProvider {
+  task(taskId: TaskId): TaskProvider {
     const bump = (map: Map<TaskId, number>) => map.set(taskId, (map.get(taskId) ?? 0) + 1);
     return {
       taskId,
-      taskBranch,
-      sourceBranch: taskBranch && 'main',
       conversations: {
         detachAll: async () => void bump(this.detached),
         destroyAll: async () => void bump(this.destroyed),
@@ -97,7 +97,6 @@ class Real {
     return new ProjectProvider(
       { id: projectId, path: `/repo/${projectId}` } as never,
       {
-        kind: 'local',
         settings: { resolveTmux: async () => ({ value: tmux }) },
         repoFacts: { dispose: async () => undefined },
       } as never,
@@ -166,8 +165,7 @@ class Register implements fc.AsyncCommand<Model, Real> {
   constructor(
     readonly taskId: TaskId,
     readonly project: ProjectId,
-    readonly workspace: (typeof WORKSPACES)[number],
-    readonly taskBranch: string | undefined
+    readonly workspace: (typeof WORKSPACES)[number]
   ) {}
   check(model: Readonly<Model>): boolean {
     return !model.mounted.has(this.taskId);
@@ -176,14 +174,14 @@ class Register implements fc.AsyncCommand<Model, Real> {
     const workspaceId = `${this.project}:${this.workspace}`;
     await real.manager.registerTask(
       this.taskId,
-      { taskProvider: real.task(this.taskId, this.taskBranch), persistData: { workspaceId } },
+      { taskProvider: real.task(this.taskId), persistData: { workspaceId } },
       this.project
     );
     model.mounted.set(this.taskId, { project: this.project, workspaceId });
     expect(real.manager.getWorkspaceId(this.taskId)).toBe(workspaceId);
   }
   toString(): string {
-    return `register(${this.taskId}, ${this.project}:${this.workspace}, branch=${this.taskBranch ?? '-'})`;
+    return `register(${this.taskId}, ${this.project}:${this.workspace})`;
   }
 }
 
@@ -230,18 +228,9 @@ class CloseProject implements fc.AsyncCommand<Model, Real> {
 const taskArb = fc.constantFrom(...TASKS);
 const commandsArb = fc.commands(
   [
-    // Worktree tasks carry a task branch; directory tasks do not.
     fc
-      .tuple(
-        taskArb,
-        fc.constantFrom(...PROJECTS),
-        fc.constantFrom(...WORKSPACES),
-        fc.constantFrom(undefined, 'emdash/task-a', 'feature/x')
-      )
-      .map(
-        ([taskId, project, workspace, taskBranch]) =>
-          new Register(taskId, project, workspace, taskBranch)
-      ),
+      .tuple(taskArb, fc.constantFrom(...PROJECTS), fc.constantFrom(...WORKSPACES))
+      .map(([taskId, project, workspace]) => new Register(taskId, project, workspace)),
     fc
       .tuple(taskArb, fc.constantFrom<Mode>('detach', 'terminate', 'archive'))
       .map(([taskId, mode]) => new Teardown(taskId, mode)),

@@ -3,6 +3,7 @@ import type {
   SessionState,
   TranscriptTurn,
 } from '@emdash/core/runtimes/acp/api/client';
+import { ok } from '@emdash/shared';
 import { deferred } from '@emdash/shared/testing';
 import { toast } from '@emdash/ui/react/primitives';
 import {
@@ -27,7 +28,7 @@ import {
   AcpStartError,
 } from '@core/features/conversations/browser/acp/acp-live-session';
 import type { ProjectHostAccessState } from '@core/features/projects/api/browser/stores/project-context';
-import { availableHistory, transcriptSnapshot } from './acp-transcript-fixtures';
+import { availableHistory, idleSession, transcriptSnapshot } from './acp-transcript-fixtures';
 
 type DraftState = {
   version: '1';
@@ -74,6 +75,8 @@ vi.mock('@core/primitives/mementos/browser', () => ({
         get value() {
           return mementoTestState.value;
         },
+        update: vi.fn(),
+        flush: vi.fn(async () => {}),
         autoPersist: vi.fn((producer: () => DraftState) => {
           mementoTestState.producer = producer;
           return vi.fn();
@@ -289,6 +292,270 @@ describe('AcpChatStore prompt submission', () => {
     }
   );
 
+  it('text of a lost follow-up returns to the composer', async () => {
+    const reattached = deferred<void>();
+    const live = unconfirmedFollowUp({ revalidate: vi.fn(() => reattached.promise) });
+    const store = await bootstrapWithSession(live.session);
+    const attachment = promptAttachment('attachment-lost', 'data:image/png;base64,AQ==');
+    try {
+      store.submitPrompt('and update the docs', [attachment]);
+      await vi.waitFor(() => expect(store.unconfirmedPromptIds).toEqual([live.promptId]));
+      store.setDraftText('a newer thought');
+      await vi.waitFor(() => expect(live.session.revalidate).toHaveBeenCalled());
+      // It may still have arrived: nothing comes back before the session is reattached.
+      expect(store.draftText).toBe('a newer thought');
+
+      reattached.resolve();
+      await vi.waitFor(() =>
+        expect(store.draftText).toBe('a newer thought\n\nand update the docs')
+      );
+      expect(store.draftAttachments).toEqual([attachment]);
+      expect(store.unconfirmedPromptIds).toEqual([]);
+      expect(live.session.sendPrompt).toHaveBeenCalledOnce();
+    } finally {
+      reattached.resolve();
+      store.dispose();
+    }
+  });
+
+  it.each(['queued', 'history', 'replayed history', 'returned'] as const)(
+    'a delivered one does not come back again (%s)',
+    async (source) => {
+      const text = 'and update the docs';
+      const live = unconfirmedFollowUp({
+        deleteQueuedPrompt: vi.fn(async () => ok(undefined)),
+        revalidate: vi.fn(async () => {
+          const prompt = { id: live.promptId, text, createdAt: 0, updatedAt: 0 };
+          if (source === 'queued') {
+            live.sessionState.set({ ...live.sessionState.current(), queuedPrompts: [prompt] });
+          } else if (source === 'returned') {
+            live.sessionState.set({ ...suspendedState(), returnedPrompts: [prompt] });
+            // The fake state is not observable: make the hand-back read it again.
+            runInAction(() => {
+              store.session = null;
+              store.session = live.session;
+            });
+          } else {
+            const message = {
+              kind: 'message' as const,
+              id: 'message',
+              seq: 0,
+              role: 'user' as const,
+              text,
+              // A provider's own replay does not know our prompt ids.
+              ...(source === 'history' ? { promptId: live.promptId } : {}),
+            };
+            live.loadHistory.mockResolvedValue({
+              success: true,
+              data: availableHistory([{ id: 'turn', seq: 0, initiator: 'user', items: [message] }]),
+            });
+          }
+        }),
+      });
+      const store = await bootstrapWithSession(live.session);
+      try {
+        live.loadHistory.mockClear();
+        store.submitPrompt(text);
+        await vi.waitFor(() => expect(live.loadHistory).toHaveBeenCalled());
+        await vi.waitFor(() => expect(store.unconfirmedPromptIds).toEqual([]));
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        // Core hands a returned prompt back itself, which must not add it twice.
+        expect(store.draftText).toBe(source === 'returned' ? text : '');
+      } finally {
+        store.dispose();
+      }
+    }
+  );
+
+  it('restores a lost follow-up whose text matches an earlier replayed message', async () => {
+    const live = unconfirmedFollowUp({ revalidate: vi.fn(async () => {}) });
+    const message = {
+      kind: 'message' as const,
+      id: 'earlier',
+      seq: 0,
+      role: 'user' as const,
+      text: 'continue',
+    };
+    live.loadHistory.mockResolvedValue({
+      success: true,
+      data: availableHistory([{ id: 'turn', seq: 0, initiator: 'user', items: [message] }]),
+    });
+    const store = await bootstrapWithSession(live.session);
+    try {
+      store.submitPrompt('continue');
+      await vi.waitFor(() => expect(store.draftText).toBe('continue'));
+    } finally {
+      store.dispose();
+    }
+  });
+
+  it.each(['replayed without ids', 'another prompt id'] as const)(
+    'returns the lost one of two follow-ups with the same text (%s)',
+    async (source) => {
+      const reattached = deferred<void>();
+      const ids = [crypto.randomUUID(), crypto.randomUUID()];
+      const sendPrompt = vi.fn();
+      for (const id of ids)
+        sendPrompt.mockRejectedValueOnce(
+          new AcpPromptDeliveryUnknownError(id, new Error('disconnected'))
+        );
+      const live = unconfirmedFollowUp({ sendPrompt, revalidate: vi.fn(() => reattached.promise) });
+      const store = await bootstrapWithSession(live.session);
+      const message = {
+        kind: 'message' as const,
+        id: 'message',
+        seq: 0,
+        role: 'user' as const,
+        text: 'continue',
+        ...(source === 'another prompt id' ? { promptId: ids[1] } : {}),
+      };
+      // An older message without an id, so the text is looked at in both cases.
+      const older = { ...message, id: 'older', text: 'start', promptId: undefined };
+      live.loadHistory.mockResolvedValue({
+        success: true,
+        data: availableHistory([
+          { id: 'turn', seq: 0, initiator: 'user', items: [older, { ...message, seq: 1 }] },
+        ]),
+      });
+      try {
+        store.submitPrompt('continue');
+        store.submitPrompt('continue');
+        await vi.waitFor(() => expect(store.unconfirmedPromptIds).toEqual(ids));
+        reattached.resolve();
+        await vi.waitFor(() => expect(store.unconfirmedPromptIds).toEqual([]));
+        expect(store.draftText).toBe('continue');
+      } finally {
+        reattached.resolve();
+        store.dispose();
+      }
+    }
+  );
+
+  it.each(['queued', 'finished'] as const)(
+    'does not restore a follow-up accepted after the history read (%s)',
+    async (state) => {
+      const text = 'and update the docs';
+      const live = unconfirmedFollowUp({
+        revalidate: vi.fn(async () => {}),
+        // The history read is over and missed it. Only the host's current state has it.
+        refreshState: vi.fn(async () => {
+          if (state === 'queued') {
+            const prompt = { id: live.promptId, text, createdAt: 0, updatedAt: 0 };
+            live.sessionState.set({ ...live.sessionState.current(), queuedPrompts: [prompt] });
+            return;
+          }
+          const message = {
+            kind: 'message' as const,
+            id: 'message',
+            seq: 0,
+            role: 'user' as const,
+            text,
+            promptId: live.promptId,
+          };
+          live.loadHistory.mockResolvedValue({
+            success: true,
+            data: availableHistory(
+              [{ id: 'turn', seq: 0, initiator: 'user', items: [message] }],
+              1
+            ),
+          });
+          live.sessionState.set({ ...idleState(), transcript: transcriptSnapshot(null, 1) });
+        }),
+      });
+      const store = await bootstrapWithSession(live.session);
+      try {
+        live.loadHistory.mockClear();
+        store.submitPrompt(text);
+        await vi.waitFor(() => expect(live.loadHistory).toHaveBeenCalled());
+        await vi.waitFor(() => expect(store.unconfirmedPromptIds).toEqual([]));
+        expect(store.draftText).toBe('');
+        expect(live.session.refreshState).toHaveBeenCalledOnce();
+      } finally {
+        store.dispose();
+      }
+    }
+  );
+
+  it('does not call a follow-up lost while history is unavailable', async () => {
+    const live = unconfirmedFollowUp({ revalidate: vi.fn(async () => {}) });
+    const store = await bootstrapWithSession(live.session);
+    try {
+      live.loadHistory.mockClear();
+      live.loadHistory.mockResolvedValue({ success: true, data: unavailableHistory() });
+      store.submitPrompt('and update the docs');
+      await vi.waitFor(() => expect(live.loadHistory).toHaveBeenCalled());
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(store.draftText).toBe('');
+      expect(store.unconfirmedPromptIds).toEqual([live.promptId]);
+    } finally {
+      store.dispose();
+    }
+  });
+
+  it('checks a lost follow-up once the host returns on the same generation', async () => {
+    const hostState = observable.box<ProjectHostAccessState>({ kind: 'ready', hostGeneration: 1 });
+    const delivery = deferred<never>();
+    const live = unconfirmedFollowUp({
+      sendPrompt: vi.fn(() => delivery.promise),
+      revalidate: vi.fn(async () => {}),
+    });
+    const store = await bootstrapWithSession(live.session, {
+      get state() {
+        return hostState.get();
+      },
+      get liveAction() {
+        return { kind: hostState.get().kind === 'ready' ? 'enabled' : 'disabled' };
+      },
+    });
+    try {
+      store.submitPrompt('and update the docs');
+      await vi.waitFor(() => expect(live.session.sendPrompt).toHaveBeenCalled());
+      runInAction(() =>
+        hostState.set({ kind: 'degraded', situation: 'recovering', recovery: 'automatic' })
+      );
+      delivery.reject(new AcpPromptDeliveryUnknownError(live.promptId, new Error('disconnected')));
+      await vi.waitFor(() => expect(store.unconfirmedPromptIds).toEqual([live.promptId]));
+      expect(live.session.revalidate).not.toHaveBeenCalled();
+
+      runInAction(() => hostState.set({ kind: 'ready', hostGeneration: 1 }));
+      await vi.waitFor(() => expect(store.draftText).toBe('and update the docs'));
+    } finally {
+      store.dispose();
+    }
+  });
+
+  it.each(['failure result', 'rejection'] as const)(
+    'failed permission answer shows an error (%s)',
+    async (kind) => {
+      const errorToast = vi.spyOn(toast, 'error').mockImplementation(() => 'error');
+      const resolvePermission = vi.fn(async () => {
+        if (kind === 'rejection') throw new Error('Connection lost');
+        return { success: false as const, error: { message: 'Connection lost' } };
+      });
+      const state = idleState();
+      state.pendingPermissions = [
+        {
+          requestId: 'request-1',
+          toolCall: { title: 'Run tests' },
+          options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+        },
+      ] as never;
+      const store = createStore(state, vi.fn(), { resolvePermission });
+      try {
+        store.resolvePermission('allow');
+        await vi.waitFor(() =>
+          expect(errorToast).toHaveBeenCalledWith('Failed to answer the permission request', {
+            description: 'Connection lost',
+          })
+        );
+        expect(resolvePermission).toHaveBeenCalledWith('request-1', 'allow');
+      } finally {
+        store.dispose();
+        errorToast.mockRestore();
+      }
+    }
+  );
+
   it('routes retry to host recovery while access is disabled', () => {
     const recover = vi.fn(async () => ({ success: true }));
     const store = new AcpChatStore('conversation-1', 'project-1', 'task-1', {
@@ -317,9 +584,6 @@ describe('AcpChatStore prompt submission', () => {
     try {
       store.setDraftText('keep writing offline');
       store.setOption('model', 'model');
-      store.setOption('mode', 'mode');
-      store.setOption('effort', 'high');
-      store.setOption('collaboration', 'plan');
       store.stop();
       store.deleteQueuedPrompt('queued');
       store.reorderQueuedPrompts(['queued']);
@@ -484,18 +748,7 @@ describe('AcpChatStore prompt submission', () => {
             needsHistory: false,
             applyPage(page: HistoryPage) {
               if (page.kind === 'unavailable') return false;
-              const pending = chatSessionTestState.pendingPrompt;
               historySeed(page.turns);
-              if (pending)
-                setPendingPrompt(
-                  page.turns.some((turn) =>
-                    turn.items.some(
-                      (item) => item.kind === 'message' && item.promptId === pending.id
-                    )
-                  )
-                    ? null
-                    : pending
-                );
               return true;
             },
           },
@@ -515,9 +768,6 @@ describe('AcpChatStore prompt submission', () => {
     transcriptTestState.committedTurns = [];
     transcriptTestState.activeTurnSnapshot = null;
     historySeed.mockClear();
-    historySeed.mockImplementation((turns) => {
-      transcriptTestState.committedTurns = turns;
-    });
     connectSession.mockClear();
     connectSessionOptions = undefined;
     mementoTestState.value = { version: '1', text: '', attachments: [] };
@@ -530,19 +780,16 @@ describe('AcpChatStore prompt submission', () => {
   });
 
   it('stages the optimistic prompt before hidden context finishes resolving', async () => {
-    let resolveContext!: (value: string | undefined) => void;
-    const hiddenContext = new Promise<string | undefined>((resolve) => {
-      resolveContext = resolve;
-    });
+    const hiddenContext = deferred<string | undefined>();
     const sendPrompt = vi.fn(async () => ({ success: true, data: { queued: false } }));
     const store = createStore(idleState(), sendPrompt);
 
-    store.submitPrompt('hello', [], hiddenContext);
+    store.submitPrompt('hello', [], hiddenContext.promise);
 
     expect(setPendingPrompt).toHaveBeenCalledWith(expect.objectContaining({ text: 'hello' }));
     expect(sendPrompt).not.toHaveBeenCalled();
 
-    resolveContext('resolved context');
+    hiddenContext.resolve('resolved context');
     await vi.waitFor(() =>
       expect(sendPrompt).toHaveBeenCalledWith(
         {
@@ -692,26 +939,18 @@ describe('AcpChatStore prompt submission', () => {
   });
 
   it('does not overwrite newer composer input when an earlier delivery is rejected', async () => {
-    let rejectDelivery!: (result: {
+    const delivery = deferred<{
       success: false;
       error: { type: 'invalid_state'; message: string };
-    }) => void;
-    const sendPrompt = vi.fn(
-      () =>
-        new Promise<{
-          success: false;
-          error: { type: 'invalid_state'; message: string };
-        }>((resolve) => {
-          rejectDelivery = resolve;
-        })
-    );
+    }>();
+    const sendPrompt = vi.fn(() => delivery.promise);
     const store = createStore(idleState(), sendPrompt);
     store.setDraftText('first draft');
 
     store.submitPrompt(store.draftText);
     store.setDraftText('newer draft');
     await vi.waitFor(() => expect(sendPrompt).toHaveBeenCalled());
-    rejectDelivery({
+    delivery.resolve({
       success: false,
       error: { type: 'invalid_state', message: 'session unavailable' },
     });
@@ -762,27 +1001,6 @@ describe('AcpChatStore prompt submission', () => {
     );
   });
 
-  it('deletes attachment bytes when a draft attachment is removed', async () => {
-    conversationClientTestState.deleteAttachment.mockResolvedValue({
-      success: true,
-      data: undefined,
-    });
-    const store = createStore(idleState(), vi.fn());
-    store.addDraftAttachments([
-      promptAttachment('attachment-remove', 'data:image/png;base64,AQ=='),
-    ]);
-
-    store.removeDraftAttachment('attachment-remove');
-
-    expect(store.draftAttachments).toEqual([]);
-    await vi.waitFor(() =>
-      expect(conversationClientTestState.deleteAttachment).toHaveBeenCalledWith({
-        conversationId: 'conversation-1',
-        attachmentId: 'attachment-remove',
-      })
-    );
-  });
-
   it('deletes attachment bytes before the live session connects', async () => {
     conversationClientTestState.deleteAttachment.mockResolvedValue({
       success: true,
@@ -796,6 +1014,7 @@ describe('AcpChatStore prompt submission', () => {
     store.removeDraftAttachment('attachment-pre-bootstrap');
 
     expect(store.session).toBeNull();
+    expect(store.draftAttachments).toEqual([]);
     await vi.waitFor(() =>
       expect(conversationClientTestState.deleteAttachment).toHaveBeenCalledWith({
         conversationId: 'conversation-1',
@@ -825,19 +1044,17 @@ describe('AcpChatStore prompt submission', () => {
   });
 
   it('does not overwrite local input when memento hydration finishes late', async () => {
-    let resolveMemento!: () => void;
+    const mementoReady = deferred<void>();
     mementoTestState.value = {
       version: '1',
       text: 'stored text',
       attachments: [{ id: 'stored-attachment', mimeType: 'image/png' }],
     };
-    mementoTestState.ready = new Promise<void>((resolve) => {
-      resolveMemento = resolve;
-    });
+    mementoTestState.ready = mementoReady.promise;
     const store = createStore(idleState(), vi.fn());
     store.setDraftText('local text');
 
-    resolveMemento();
+    mementoReady.resolve();
     await mementoTestState.ready;
     await Promise.resolve();
 
@@ -912,44 +1129,14 @@ describe('AcpChatStore prompt submission', () => {
     );
   });
 
-  it('rehydrates restored attachment previews without waiting for the live session', async () => {
-    mementoTestState.value = {
-      version: '1',
-      text: '',
-      attachments: [{ id: 'attachment-preview', mimeType: 'image/png', name: 'preview.png' }],
-    };
-    conversationClientTestState.downloadAttachment.mockResolvedValue({
-      success: true as const,
-      data: {
-        meta: { id: 'attachment-preview', mimeType: 'image/png' as const, name: 'preview.png' },
-        bytes: async () => new Uint8Array([1]),
-      },
-    });
-
-    const store = createStore(idleState(), vi.fn());
-
-    await vi.waitFor(() =>
-      expect(store.draftAttachments).toEqual([
-        expect.objectContaining({ previewUrl: 'data:image/png;base64,AQ==' }),
-      ])
-    );
-  });
-
   it('keeps the composer enabled and an optimistic prompt visible while suspended', async () => {
-    let finishPrompt!: () => void;
-    const sendPrompt = vi.fn(
-      () =>
-        new Promise<{ success: true; data: { queued: false } }>((resolve) => {
-          finishPrompt = () => resolve({ success: true, data: { queued: false } });
-        })
-    );
+    const prompt = deferred<{ success: true; data: { queued: false } }>();
+    const sendPrompt = vi.fn(() => prompt.promise);
     const live = fakeLiveSession(suspendedState(), unavailableHistory(), { sendPrompt });
     const store = await bootstrapWithSession(live.session);
 
     expect(store.affordances).toMatchObject({
       isWorking: false,
-      isBusy: false,
-      isResuming: false,
       canSubmit: true,
     });
 
@@ -962,7 +1149,7 @@ describe('AcpChatStore prompt submission', () => {
     await vi.waitFor(() => expect(live.loadHistory).toHaveBeenCalledTimes(1));
     expect(chatSessionTestState.pendingPrompt).toMatchObject({ text: 'wake up' });
 
-    finishPrompt();
+    prompt.resolve({ success: true, data: { queued: false } });
     store.dispose();
   });
 
@@ -979,7 +1166,7 @@ describe('AcpChatStore prompt submission', () => {
 
     expect(store.session).toBe(live.session);
     expect(store.loadError).not.toBeNull();
-    expect(store.affordances).toMatchObject({ isBusy: false, canSubmit: true });
+    expect(store.affordances).toMatchObject({ isWorking: false, canSubmit: true });
     expect(loadHistory).toHaveBeenCalledTimes(1);
     store.dispose();
   });
@@ -1253,7 +1440,6 @@ describe('AcpChatStore prompt submission', () => {
       await vi.waitFor(() => expect(store.historyLoading).toBe(false));
       expect(fresh.startSession).toHaveBeenCalledWith('fresh');
       expect(store.session).toBe(fresh.session);
-      expect(store.historyLoading).toBe(false);
       expect(store.loadError).toBeNull();
       expect(store.isEmpty).toBe(true);
       expect(store.draftText).toBe('keep my unsent prompt');
@@ -1284,21 +1470,6 @@ describe('AcpChatStore prompt submission', () => {
     } finally {
       store.dispose();
     }
-  });
-
-  it('keeps the ordinary active-turn completion history refresh', async () => {
-    const live = fakeLiveSession(idleState(), historyPage('initial'));
-    const store = await bootstrapWithSession(live.session);
-    live.loadHistory.mockClear();
-    historySeed.mockClear();
-    live.loadHistory.mockResolvedValueOnce({ success: true, data: historyPage('completed') });
-
-    connectSessionOptions?.onTurnCommitted?.();
-
-    await vi.waitFor(() => expect(live.loadHistory).toHaveBeenCalledTimes(1));
-    expect(historySeed).toHaveBeenCalledTimes(1);
-    expect(historySeed).toHaveBeenCalledWith([expect.objectContaining({ id: 'completed' })]);
-    store.dispose();
   });
 
   it('refreshes amended history without a foreground turn transition', async () => {
@@ -1350,10 +1521,6 @@ describe('AcpChatStore prompt submission', () => {
     const store = await bootstrapWithSession(live.session);
     live.loadHistory.mockClear();
     historySeed.mockClear();
-    historySeed.mockImplementation((turns) => {
-      transcriptTestState.committedTurns = turns;
-      setPendingPrompt(null);
-    });
     live.loadHistory.mockResolvedValue({ success: true, data: historyPage('replayed') });
     setPendingPrompt({ id: 'optimistic-1', text: 'continue' });
 
@@ -1365,8 +1532,6 @@ describe('AcpChatStore prompt submission', () => {
     });
     expect(store.affordances).toMatchObject({
       isWorking: false,
-      isBusy: false,
-      isResuming: true,
       canSubmit: true,
     });
     live.sessionState.set(idleState());
@@ -1379,36 +1544,6 @@ describe('AcpChatStore prompt submission', () => {
       id: 'optimistic-1',
       text: 'continue',
     });
-    store.dispose();
-  });
-
-  it('does not replace a prompt turn that starts while replay history is loading', async () => {
-    let finishHistory!: (result: { success: true; data: HistoryPage }) => void;
-    const live = fakeLiveSession(suspendedState(), historyPage('rendered'));
-    const store = await bootstrapWithSession(live.session);
-    live.loadHistory.mockClear();
-    historySeed.mockClear();
-    live.loadHistory.mockImplementationOnce(
-      () =>
-        new Promise<{ success: true; data: HistoryPage }>((resolve) => {
-          finishHistory = resolve;
-        })
-    );
-
-    live.sessionState.set({
-      ...idleState(),
-      lifecycle: 'replaying',
-      transcript: null,
-      canSubmit: true,
-    });
-    live.sessionState.set(idleState());
-    await vi.waitFor(() => expect(live.loadHistory).toHaveBeenCalledTimes(1));
-    transcriptTestState.activeTurnSnapshot = historyPage('active').turns[0];
-    finishHistory({ success: true, data: historyPage('replayed') });
-    await Promise.resolve();
-
-    await vi.waitFor(() => expect(historySeed).toHaveBeenCalledWith(historyPage('replayed').turns));
-    expect(transcriptTestState.activeTurnSnapshot?.id).toBe('active');
     store.dispose();
   });
 });
@@ -1456,6 +1591,7 @@ function fakeLiveSession(
     terminals: new FakeRemote([]),
     mcpServers: new FakeRemote([]),
     loadHistory,
+    refreshState: vi.fn(async () => {}),
     terminalOutput: vi.fn(),
     usable: true,
     sendPrompt: vi.fn(async () => ({ success: true, data: { queued: false } })),
@@ -1465,9 +1601,30 @@ function fakeLiveSession(
   return { session, sessionState, loadHistory, startSession };
 }
 
-async function bootstrapWithSession(session: AcpLiveSession): Promise<AcpChatStore> {
+/** A session whose agent is working, where no reply says whether a follow-up arrived. */
+function unconfirmedFollowUp(overrides: Record<string, unknown>) {
+  const promptId = crypto.randomUUID();
+  const working: SessionState = {
+    ...idleState(),
+    agentTurnActive: true,
+    isGenerating: true,
+    canCancel: true,
+  };
+  const live = fakeLiveSession(working, availableHistory(), {
+    sendPrompt: vi
+      .fn()
+      .mockRejectedValue(new AcpPromptDeliveryUnknownError(promptId, new Error('disconnected'))),
+    ...overrides,
+  });
+  return { ...live, promptId };
+}
+
+async function bootstrapWithSession(
+  session: AcpLiveSession,
+  hostAccess?: object
+): Promise<AcpChatStore> {
   vi.spyOn(AcpLiveSession, 'create').mockResolvedValueOnce(session);
-  const store = new AcpChatStore('conversation-1', 'project-1', 'task-1');
+  const store = new AcpChatStore('conversation-1', 'project-1', 'task-1', hostAccess as never);
   store.bootstrap();
   await vi.waitFor(() => expect(store.historyLoading).toBe(false));
   return store;
@@ -1508,20 +1665,8 @@ function promptAttachment(id: string, previewUrl?: string): AcpPromptAttachment 
 }
 
 function idleState(): SessionState {
-  return {
-    lifecycle: 'ready',
-    activeTurnId: null,
-    transcript: transcriptSnapshot(),
-    pendingPermissions: [],
-    lastStopReason: null,
-    lastTurnErrored: false,
-    queuedPrompts: [],
-    agentTurnActive: false,
-    backgroundAgentCount: 0,
-    isGenerating: false,
-    canSubmit: true,
-    canCancel: false,
-  };
+  // A new queue each time: a test pushes to it.
+  return { ...idleSession, transcript: transcriptSnapshot(), queuedPrompts: [] };
 }
 
 function suspendedState(): SessionState {

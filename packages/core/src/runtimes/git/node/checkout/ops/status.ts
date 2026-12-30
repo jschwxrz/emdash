@@ -1,8 +1,10 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { parsePortableRelativePath, type PortableRelativePath } from '#primitives/path/api';
+import type { Logger } from '@emdash/shared/logger';
+import type { PortableRelativePath } from '#primitives/path/api';
 import {
   MAX_STATUS_FILES,
+  parseGitFilePath,
   StatusParser,
   type CheckoutOperation,
   type CheckoutStatusState,
@@ -25,7 +27,9 @@ import type { UntrackedStatsCache } from './untracked-stats';
 export async function computeStatusState(
   exec: BoundExec,
   gitDir: string,
-  untracked?: { checkoutRoot: string; stats: UntrackedStatsCache }
+  untracked?: { checkoutRoot: string; stats: UntrackedStatsCache },
+  logger?: Logger,
+  loggedUnrepresentablePaths?: Set<string>
 ): Promise<CheckoutStatusState> {
   try {
     const parser = new StatusParser();
@@ -40,7 +44,7 @@ export async function computeStatusState(
       return { kind: 'too-many-files' };
     }
     const operation = await detectOperation(gitDir);
-    const state = buildStatusState(parser.status, operation);
+    const state = buildStatusState(parser.status, operation, logger, loggedUnrepresentablePaths);
     if (untracked && state.kind === 'ok') await attachUntrackedStats(state, untracked);
     return state;
   } catch (error) {
@@ -50,16 +54,35 @@ export async function computeStatusState(
 
 export function buildStatusState(
   entries: FileStatus[],
-  operation: CheckoutOperation
+  operation: CheckoutOperation,
+  logger?: Logger,
+  loggedUnrepresentablePaths = new Set<string>()
 ): CheckoutStatusState {
   // Keyed by file paths from the repository, which may be `__proto__`, `constructor` or
   // `toString`. A null-prototype dictionary makes every assignment an own data property.
   const record = Object.create(null) as Record<PortableRelativePath, FileGitStatus>;
   const summary = { staged: 0, unstaged: 0, conflicted: 0, untracked: 0 };
 
+  let warnedUnrepresentablePath = false;
+  const warnUnrepresentablePath = (filePath: string, error: unknown): void => {
+    if (warnedUnrepresentablePath || loggedUnrepresentablePaths.has(filePath)) return;
+    warnedUnrepresentablePath = true;
+    loggedUnrepresentablePaths.add(filePath);
+    logger?.warn('Git status skipped an unrepresentable path', {
+      path: filePath,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  };
+
   for (const entry of entries) {
     // For renames the parser puts the new path in `rename` and the original in `path`.
-    const currentPath = toPortablePath(entry.rename ?? entry.path);
+    let currentPath: PortableRelativePath;
+    try {
+      currentPath = toPortablePath(entry.rename ?? entry.path);
+    } catch (error) {
+      warnUnrepresentablePath(entry.rename ?? entry.path, error);
+      continue;
+    }
     const isConflicted = isConflictCode(entry.x, entry.y);
     const fileStatus: FileGitStatus = {
       path: currentPath,
@@ -67,7 +90,14 @@ export function buildStatusState(
       worktree: codeToStatus(entry.y),
       isConflicted,
     };
-    if (entry.rename) fileStatus.origPath = toPortablePath(entry.path);
+    if (entry.rename) {
+      try {
+        fileStatus.origPath = toPortablePath(entry.path);
+      } catch (error) {
+        // Keep the representable rename destination. The original name is supplemental metadata.
+        warnUnrepresentablePath(entry.path, error);
+      }
+    }
     record[currentPath] = fileStatus;
 
     if (isConflicted) {
@@ -104,7 +134,7 @@ async function attachUntrackedStats(
 }
 
 function toPortablePath(filePath: string): PortableRelativePath {
-  const parsed = parsePortableRelativePath(filePath, { unicodeNormalization: 'preserve' });
+  const parsed = parseGitFilePath(filePath);
   if (!parsed.success || !parsed.data) {
     throw new Error(parsed.success ? 'Git returned an empty file path' : parsed.error.message);
   }

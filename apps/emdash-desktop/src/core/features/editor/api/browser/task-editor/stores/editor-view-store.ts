@@ -5,9 +5,13 @@ import {
 } from '@emdash/core/primitives/path/api';
 import { type Result } from '@emdash/shared';
 import { createScope, type Run, type Scope } from '@emdash/shared/concurrency';
+import { normalizeFileTreePath } from '@emdash/ui/react/components';
 import { toast } from '@emdash/ui/react/primitives';
 import { action, computed, makeObservable, observable, reaction, runInAction } from 'mobx';
-import { normalizeFileTreePath } from '@core/features/editor/api/browser/file-tree/tree-utils';
+import {
+  isDeletedWith,
+  type DeletedTarget,
+} from '@core/features/editor/api/browser/open-file-store/deleted-target';
 import {
   openFileStore,
   type OpenFileEntry,
@@ -36,20 +40,18 @@ export type RevealFileRequest =
  * Manages file persistence (save, conflict resolution) and sidebar navigation state.
  *
  * Content state lives in the app-global OpenFileStore; file tabs hold the
- * leases. This store focuses on save commands, conflict resolution, buffer
- * restore after a crash, and the sidebar file tree.
+ * leases. This store focuses on save commands, conflict resolution, and the
+ * sidebar file tree.
  */
 export class EditorViewStore {
-  isSaving = false;
-  /**
-   * Workspace-absolute path of a file with a conflict pending resolution.
-   * EditorProvider watches this via a MobX reaction and shows the conflict modal.
-   */
   /** Files whose save hit a disk conflict, asked about one at a time in this order. */
   pendingConflictPaths: string[] = [];
   private conflictPrompt: { stop: () => void; users: number } | null = null;
 
-  /** Monotonic signal used by the task-level search command to focus the sidebar input. */
+  /**
+   * Above 0 while the task-level search command waits for the sidebar input to take focus;
+   * the file tree consumes it once the input is focused.
+   */
   fileSearchFocusRequest = 0;
 
   /** One-shot presentation request consumed by the file tree after Runtime reveal settles. */
@@ -70,6 +72,8 @@ export class EditorViewStore {
   private activeRevealFileRequestId = 0;
   private activeRevealRun: Run<Result<string[], TreeMutationError>> | null = null;
   private disposeFilesExpansion: (() => void) | null = null;
+  /** Settles, never rejecting, once every rename so far has moved its open files. */
+  private retargeting: Promise<unknown> = Promise.resolve();
 
   constructor(
     paneLayout: PaneLayoutStore,
@@ -84,13 +88,13 @@ export class EditorViewStore {
     this.revealScope = createScope({ label: `editor-view:${workspaceId}:reveal` });
 
     makeObservable<EditorViewStore, 'treeHandle'>(this, {
-      isSaving: observable,
       pendingConflictPaths: observable,
       fileSearchFocusRequest: observable,
       revealFileRequest: observable.struct,
       files: observable.ref,
       expandedPaths: computed.struct,
       requestFileSearchFocus: action,
+      consumeFileSearchFocusRequest: action,
       consumeRevealFileRequest: action,
       treeHandle: false,
     });
@@ -102,6 +106,10 @@ export class EditorViewStore {
 
   requestFileSearchFocus(): void {
     this.fileSearchFocusRequest += 1;
+  }
+
+  consumeFileSearchFocusRequest(): void {
+    this.fileSearchFocusRequest = 0;
   }
 
   async revealFile(path: string): Promise<void> {
@@ -231,13 +239,21 @@ export class EditorViewStore {
    * Rewrites open tabs after a rename/move: re-keys the OpenFileStore entry
    * first (preserving buffer text and dirty state under the new identity),
    * then retargets the pane entries so the replacement tab resources acquire
-   * the re-keyed entry.
+   * the re-keyed entry. Tabs of a file whose unsaved text could not move stay
+   * at the old path, where that text still is.
    */
-  async retargetOpenFiles(oldPath: string, newPath: string): Promise<void> {
+  retargetOpenFiles(oldPath: string, newPath: string): Promise<void> {
+    const run = this.moveOpenFiles(oldPath, newPath);
+    this.retargeting = Promise.allSettled([this.retargeting, run]);
+    return run;
+  }
+
+  private async moveOpenFiles(oldPath: string, newPath: string): Promise<void> {
     const normalizedOld = normalizeTreePath(oldPath);
     const normalizedNew = normalizeTreePath(newPath);
     const retargets: Array<() => void> = [];
     const rekeyed = new Set<string>();
+    const kept = new Set<string>();
 
     for (const { pane } of this.paneLayout.groups) {
       for (const tab of pane.resolvedTabs) {
@@ -248,8 +264,16 @@ export class EditorViewStore {
         const ref = resource.ref;
         if (ref && !rekeyed.has(resource.path)) {
           rekeyed.add(resource.path);
-          await openFileStore.rekey(ref, hostFileRef(ref.host, hostPathFromNative(rewritten)));
+          const newRef = hostFileRef(ref.host, hostPathFromNative(rewritten));
+          if ((await openFileStore.rekey(ref, newRef)) === 'kept-old-path') {
+            kept.add(resource.path);
+            const name = normalizeTreePath(resource.path).split('/').at(-1);
+            toast.info(`Unsaved changes to ${name} are still in its old tab`, {
+              description: `The file at the new path has unsaved changes too. Create ${name} again at its old path to get these back.`,
+            });
+          }
         }
+        if (kept.has(resource.path)) continue;
         retargets.push(() => {
           pane.retargetEntry(tab.tabId, {
             state: { path: rewritten } satisfies FilePayload,
@@ -262,6 +286,30 @@ export class EditorViewStore {
     this.retargetExpandedPaths(normalizedOld, normalizedNew);
   }
 
+  /**
+   * Follows a delete made in the file tree: discards what was unsaved at the deleted path and
+   * closes its tabs in every pane without asking. A rename still moving its open files is
+   * waited for, so their text cannot arrive at the deleted path afterwards.
+   */
+  async discardDeleted(target: DeletedTarget): Promise<void> {
+    await this.retargeting;
+    openFileStore.discardDeleted(target);
+    // A copy, because a split pane whose last tab closes leaves `groups` during the loop.
+    for (const { pane } of [...this.paneLayout.groups]) {
+      for (const tab of pane.resolvedTabs) {
+        if (tab.kind !== 'file') continue;
+        const { ref } = tab.resource as FileTabResource;
+        if (ref && isDeletedWith(target, ref)) pane.closeTab(tab.tabId);
+      }
+    }
+    // A conflict still queued here would ask about a new file created at the same path.
+    runInAction(() => {
+      this.pendingConflictPaths = this.pendingConflictPaths.filter(
+        (path) => !isDeletedWith(target, hostFileRef(target.ref.host, hostPathFromNative(path)))
+      );
+    });
+  }
+
   async saveFile(filePath: string): Promise<void> {
     if (this.hostAccess?.liveAction.kind === 'disabled') return;
     const entry = this.openEntryForPath(filePath);
@@ -272,9 +320,6 @@ export class EditorViewStore {
       return;
     }
 
-    runInAction(() => {
-      this.isSaving = true;
-    });
     try {
       const result = await openFileStore.save(entry);
       if (!result.success) {
@@ -287,10 +332,6 @@ export class EditorViewStore {
       }
     } catch (error) {
       log.error('[EditorViewStore] Error saving file:', error);
-    } finally {
-      runInAction(() => {
-        this.isSaving = false;
-      });
     }
   }
 
@@ -302,7 +343,8 @@ export class EditorViewStore {
 
   /**
    * Resolves the pending conflict on `path`: either reloads the buffer from disk ("Accept
-   * Incoming") or writes the user's buffer to disk ("Keep Mine").
+   * Incoming") or writes the user's buffer to disk ("Keep Mine"). A write that fails is
+   * reported and the question stays, since the file is still unsaved.
    */
   async resolveConflict(path: string, accept: boolean): Promise<void> {
     if (!this.pendingConflictPaths.includes(path)) return;
@@ -314,17 +356,28 @@ export class EditorViewStore {
     if (accept) {
       openFileStore.reloadFromDisk(entry);
     } else {
-      runInAction(() => {
-        this.isSaving = true;
-      });
       try {
-        await openFileStore.save(entry, { overwrite: true });
-      } finally {
-        runInAction(() => {
-          this.isSaving = false;
-        });
+        const result = await openFileStore.save(entry, { overwrite: true });
+        if (!result.success) {
+          log.error('[EditorViewStore] Failed to overwrite file:', path, result.error);
+          this.keepUnresolvedConflict(
+            path,
+            result.error.type === 'too-large' ? result.error.message : undefined
+          );
+        }
+      } catch (error) {
+        log.error('[EditorViewStore] Error overwriting file:', error);
+        this.keepUnresolvedConflict(path);
       }
     }
+  }
+
+  private keepUnresolvedConflict(
+    path: string,
+    description = 'Your changes to this file are still unsaved.'
+  ): void {
+    toast.error('Save failed', { description });
+    this.queueConflict(path);
   }
 
   /** Closes the question for `path` without a choice; the file stays conflicted. */

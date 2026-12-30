@@ -2,9 +2,8 @@ import type { PullRequest } from '@emdash/plugins/pull-requests/schemas';
 import { describe, expect, it } from 'vitest';
 import type { GitBranchRef } from '@core/primitives/git/api';
 import { buildWorkspaceConfigFromPreset } from './build-workspace-config-from-preset';
-import type { PresetContext } from './workspace-presets';
-
-// ─── Fixtures ────────────────────────────────────────────────────────────────
+import { compileWorktreeGitPlan } from './compile-worktree-git-plan';
+import type { PresetContext, WorkspacePresetId } from './workspace-presets';
 
 const mainBranch: GitBranchRef = { type: 'local', branch: 'main' };
 
@@ -47,8 +46,6 @@ const baseCtx: PresetContext = {
   defaultBranch: mainBranch,
   repositoryWorkspaceId: 'ws-repo',
 };
-
-// ─── new-worktree ─────────────────────────────────────────────────────────────
 
 describe('new-worktree preset', () => {
   it('produces create-branch git setup with defaultBranch as fromBranch', () => {
@@ -94,8 +91,6 @@ describe('new-worktree preset', () => {
   });
 });
 
-// ─── repo-root ────────────────────────────────────────────────────────────────
-
 describe('repo-root preset', () => {
   it('produces repository-instance workspace when repositoryWorkspaceId is set', () => {
     const cfg = buildWorkspaceConfigFromPreset('repo-root', baseCtx);
@@ -109,8 +104,6 @@ describe('repo-root preset', () => {
     expect(cfg.workspace).toEqual({ kind: 'new-worktree' });
   });
 });
-
-// ─── use-existing ─────────────────────────────────────────────────────────────
 
 describe('use-existing preset', () => {
   it('uses existingWorkspaceId when provided', () => {
@@ -130,8 +123,6 @@ describe('use-existing preset', () => {
     expect(() => buildWorkspaceConfigFromPreset('use-existing', {})).toThrow('existingWorkspaceId');
   });
 });
-
-// ─── checkout-pr ─────────────────────────────────────────────────────────────
 
 describe('checkout-pr preset', () => {
   it.each(['checkout-pr', 'pr-new-branch'] as const)('retains the MR provider for %s', (preset) => {
@@ -167,12 +158,6 @@ describe('checkout-pr preset', () => {
     expect(cfg.workspace).toEqual({ kind: 'new-worktree' });
   });
 
-  it('sets isFork=true for cross-repo PRs', () => {
-    const pr = makePR({ headRepositoryUrl: 'https://github.com/fork/repo' });
-    const cfg = buildWorkspaceConfigFromPreset('checkout-pr', { pr });
-    expect(cfg.git).toMatchObject({ isFork: true });
-  });
-
   it('handles missing PR identifier (prNumber = 0)', () => {
     const pr = { ...makePR(), identifier: null };
     const cfg = buildWorkspaceConfigFromPreset('checkout-pr', { pr });
@@ -183,8 +168,6 @@ describe('checkout-pr preset', () => {
     expect(() => buildWorkspaceConfigFromPreset('checkout-pr', {})).toThrow('PR');
   });
 });
-
-// ─── pr-new-branch ───────────────────────────────────────────────────────────
 
 describe('pr-new-branch preset', () => {
   it('includes taskBranch from overrides.taskBranch', () => {
@@ -217,5 +200,38 @@ describe('pr-new-branch preset', () => {
 
   it('throws when no PR is provided', () => {
     expect(() => buildWorkspaceConfigFromPreset('pr-new-branch', {})).toThrow('PR');
+  });
+});
+
+// Deleted fork: the provider reports no head repository.
+describe('PR whose head repository is gone', () => {
+  const plan = (preset: WorkspacePresetId) => {
+    const pr = makePR({ headRepositoryUrl: '' });
+    const { git } = buildWorkspaceConfigFromPreset(preset, { pr }, { taskBranch: 'task/42' });
+    if (git.kind === 'none') throw new Error('expected a git setup');
+    expect(git).toMatchObject({ kind: 'pr-branch', isFork: true });
+    return compileWorktreeGitPlan(git, { baseRemote: 'upstream', pushRemote: 'origin' });
+  };
+  const sourceRef = 'refs/pull/42/head';
+
+  it('checks out the PR head ref from the base remote as an untrusted fork', () => {
+    expect(plan('checkout-pr')).toEqual({
+      branch: 'pr/42/feat/my-pr',
+      untrusted: true,
+      gitSetup: {
+        fetchBranch: { remote: 'upstream', sourceRef },
+        upstream: { remote: 'upstream', mergeRef: sourceRef },
+        breadcrumb: { prUrl: 'https://github.com/org/repo/pull/42' },
+        followRef: true,
+      },
+    });
+  });
+
+  it('bases an untrusted task branch on the PR head ref', () => {
+    expect(plan('pr-new-branch')).toMatchObject({
+      branch: 'task/42',
+      untrusted: true,
+      gitSetup: { fetchBranch: { remote: 'upstream', sourceRef } },
+    });
   });
 });

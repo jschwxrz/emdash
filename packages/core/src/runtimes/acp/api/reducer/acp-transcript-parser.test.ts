@@ -2,8 +2,6 @@ import type { SessionUpdate } from '@agentclientprotocol/sdk';
 /**
  * Unit tests for AcpTranscriptParser.
  *
- * Uses hand-authored minimal SessionUpdate objects — no captured fixtures.
- * Fixture-driven provider-specific tests are a separate follow-up.
  */
 import { describe, expect, it } from 'vitest';
 import { SESSION_PLAN_ID } from '../models/plan';
@@ -406,6 +404,26 @@ describe('AcpTranscriptParser', () => {
     p.push(userChunk('u1', 'run it'));
     p.push(toolCallUpdate('exec-1', 'printf "hello"', 'execute'));
     p.push(toolUpdateWithTextOutput('exec-1', '```console\nhello\n```'));
+
+    expect(p.activeTurn?.items.find((i) => i.kind === 'execute-tool-call')).toMatchObject({
+      command: 'printf "hello"',
+      outputText: 'hello',
+      status: 'done',
+    });
+  });
+
+  it('completed tool_call with text content shows output', () => {
+    const p = new AcpTranscriptParser(deps());
+    p.push(userChunk('u1', 'run it'));
+    p.push({
+      sessionUpdate: 'tool_call',
+      sessionId: 'sess-1',
+      toolCallId: 'exec-1',
+      title: 'printf "hello"',
+      kind: 'execute',
+      status: 'completed',
+      content: [{ type: 'content', content: { type: 'text', text: 'hello' } }],
+    } as unknown as SessionUpdate);
 
     expect(p.activeTurn?.items.find((i) => i.kind === 'execute-tool-call')).toMatchObject({
       command: 'printf "hello"',

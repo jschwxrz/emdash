@@ -726,9 +726,9 @@ export function ChatRoot(props: ChatRootProps) {
         const u = us.at(i);
         if (!u) return 60;
         // Use the persisted measured height if available (avoids scrollbar drift
-        // on remount). Falls back to the cheap estimate for rows never measured
-        // or when the heightmap was seeded at a different container width
-        // (the scroll anchor will still restore the correct position).
+        // on remount); rows never measured fall back to the cheap estimate. The
+        // snapshot is used whatever width it was taken at; the scroll anchor
+        // restores the position.
         if (hasHeightmapSnapshot) {
           const snapped = currentState.heightmap.get(u.id);
           if (snapped !== undefined) return snapped;
@@ -939,9 +939,6 @@ export function ChatRoot(props: ChatRootProps) {
     return top < st + vh && bottom > st;
   }
 
-  // ── Scroll intent (ScrollMode) ────────────────────────────────────────────
-  //
-  // A declarative intent loaded from ChatState on mount/swap and persisted back
   // ── Scroll anchor (event-sourced intent) ─────────────────────────────────
   //
   // `anchor` is the single source of truth for scroll intent. It changes only
@@ -980,6 +977,7 @@ export function ChatRoot(props: ChatRootProps) {
 
   const writeScrollTop = (top: number) => {
     if (!scrollEl) return;
+    endSmoothScroll();
     // Clamp arithmetically: projectAnchor already wrote canvasEl.style.height =
     // contentH() before calling us, so maxScrollTop() matches what the browser
     // would compute. Avoiding the read-back (scrollEl.scrollTop after the write)
@@ -1117,6 +1115,14 @@ export function ChatRoot(props: ChatRootProps) {
   let smoothScrolling = false;
   let smoothScrollTarget: number | undefined;
 
+  // The target can be unreachable (clamped, measured later, or gone after a model
+  // swap), so reaching it is not the only end: anything that stops the animation
+  // must call this, or scroll tracking and stick-to-bottom stay off.
+  const endSmoothScroll = () => {
+    smoothScrolling = false;
+    smoothScrollTarget = undefined;
+  };
+
   // performance.now() of the last real user scroll or smooth-scroll animation
   // frame. Projection (projectAnchor) is suppressed until SCROLL_SETTLE_MS ms
   // after this timestamp — covering the whole gesture, not just one frame.
@@ -1160,9 +1166,7 @@ export function ChatRoot(props: ChatRootProps) {
       lastUserScrollAt = performance.now();
       expectedScrollTop = st;
       const target = smoothScrollTarget;
-      if (target !== undefined && Math.abs(st - target) < 1) {
-        smoothScrolling = false;
-      }
+      if (target !== undefined && Math.abs(st - target) < 1) endSmoothScroll();
       schedulePrefetch();
       return;
     }
@@ -1285,8 +1289,6 @@ export function ChatRoot(props: ChatRootProps) {
     const pt = padTop();
     const nextPin = computePin(shadowScrollTop, pt);
     const next: LayoutSnapshot = {
-      start: nextVisible[0] ?? 0,
-      end: nextVisible[nextVisible.length - 1] ?? -1,
       canvasHeight: contentH(),
       pin: nextPin,
     };
@@ -1674,15 +1676,17 @@ export function ChatRoot(props: ChatRootProps) {
     };
     const onScrollEnd = () => {
       if (!smoothScrolling) return;
-      smoothScrolling = false;
-      smoothScrollTarget = undefined;
+      endSmoothScroll();
       scheduler.request();
     };
     el.addEventListener('scroll', onScroll, { passive: true });
-    el.addEventListener('scrollend', onScrollEnd);
+    const smoothScrollEnders = ['scrollend', 'wheel', 'pointerdown', 'keydown'] as const;
+    for (const type of smoothScrollEnders) {
+      el.addEventListener(type, onScrollEnd, { passive: true });
+    }
     onCleanup(() => {
       el.removeEventListener('scroll', onScroll);
-      el.removeEventListener('scrollend', onScrollEnd);
+      for (const type of smoothScrollEnders) el.removeEventListener(type, onScrollEnd);
       cancelPrefetch();
     });
 
@@ -1782,12 +1786,10 @@ export function ChatRoot(props: ChatRootProps) {
     attach(state());
 
     // ── Model-swap effect (view.setModel path) ────────────────────────────
-    // When the host calls view.setModel(newState), the `state` signal changes.
-    // The reset effect (created before onMount in component scope) runs first
-    // and snapshots the outgoing model's heightmap into it before clearing
-    // committedUnitsArr. By the time this swap effect fires, virt is already
-    // re-seeded by the count-sync effect. We only need to attach the incoming
-    // model's intent and force a fresh geometry pass.
+    // When the host calls view.setModel(newState) the `state` signal changes.
+    // The committed-build effect above snapshots the outgoing model and rebuilds
+    // from the incoming one; this effect only attaches the incoming model's
+    // intent and forces a fresh geometry pass.
     createEffect(
       on(
         state,
@@ -1796,6 +1798,7 @@ export function ChatRoot(props: ChatRootProps) {
           // conversation, even if the boolean value happens to be the same.
           lastActiveUserVisible = undefined;
           lastAtBottom = undefined;
+          endSmoothScroll();
           // Load the incoming model's scroll intent and project it onto the DOM.
           attach(next);
           needsProject = true;

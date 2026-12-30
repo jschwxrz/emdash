@@ -11,6 +11,7 @@ import {
 } from '#primitives/agent-env/api';
 import type { EnvSource, IExecutionContext } from '#primitives/exec/api';
 import type { HostDependencyResolver, Platform } from '#primitives/host-dependencies/api';
+import type { McpServerRegistration } from '#primitives/mcp/api';
 import type { PluginFs } from '#primitives/plugin-fs/api';
 import type {
   AcpSpawnResult,
@@ -22,10 +23,6 @@ import type {
   IAgentAuthBehavior,
 } from '#services/agent-plugins/api/plugins/capabilities/auth';
 import type {
-  IMcpBehavior,
-  McpServerRegistration,
-} from '#services/agent-plugins/api/plugins/capabilities/mcp';
-import type {
   AgentCommand,
   CommandContext,
 } from '#services/agent-plugins/api/plugins/capabilities/prompt';
@@ -35,6 +32,7 @@ import {
   type SpawnContextError,
   type SpawnContextResolver,
 } from '#services/agent-plugins/api/spawn-context';
+import type { IMcpBehavior } from './capabilities/mcp';
 import type { ConfigRootContext } from './helpers/config-root';
 import { createLocalPluginFs } from './helpers/local-plugin-fs';
 import type { CLIAgentPluginProvider } from './index';
@@ -389,7 +387,9 @@ export class AgentPluginHost {
     const root = await this.resolveMcpRoot(behavior, env);
     const paths = this.platform === 'windows' ? path.win32 : path.posix;
     // The home root keeps the injected fs; only an overridden root opens a local fs there.
-    return paths.relative(this.homeDir, root) === '' ? this.fs : createLocalPluginFs(root);
+    return paths.relative(this.homeDir, root) === ''
+      ? this.fs
+      : createLocalPluginFs(root, { followLinks: true });
   }
 
   private resolveMcpBehavior(

@@ -1,6 +1,7 @@
 import { createScope } from '@emdash/shared/concurrency';
 import { deferred } from '@emdash/shared/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { SshConnectionFailure } from '@core/primitives/ssh/api/node/connection-control';
 import { createFaultPeer, createSupervisorDriver } from './testing/connection-supervisor-fixture';
 
 describe('ManagedHostConnection intent', () => {
@@ -75,30 +76,6 @@ describe('ManagedHostConnection intent', () => {
     expect(driver.state.kind).toBe('ready');
   });
 
-  it('serializes a pending pin before Disconnect without reactivating the stopped connection', async () => {
-    await driver.dispose();
-    const gate = deferred<void>();
-    const writes: boolean[] = [];
-    driver = createSupervisorDriver(peer, {
-      intent: {
-        read: async () => false,
-        write: async (enabled) => {
-          writes.push(enabled);
-          if (enabled) await gate.promise;
-        },
-      },
-    });
-    const pin = driver.managed.pin();
-    await vi.advanceTimersByTimeAsync(0);
-    const stop = driver.managed.disconnect();
-    expect(driver.state.kind).toBe('suspended');
-    gate.resolve();
-    await expect(pin).resolves.toMatchObject({ success: false });
-    await expect(stop).resolves.toMatchObject({ success: true });
-    expect(writes).toEqual([true, false]);
-    expect(peer.opens).toBe(0);
-  });
-
   it('does not let a stale persisted-intent read undo Disconnect', async () => {
     await driver.dispose();
     const read = deferred<boolean>();
@@ -131,6 +108,48 @@ describe('ManagedHostConnection intent', () => {
     });
     expect(peer.current.closed).toBe(true);
     expect(driver.state.kind).toBe('suspended');
+  });
+
+  it('does not treat a failed intent save as a failed intent read', async () => {
+    await driver.dispose();
+    let sshConnected = false;
+    let saveFails = false;
+    const establish = vi.fn(async () => {
+      throw new SshConnectionFailure('authentication', 'Credentials rejected');
+    });
+    driver = createSupervisorDriver(peer, {
+      intent: {
+        read: async () => true,
+        write: async () => {
+          if (saveFails) throw new Error('Disk unavailable');
+        },
+      },
+      ssh: {
+        connected: () => sshConnected,
+        establish,
+        reset: () => {
+          sshConnected = false;
+        },
+        probe: async () => {},
+      },
+    });
+
+    await driver.managed.restore();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(establish).toHaveBeenCalledOnce();
+    expect(driver.state).toMatchObject({ kind: 'unavailable', recovery: 'blocked' });
+
+    saveFails = true;
+    await expect(driver.managed.pin()).resolves.toMatchObject({ success: false });
+    expect(driver.state).toMatchObject({
+      kind: 'unavailable',
+      recovery: 'blocked',
+      issue: { message: 'Host connection failed' },
+    });
+    await driver.managed.restore();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(establish).toHaveBeenCalledOnce();
+    expect(driver.state).toMatchObject({ kind: 'unavailable', recovery: 'blocked' });
   });
 
   it('starts and releases runtime work with lease scopes', async () => {

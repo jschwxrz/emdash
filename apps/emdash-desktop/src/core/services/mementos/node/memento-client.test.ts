@@ -1,23 +1,13 @@
 import { defineVersionedSchema } from '@emdash/core/primitives/versioned-schema/api';
-import { waitFor } from '@emdash/shared/testing';
-import { createTestWire, type TestWire } from '@emdash/wire/testing';
+import { deferred, waitFor } from '@emdash/shared/testing';
 import { autorun, observable, reaction, runInAction } from 'mobx';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
-import {
-  defineMemento,
-  mementosWireContract,
-  type MementoCatalogEntry,
-} from '@core/primitives/mementos/api';
+import { defineMemento } from '@core/primitives/mementos/api';
 import { MementoClient } from '@core/primitives/mementos/browser/memento-client';
 import { sanitizedMemento } from '@core/primitives/mementos/browser/sanitized';
 import { defineSubject } from '@core/primitives/subjects/api';
-import { MementoService } from '@core/services/mementos/node/memento-service';
-import {
-  MementoPersistenceService,
-  mementosSqliteStore,
-} from '@core/services/mementos/node/persistence';
-import { createMementosWireController } from '@core/services/mementos/node/wire-controller';
+import { createSetup, readyWithFakeTimers } from './testing/memento-setup';
 
 const taskSubject = defineSubject({
   kind: 'task',
@@ -152,6 +142,91 @@ describe('MementoClient', () => {
       drawerMemento.default,
       drawerMemento.default,
     ]);
+  });
+
+  describe('when the stored value cannot be read', () => {
+    const subject = taskSubject({ taskId: 'task-1' });
+    const key = { mementoId: drawerMemento.id, kind: 'task', key: 'task-1' };
+    const stored = {
+      version: '2',
+      data: JSON.stringify({ version: '2', open: true, height: 300 }),
+      updatedAt: 1,
+    };
+    const change = { version: '2' as const, open: false, height: 10 };
+
+    async function failReads(setup: Awaited<ReturnType<typeof createSetup>>, times = Infinity) {
+      const getRow = setup.persistence.getRow.bind(setup.persistence);
+      return vi.spyOn(setup.persistence, 'getRow').mockImplementation((rowKey) => {
+        if (times-- > 0) throw new Error('database is locked');
+        return getRow(rowKey);
+      });
+    }
+
+    it('reads again and becomes ready with the stored value', async () => {
+      const setup = await createSetup(cleanups);
+      setup.persistence.upsert(key, stored);
+      const reads = await failReads(setup, 1);
+      const handle = setup.client.subject(subject).handle(drawerMemento);
+      await handle.ready;
+
+      expect(reads.mock.calls.length).toBeGreaterThan(1);
+      expect(handle.value).toEqual({ version: '2', open: true, height: 300 });
+      handle.update(change);
+      await handle.flush();
+      expect(JSON.parse(setup.persistence.snapshot()[0]!.data)).toEqual(change);
+    });
+
+    it('never saves over a value it could not show, also once reads work again', async () => {
+      const setup = await createSetup(cleanups);
+      setup.persistence.upsert(key, stored);
+      const reads = await failReads(setup);
+      const handle = setup.client.subject(subject).handle(drawerMemento);
+      await handle.ready;
+      expect(handle.value).toBe(drawerMemento.default);
+
+      handle.update(change);
+      await expect(handle.flush()).rejects.toThrow('was not saved');
+      reads.mockRestore();
+      await expect(handle.flush()).rejects.toThrow('was not saved');
+      expect(setup.persistence.snapshot()).toEqual([
+        expect.objectContaining({ data: stored.data }),
+      ]);
+
+      await handle.reset();
+      handle.update(change);
+      await handle.flush();
+      expect(JSON.parse(setup.persistence.snapshot()[0]!.data)).toEqual(change);
+    });
+
+    it('becomes ready, and refuses to save, when the store stops answering', async () => {
+      const setup = await createSetup(cleanups);
+      const failed = () => {
+        throw new Error('database is locked');
+      };
+      const answer = deferred<null>();
+      vi.spyOn(setup.persistence, 'getRow')
+        .mockImplementationOnce(failed)
+        .mockImplementation(() => answer.promise as never);
+      const handle = setup.client.subject(subject).handle(drawerMemento);
+
+      await handle.ready;
+      handle.update(change);
+      await expect(handle.flush()).rejects.toThrow('was not saved');
+      await expect(handle.dispose()).rejects.toThrow('was not saved');
+      answer.resolve(null);
+    }, 15_000);
+
+    it('saves once the store confirms that nothing is stored', async () => {
+      const setup = await createSetup(cleanups);
+      const reads = await failReads(setup);
+      const handle = setup.client.subject(subject).handle(drawerMemento);
+      await handle.ready;
+      handle.update(change);
+      await expect(handle.flush()).rejects.toThrow('was not saved');
+      reads.mockRestore();
+      await handle.flush();
+      expect(JSON.parse(setup.persistence.snapshot()[0]!.data)).toEqual(change);
+    });
   });
 
   it('debounces persistence and preserves value identity across the authoritative echo', async () => {
@@ -371,30 +446,6 @@ describe('MementoClient', () => {
     expect(setup.persistence.snapshot()).toEqual([]);
   });
 
-  it('deletes only orphaned persisted and transient subjects', async () => {
-    const setup = await createSetup(cleanups);
-    const keptSpace = setup.client.subject(taskSubject({ taskId: 'keep' }));
-    const orphanSpace = setup.client.subject(taskSubject({ taskId: 'orphan' }));
-    const keptPersisted = keptSpace.handle(drawerMemento);
-    const orphanPersisted = orphanSpace.handle(drawerMemento);
-    const keptTransient = keptSpace.handle(transientMemento);
-    const orphanTransient = orphanSpace.handle(transientMemento);
-    await Promise.all([keptPersisted.ready, orphanPersisted.ready]);
-    keptPersisted.update({ version: '2', open: true, height: 10 });
-    orphanPersisted.update({ version: '2', open: true, height: 20 });
-    keptTransient.update({ version: '2', open: true, height: 30 });
-    orphanTransient.update({ version: '2', open: true, height: 40 });
-    await setup.client.flush();
-
-    await expect(setup.client.deleteOrphans('task', ['keep'])).resolves.toBe(1);
-
-    await waitFor(() => orphanPersisted.value === drawerMemento.default);
-    expect(keptPersisted.value.open).toBe(true);
-    expect(orphanPersisted.value).toBe(drawerMemento.default);
-    expect(keptTransient.value.height).toBe(30);
-    expect(orphanTransient.value).toBe(transientMemento.default);
-  });
-
   it('keeps reset state deleted through late flushes and hydrates a fresh client with defaults', async () => {
     vi.useFakeTimers();
     const setup = await createSetup(cleanups, { debounceMs: 50 });
@@ -465,6 +516,64 @@ describe('MementoClient', () => {
     expect(second.flush).toHaveBeenCalledOnce();
   });
 
+  it('resets after a failed write and saves a later value during dispose', async () => {
+    const setup = await createSetup(cleanups);
+    const space = setup.client.subject(taskSubject({ taskId: 'task-1' }));
+    const handle = space.handle(drawerMemento);
+    await handle.ready;
+    const originalUpsert = setup.persistence.upsert.bind(setup.persistence);
+    let failNext = true;
+    vi.spyOn(setup.persistence, 'upsert').mockImplementation((...args) => {
+      if (failNext) {
+        failNext = false;
+        throw new Error('disk full');
+      }
+      return originalUpsert(...args);
+    });
+
+    handle.update({ version: '2', open: true, height: 10 });
+    await expect(handle.flush()).rejects.toThrow('disk full');
+    await handle.reset();
+    expect(handle.value).toEqual(drawerMemento.default);
+
+    handle.update({ version: '2', open: true, height: 20 });
+    await handle.dispose();
+    expect(setup.persistence.snapshot()[0]?.data).toBe(
+      JSON.stringify({ version: '2', open: true, height: 20 })
+    );
+  });
+
+  it('resets while a failing write is still running', async () => {
+    const setup = await createSetup(cleanups);
+    const handle = setup.client.subject(taskSubject({ taskId: 'task-1' })).handle(drawerMemento);
+    await handle.ready;
+    const write = deferred<void>();
+    const state = handle as unknown as { activeWrite?: Promise<void> };
+    state.activeWrite = write.promise;
+
+    const reset = handle.reset();
+    write.reject(new Error('disk full'));
+
+    await expect(reset).resolves.toBeUndefined();
+    state.activeWrite = undefined;
+    expect(handle.value).toEqual(drawerMemento.default);
+  });
+
+  it('disposes the client after one failed write and retries the flush', async () => {
+    const setup = await createSetup(cleanups);
+    const space = setup.client.subject(taskSubject({ taskId: 'task-1' }));
+    const handle = space.handle(drawerMemento);
+    await handle.ready;
+    handle.update({ version: '2', open: true, height: 10 });
+    const flush = vi
+      .spyOn(handle, 'flush')
+      .mockRejectedValueOnce(new Error('disk full'))
+      .mockResolvedValue(undefined);
+
+    await expect(setup.client.dispose()).resolves.toBeUndefined();
+    expect(flush).toHaveBeenCalledTimes(3);
+  });
+
   it('sanitizes only after dependencies load and does not persist repairs', async () => {
     const setup = await createSetup(cleanups);
     const space = setup.client.subject(taskSubject({ taskId: 'task-1' }));
@@ -489,48 +598,3 @@ describe('MementoClient', () => {
     disposeAutorun();
   });
 });
-
-/**
- * Awaits handle readiness under fake timers. The service-side query schedules
- * its initial fetch on a zero-delay timer, so fake timers must be pumped for
- * the ready promise to resolve.
- */
-async function readyWithFakeTimers(ready: Promise<void>): Promise<void> {
-  let settled = false;
-  const tracked = ready.then(() => {
-    settled = true;
-  });
-  for (let attempt = 0; attempt < 20 && !settled; attempt += 1) {
-    await vi.advanceTimersByTimeAsync(0);
-  }
-  await tracked;
-}
-
-async function createSetup(
-  cleanups: Array<() => Promise<void>>,
-  options: {
-    debounceMs?: number;
-    catalog?: readonly MementoCatalogEntry[];
-  } = {}
-): Promise<{
-  client: MementoClient;
-  persistence: MementoPersistenceService;
-  service: MementoService;
-  wire: TestWire<typeof mementosWireContract>;
-}> {
-  const handle = await mementosSqliteStore.openTemp();
-  const persistence = new MementoPersistenceService(handle);
-  const service = new MementoService({ persistence });
-  const wire = createTestWire(mementosWireContract, createMementosWireController(service));
-  const client = new MementoClient(wire.client, {
-    debounceMs: options.debounceMs,
-    catalog: options.catalog,
-    registerBeforeUnload: false,
-  });
-  cleanups.push(async () => {
-    await client.dispose();
-    await wire.dispose();
-    await service.dispose();
-  });
-  return { client, persistence, service, wire };
-}
