@@ -15,6 +15,9 @@ vi.mock('@core/primitives/navigation/browser/navigation-hooks', () => ({
   useViewParams: () => undefined,
 }));
 vi.mock('@core/manifests/browser/modal-api', () => ({ useOpenModal: () => vi.fn() }));
+vi.mock('@core/features/conversations/api/browser/stores/conversation-registry', () => ({
+  conversationRegistry: { get: () => undefined },
+}));
 vi.mock('@core/features/settings/api/browser/use-app-settings-key', () => ({
   useAppSettingsKey: () => ({ value: undefined }),
 }));
@@ -30,6 +33,7 @@ vi.mock('@core/features/tasks/contributions/browser/task-git-diff-stats', () => 
   TaskGitDiffStats: () => null,
 }));
 vi.mock('@core/features/workbench/api/browser/task-composition-selectors', () => ({
+  getTaskComposition: () => undefined,
   getTaskWorkspace: () => undefined,
 }));
 vi.mock('@core/features/workbench/browser/sidebar/task-sidebar-agent-status', () => ({
