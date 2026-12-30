@@ -67,8 +67,9 @@ describe.skipIf(process.platform === 'win32')('serveSocket', () => {
 
   it('rejects when the socket path cannot be bound', async () => {
     const socketPath = await tempSocketPath();
-    // A dangling symlink is not seen as a stale socket, so listening itself fails.
-    await symlink(`${socketPath}.missing`, socketPath);
+    // macOS can bind through a dangling symlink if its target directory exists.
+    // A missing parent makes the listen fail on both Linux and macOS.
+    await symlink('missing/workspace.sock', socketPath);
 
     await expect(
       serveSocket(createTestWorkspaceWireController(), { socketPath })
