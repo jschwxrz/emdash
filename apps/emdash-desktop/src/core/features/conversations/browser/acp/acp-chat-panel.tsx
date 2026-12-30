@@ -571,35 +571,61 @@ const ComposerForStore = observer(function ComposerForStore({
     [store, promptLibrary]
   );
 
+  const launch = store.initialLaunch;
   const a = store.affordances;
   const permissionRequest = toComposerPermission(store.permissionQueue[0]);
 
   return createPortal(
     <>
       <input ref={fileInputRef} type="file" multiple hidden onChange={handleFileInputChange} />
-      {!disabledReason && store.loadError && (
-        <div className="border-destructive/30 bg-destructive/5 mx-3 mb-1 flex items-center justify-between gap-2 rounded-md border px-2 py-1 text-xs">
-          <span className="truncate text-foreground-muted">{store.loadError.message}</span>
+      {launch?.error && (
+        <div className="mx-3 mb-1 flex items-center justify-between gap-2 text-xs">
+          <span className="text-foreground-muted">{launch.error}</span>
+          {store.loadError?.kind === 'generic' && (
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={store.historyLoading}
+              onClick={() => store.retry()}
+            >
+              Retry connection
+            </Button>
+          )}
           <Button
-            variant="secondary"
             size="sm"
-            disabled={store.historyLoading}
-            onClick={() => store.retry()}
+            variant="secondary"
+            disabled={!!store.draftText}
+            onClick={() => store.editFailedLaunch()}
           >
-            Retry
+            Review prompt
           </Button>
-          {store.loadError.kind === 'session_not_found' && (
+        </div>
+      )}
+      {!disabledReason &&
+        store.loadError &&
+        !(launch?.error && store.loadError.kind === 'generic') && (
+          <div className="border-destructive/30 bg-destructive/5 mx-3 mb-1 flex items-center justify-between gap-2 rounded-md border px-2 py-1 text-xs">
+            <span className="truncate text-foreground-muted">{store.loadError.message}</span>
             <Button
               variant="secondary"
               size="sm"
               disabled={store.historyLoading}
-              onClick={() => store.retry({ mode: 'fresh' })}
+              onClick={() => store.retry()}
             >
-              Start fresh session
+              Retry
             </Button>
-          )}
-        </div>
-      )}
+            {store.loadError.kind === 'session_not_found' && (
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={store.historyLoading}
+                onClick={() => store.retry({ mode: 'fresh' })}
+              >
+                Start fresh session
+              </Button>
+            )}
+          </div>
+        )}
       <div>
         <DraftSaveWarning store={store} />
         <ChatComposer
@@ -625,19 +651,33 @@ const ComposerForStore = observer(function ComposerForStore({
           onSendQueuedPromptNow={(id) => store.sendQueuedPromptNow(id)}
           editorApiRef={editorApiRef}
           configurationControls={
-            (providerId || composerOptions.length > 0) && (
-              <AcpModelPicker
-                options={composerOptions}
-                cachedValues={providerOptions === undefined ? store.configuredOptions : undefined}
-                onChange={
-                  store.canSetOptions ? (id, value) => store.setOption(id, value) : undefined
-                }
-                providerName={providerName}
-                providerIcon={
-                  providerId && <AgentIcon id={providerId} size={14} className="rounded-sm" />
-                }
-                loading={providerOptions === undefined}
-              />
+            launch && !launch.error ? (
+              <span className="flex items-center gap-1 text-xs text-foreground-muted">
+                {providerId && <AgentIcon id={providerId} size={14} />}
+                {[
+                  launch.model ?? providerName,
+                  launch.effort,
+                  launch.fastMode ? 'Fast' : undefined,
+                  'Starting…',
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
+              </span>
+            ) : (
+              (providerId || composerOptions.length > 0) && (
+                <AcpModelPicker
+                  options={composerOptions}
+                  cachedValues={providerOptions === undefined ? store.configuredOptions : undefined}
+                  onChange={
+                    store.canSetOptions ? (id, value) => store.setOption(id, value) : undefined
+                  }
+                  providerName={providerName}
+                  providerIcon={
+                    providerId && <AgentIcon id={providerId} size={14} className="rounded-sm" />
+                  }
+                  loading={providerOptions === undefined}
+                />
+              )
             )
           }
           mcpServers={store.mcpServers}

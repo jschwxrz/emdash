@@ -53,3 +53,18 @@ export const conversationConfig = defineVersionedSchema()
 export type ConversationConfig = typeof conversationConfig.Type;
 export type ConversationConfigPty = z.infer<typeof ptyConfigV1>;
 export type ConversationConfigAcp = z.infer<typeof acpConfigV1>;
+
+// Shared by standalone and initial task conversations. Only manual prompts
+// belong here. A delegated assignment is released by its owning operation.
+export function initialAcpConfig({
+  options,
+  initialQueue,
+}: Pick<ConversationConfigAcp, 'options' | 'initialQueue'>): ConversationConfigAcp {
+  const prompts = initialQueue?.filter((prompt) => prompt.text.trim());
+  return {
+    version: '1',
+    type: 'acp',
+    ...(options && { options }),
+    ...(prompts?.length && { initialQueue: prompts }),
+  };
+}

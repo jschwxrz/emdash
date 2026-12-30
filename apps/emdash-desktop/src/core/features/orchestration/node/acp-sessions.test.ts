@@ -90,7 +90,8 @@ function harness(
   );
   const patchConfig = vi.fn(async () => ({ success: true, data: { skippedKeys: [] } }));
   const acp = {
-    session: { state: () => ({ snapshot: async () => ({ data: { options } }) }) },
+    commitLaunch: vi.fn(),
+    session: { state: vi.fn(() => ({ snapshot: async () => ({ data: { options } }) })) },
     setOption,
   };
   const sessions = acpSessions(
@@ -100,10 +101,56 @@ function harness(
     { create: vi.fn(), start: vi.fn(), send: vi.fn() },
     () => ({ type: 'remote', id: 'machine' })
   );
-  return { sessions, setOption, patchConfig };
+  return {
+    sessions,
+    setOption,
+    patchConfig,
+    state: acp.session.state,
+    commitLaunch: acp.commitLaunch,
+  };
 }
 
 describe('ACP launch configuration', () => {
+  it('distinguishes a rejected release from a missing provider acknowledgement', async () => {
+    const { sessions, commitLaunch } = harness(sol, 'reasoning_effort');
+    const claim = vi.fn(async () => {});
+    const release = () =>
+      sessions.commitLaunch(
+        'child',
+        { promptId: 'p', generation: 'g', mode: 'read-only', entries: {} },
+        { providerId: 'codex', generation: 'g', mode: 'read-only' },
+        claim
+      );
+    commitLaunch.mockResolvedValueOnce({ success: false, error: { type: 'invalid_state' } });
+    await expect(release()).rejects.toThrow('No prompt was sent');
+    commitLaunch.mockResolvedValueOnce({ success: false, error: { type: 'prompt_failed' } });
+    await expect(release()).rejects.toThrow('Could not confirm initial prompt acceptance');
+    expect(commitLaunch).toHaveBeenCalledTimes(2);
+  });
+
+  it('persists the worker receipt without fetching or reconfiguring a remote session', async () => {
+    const { sessions, state, setOption, patchConfig } = harness(sol, 'reasoning_effort');
+    const entries = { model: sol, reasoning_effort: 'low', fast: false };
+    const guard = vi.fn(async () => {});
+    await sessions.configure('child', { model: sol, effort: 'low', fastMode: false }, guard, {
+      promptId: 'p',
+      generation: 'g',
+      mode: 'read-only',
+      entries,
+    });
+    expect(state).not.toHaveBeenCalled();
+    expect(setOption).not.toHaveBeenCalled();
+    expect(guard).toHaveBeenCalledOnce();
+    expect(patchConfig).toHaveBeenCalledWith(
+      expect.objectContaining({
+        mapPatch: {
+          field: 'options',
+          entries,
+          expected: { model: undefined, reasoning_effort: undefined, fast: undefined },
+        },
+      })
+    );
+  });
   it.each([
     [sol, 'reasoning_effort'],
     [neon, 'thought_level'],

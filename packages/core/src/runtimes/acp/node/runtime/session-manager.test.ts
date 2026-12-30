@@ -1068,6 +1068,27 @@ describe('AcpRuntime session manager', () => {
     expect(h.agent.newSession).toHaveBeenCalledTimes(1);
     await rt.terminateSession(input.conversationId);
   });
+  it('interrupts a delegated startup before the provider returns without sending the prompt', async () => {
+    const starting = deferred<{ sessionId: string }>();
+    const h = makeAcpHarness();
+    h.agent.newSession.mockImplementationOnce(async () => starting.promise);
+    const rt = new AcpRuntime(h.deps);
+    const input = makeStartInput({ conversationId: 'conv-stop-launch' });
+    const abort = new AbortController();
+    const launch = rt.startSession(
+      input,
+      'resume',
+      { promptId: '00000000-0000-4000-8000-000000000003', text: 'cancelled' },
+      abort.signal
+    );
+    await vi.waitFor(() => expect(h.agent.newSession).toHaveBeenCalledOnce());
+    abort.abort();
+    await expect(launch).resolves.toMatchObject({ success: false });
+    starting.resolve({ sessionId: 'late' });
+    await rt.dispose();
+    expect(h.agent.prompt).not.toHaveBeenCalled();
+  });
+
   it('kills a conversation while a new session is still starting', async () => {
     const starting = deferred<{
       sessionId: string;

@@ -1,4 +1,5 @@
 import { ok, type Result, type SerializedError } from '@emdash/shared';
+import type { CallMeta } from '@emdash/wire/rpc';
 import type {
   AcpCancelTurnError,
   AcpChangeQueuePromptOrderError,
@@ -12,6 +13,7 @@ import type {
   AcpSetOptionError,
   AcpSessionStartMode,
   AcpStartInputWire,
+  InitialLaunch,
   AcpTerminateError,
   HistoryPage,
   PromptInput,
@@ -30,10 +32,14 @@ export function createAcpProcedures(runtime: AcpRuntime) {
       return runtime.attachSession(input);
     },
     startSession(
-      input: SessionDescriptorInput & { mode: AcpSessionStartMode }
+      input: SessionDescriptorInput & { mode: AcpSessionStartMode; launch?: InitialLaunch },
+      meta?: CallMeta
     ): ReturnType<AcpRuntime['startSession']> {
-      const { mode, ...descriptor } = input;
-      return runtime.startSession(descriptor, mode);
+      const { mode, launch, ...descriptor } = input;
+      return runtime.startSession(descriptor, mode, launch, meta?.signal);
+    },
+    commitLaunch(input: { conversationId: string; promptId: string; expectedIdle: ExpectedIdle }) {
+      return runtime.manager.commitLaunch(input);
     },
     terminate(input: { conversationId: string }): Promise<Result<void, AcpTerminateError>> {
       return runtime.terminateSession(input.conversationId);

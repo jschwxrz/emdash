@@ -38,6 +38,152 @@ describe('ACP API contract schemas', () => {
     ).not.toThrow();
   });
 
+  it('exposes an unsent manual assignment on attach and consumes it on first activation only', async () => {
+    const h = makeAcpHarness();
+    const rt = new AcpRuntime(h.deps);
+    const wire = createTestWire(acpApiContract, createAcpController(rt));
+    const promptId = '00000000-0000-4000-8000-000000000006';
+    const input = makeStartInput({ initialQueue: [{ promptId, text: 'manual' }] });
+    try {
+      expect(await wire.client.attach(input)).toMatchObject({
+        success: true,
+        data: { pendingInitialPrompt: { id: promptId, text: 'manual' } },
+      });
+      expect(h.agent.newSession).not.toHaveBeenCalled();
+      await wire.client.startSession({ ...input, mode: 'resume' });
+      await vi.waitFor(() => expect(h.agent.prompt).toHaveBeenCalledOnce());
+      const attached = await wire.client.attach(input);
+      expect(attached).toMatchObject({ success: true, data: { hasPendingInitialQueue: false } });
+      expect(attached.success && attached.data.pendingInitialPrompt).toBeUndefined();
+      await wire.client.startSession({ ...input, mode: 'resume' });
+      expect(h.agent.prompt).toHaveBeenCalledOnce();
+    } finally {
+      wire.dispose();
+      await rt.dispose();
+    }
+  });
+
+  it('stages the exact first assignment, resolves dependent controls locally and releases only once', async () => {
+    const h = makeAcpHarness();
+    const rt = new AcpRuntime(h.deps);
+    const wire = createTestWire(acpApiContract, createAcpController(rt));
+    const input = makeStartInput();
+    const { conversationId, providerId } = input;
+    const promptId = '00000000-0000-4000-8000-000000000004';
+    const launch = {
+      promptId,
+      text: 'first assignment',
+      model: 'chosen',
+      effort: 'low',
+      fastMode: false,
+    };
+    const catalog = (model: string, effort = 'high', speed = true) => [
+      {
+        id: 'models',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        currentValue: model,
+        options: [
+          { value: 'default', name: 'Default' },
+          { value: 'chosen', name: 'Chosen' },
+        ],
+      },
+      ...(model === 'chosen'
+        ? [
+            {
+              id: 'level',
+              name: 'Reasoning',
+              category: 'thought_level',
+              type: 'select',
+              currentValue: effort,
+              options: [
+                { value: 'low', name: 'Low' },
+                { value: 'high', name: 'High' },
+              ],
+            },
+            { id: 'fast', name: 'Fast', category: 'speed', type: 'boolean', currentValue: speed },
+          ]
+        : []),
+    ];
+    h.agent.newSession.mockResolvedValue({
+      sessionId: 'session-1',
+      configOptions: catalog('default'),
+    });
+    h.agent.setSessionConfigOption
+      .mockResolvedValueOnce({ configOptions: catalog('chosen') })
+      .mockResolvedValueOnce({ configOptions: catalog('chosen', 'low') })
+      .mockResolvedValueOnce({ configOptions: catalog('chosen', 'low', false) });
+    try {
+      await wire.client.attach(input);
+      const result = await wire.client.startSession({ ...input, mode: 'resume', launch });
+      if (!result.success || !result.data.prepared) throw new Error(JSON.stringify(result));
+      const { generation, mode, entries } = result.data.prepared;
+      expect(entries).toEqual({ models: 'chosen', level: 'low', fast: false });
+      expect(h.agent.prompt).not.toHaveBeenCalled();
+      await wire.client.attach(input);
+      await wire.client.startSession({ ...input, mode: 'resume' });
+      expect(h.agent.newSession).toHaveBeenCalledOnce();
+      expect(h.agent.prompt).not.toHaveBeenCalled();
+      const expectedIdle = {
+        generation,
+        mode,
+        providerId,
+        model: 'chosen',
+        effort: 'low',
+        fastMode: false,
+      };
+      const release = { conversationId, promptId, expectedIdle };
+      expect(
+        (
+          await wire.client.commitLaunch({
+            ...release,
+            expectedIdle: { ...expectedIdle, generation: 'other' },
+          })
+        ).success
+      ).toBe(false);
+      expect(h.agent.prompt).not.toHaveBeenCalled();
+      const results = await Promise.all([
+        wire.client.commitLaunch(release),
+        wire.client.commitLaunch(release),
+      ]);
+      expect(results.filter((r) => r.success)).toHaveLength(1);
+      await vi.waitFor(() => expect(h.agent.prompt).toHaveBeenCalledOnce());
+      expect(h.agent.prompt.mock.calls[0][0].prompt).toContainEqual({
+        type: 'text',
+        text: launch.text,
+      });
+    } finally {
+      wire.dispose();
+      await rt.dispose();
+    }
+  });
+
+  it('fails unsupported first-turn choices without releasing on a later resume', async () => {
+    const h = makeAcpHarness();
+    const rt = new AcpRuntime(h.deps);
+    const wire = createTestWire(acpApiContract, createAcpController(rt));
+    const input = makeStartInput();
+    const launch = {
+      promptId: '00000000-0000-4000-8000-000000000005',
+      text: 'do not send',
+      fastMode: true,
+    };
+    try {
+      await expect(
+        wire.client.startSession({ ...input, mode: 'resume', launch })
+      ).resolves.toMatchObject({
+        success: false,
+        error: { type: 'invalid_state', message: expect.stringContaining('Fast mode') },
+      });
+      await wire.client.startSession({ ...input, mode: 'resume' });
+      expect(h.agent.prompt).not.toHaveBeenCalled();
+    } finally {
+      wire.dispose();
+      await rt.dispose();
+    }
+  });
+
   it('round-trips procedures and live state over a wire transport', async () => {
     const h = makeAcpHarness();
     const rt = new AcpRuntime(h.deps);

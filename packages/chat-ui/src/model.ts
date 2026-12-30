@@ -47,6 +47,8 @@ export type ChatImageAttachment = {
 export type ChatMessage = {
   kind: 'message';
   id: string;
+  /** Stable prompt identity shared by an optimistic message and the ACP transcript. */
+  promptId?: string;
   seq?: number;
   role: ChatRole;
   /** Markdown source text. */
@@ -363,6 +365,7 @@ export type ChatConversation = {
     pinned: boolean;
     branch: string | null;
   };
+  preparing?: boolean;
   approval?: string;
   interrupted?: boolean;
   deliveryUnknown?: boolean;

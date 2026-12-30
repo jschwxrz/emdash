@@ -21,7 +21,7 @@ import {
 import { mapConversationRowToConversation } from '@core/features/conversations/api/node/utils';
 import type { ConversationsRuntimeBroker } from '@core/features/conversations/api/runtime-adapter';
 import type { TaskSessionManager } from '@core/features/tasks/api/node/task-session-manager';
-import { type ConversationConfig } from '@core/primitives/conversations/api';
+import { initialAcpConfig, type ConversationConfig } from '@core/primitives/conversations/api';
 import {
   type Conversation,
   type CreateConversationParams,
@@ -89,15 +89,9 @@ export async function createConversation(
 
   const conversationType = params.type ?? 'pty';
 
-  const initialQueue = params.initialQueue?.filter((prompt) => prompt.text.trim());
   const configObj: ConversationConfig =
     conversationType === 'acp'
-      ? {
-          version: '1',
-          type: 'acp',
-          ...(params.options && { options: params.options }),
-          ...(initialQueue?.length && { initialQueue }),
-        }
+      ? initialAcpConfig(params)
       : {
           version: '1',
           type: 'pty',

@@ -143,6 +143,18 @@ before starting a different action.
   checks the worker's active prompt, turn and generation against the desktop's human
   input or recorded child and completion operations. Unrecognized turns cannot act.
   A queued human prompt blocks previous authority.
+- A new conversation reserves its assignment, title, provider, requested selection and
+  prompt ID in the watch before setup begins. A new task includes the conversation in
+  the task transaction. Attach can display the assignment immediately. Keep delegated
+  text out of the human queue and saved session intents.
+- The ACP worker prepares the model, effort and Fast mode against the live provider
+  catalog. After saving the resolved options, the desktop rechecks the caller and claims
+  the prompt. The worker accepts one release for the same prompt and activation. Older
+  hosts use guarded configuration and submission. A failed, unsent assignment can be
+  reviewed in the child composer. A restart never sends it automatically.
+- Stop during preparation revokes the launch before dispatch. After a claim, Stop
+  follows the exact queued prompt or active turn. Session changes trigger reconciliation,
+  with a periodic recovery check while work or completion delivery remains outstanding.
 - The coordinator pins the project, host, task, workspace, path and provider. It checks
   permissions at dispatch. The worker independently checks target
   generation, idle state and permission selection. A follow-up waiting for an operation

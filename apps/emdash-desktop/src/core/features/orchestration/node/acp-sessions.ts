@@ -1,12 +1,14 @@
 import type { HostRef } from '@emdash/core/primitives/host/api';
 import {
   acpModeKey,
-  acpLaunchOption,
-  acceptsProviderValue,
-  matchesAcpSelection,
+  AcpSelectionError,
+  applyAcpLaunchSelection,
+  sessionStateSchema,
+  type SessionState,
 } from '@emdash/core/runtimes/acp/api/client';
+import { ReplicaState } from '@emdash/wire/live';
 import type { ConversationsRuntimeBroker } from '@core/features/conversations/api/runtime-adapter';
-import { SelectionError, type CoordinatorSessions } from './policy';
+import type { CoordinatorSessions } from './policy';
 
 export function acpSessions(
   runtimes: ConversationsRuntimeBroker,
@@ -21,35 +23,70 @@ export function acpSessions(
   }
   return {
     ...commands,
-    async configure(conversationId, selection, guard) {
+    async subscribe(conversationId, changed, signal) {
+      const { acp } = await client(conversationId);
+      if (signal.aborted) return;
+      let previous: string | undefined;
+      const replica = new ReplicaState<SessionState | undefined>(
+        acp.session.state({ conversationId }, 'state'),
+        {
+          schema: sessionStateSchema.optional(),
+          onChange(value) {
+            if (!value || signal.aborted) return;
+            // Reconcile on the initial snapshot and lifecycle changes only.
+            // Streaming deltas do not affect ownership or completion.
+            const key = JSON.stringify([
+              value.lifecycle,
+              value.activeTurnId,
+              value.transcript?.generation,
+              value.transcript?.historyRevision,
+              value.pendingPermissions[0]?.requestId,
+              value.queuedPrompts.map((p) => p.id),
+              value.isGenerating,
+              value.canSubmit,
+              value.suspended,
+              value.agentTurnActive,
+              value.backgroundAgentCount,
+              value.returnedPrompts?.length,
+            ]);
+            if (key === previous) return;
+            previous = key;
+            changed();
+          },
+        }
+      );
+      signal.addEventListener('abort', () => void replica.dispose().catch(() => {}), {
+        once: true,
+      });
+      await replica.ready;
+    },
+    async commitLaunch(conversationId, { promptId }, expectedIdle, claim) {
+      const { acp } = await client(conversationId);
+      await claim();
+      const result = await acp.commitLaunch(
+        { conversationId, promptId, expectedIdle },
+        { timeoutMs: 0 }
+      );
+      if (!result.success) {
+        if (result.error.type === 'invalid_state')
+          throw new AcpSelectionError('The launch changed before dispatch. No prompt was sent.');
+        throw new Error('Could not confirm initial prompt acceptance.');
+      }
+    },
+    // Older workspace servers omit the prepared receipt. Keep their guarded
+    // configuration path until they can negotiate the new startup behavior.
+    async configure(conversationId, selection, guard, prepared) {
       const { acp, conversations } = await client(conversationId);
       const options = async () =>
         (await acp.session.state({ conversationId }, 'config').snapshot()).data.options;
-      const entries: Record<string, string | boolean> = {};
-      // A model switch can replace the provider's effort and speed controls.
-      for (const [category, value, field] of [
-        ['model', selection.model, 'model'],
-        ['thought_level', selection.effort, 'effort'],
-        ['speed', selection.fastMode, 'Fast mode'],
-      ] as const) {
-        if (value === undefined) continue;
-        const option = acpLaunchOption(await options(), category);
-        if (!option || !acceptsProviderValue(option, value) || Object.hasOwn(entries, option.id))
-          throw new SelectionError(
-            `The provider does not offer the requested ${field}. No prompt was sent. Check emdash_capabilities.`
-          );
-        if (option.currentValue !== value) {
+      const entries =
+        prepared?.entries ??
+        (await applyAcpLaunchSelection(selection, options, async (configId, value) => {
           await guard();
-          const result = await acp.setOption({ conversationId, configId: option.id, value });
-          if (!result.success || result.data.reapplyFailures.length)
-            throw new SelectionError(`Could not apply the requested ${field}. No prompt was sent.`);
-        }
-        entries[option.id] = value;
-      }
-      if (!matchesAcpSelection(await options(), selection))
-        throw new SelectionError(
-          'The provider changed the requested selection. No prompt was sent.'
-        );
+          const result = await acp.setOption({ conversationId, configId, value });
+          return result.success && result.data.reapplyFailures.length === 0;
+        }));
+      if (!Object.keys(entries).length) return;
       await guard();
       // Only the new conversation owns these choices. Do not write user defaults
       // or replace a selection made in the UI while the provider was starting.
@@ -63,7 +100,7 @@ export function acpSessions(
         },
       });
       if (!saved.success || saved.data.skippedKeys.length)
-        throw new SelectionError('Could not save the requested selection. No prompt was sent.');
+        throw new AcpSelectionError('Could not save the requested selection. No prompt was sent.');
     },
     async snapshot(conversationId) {
       const { acp } = await client(conversationId);

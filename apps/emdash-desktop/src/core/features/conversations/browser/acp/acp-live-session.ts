@@ -113,7 +113,8 @@ export class AcpLiveSession {
     private readonly client: ConversationsClient['acp'],
     private unstartedValue: boolean,
     private hasProviderSessionValue: boolean,
-    private hasPendingInitialQueueValue: boolean | undefined
+    private hasPendingInitialQueueValue: boolean | undefined,
+    readonly pendingInitialPrompt?: { id: string; text: string }
   ) {
     const key = { conversationId };
     // Subscribe to individual states: remote(model) waits for *every* state acquisition
@@ -193,7 +194,8 @@ export class AcpLiveSession {
       client,
       result.data.unstarted ?? false,
       result.data.sessionId !== null,
-      result.data.hasPendingInitialQueue
+      result.data.hasPendingInitialQueue,
+      result.data.pendingInitialPrompt
     );
     try {
       await withTimeout(session.sessionState.ready, 'Timed out connecting ACP live models');

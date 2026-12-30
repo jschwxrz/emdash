@@ -114,6 +114,83 @@ it('gates guarded queue operations on the negotiated physical channel; Stop stil
   }
 });
 
+it('uses the negotiated startup protocol on reconnect and never releases a launch to an older daemon', async () => {
+  const scope = createScope();
+  const contract = defineContract({
+    initialize: workspaceWireContract.initialize,
+    acp: defineContract({
+      startSession: workspaceWireContract.acp.startSession,
+      commitLaunch: workspaceWireContract.acp.commitLaunch,
+    }),
+  });
+  const startSession = vi.fn(() => ok({ sessionId: 'session' }));
+  const commitLaunch = vi.fn(() => ok({ queued: false }));
+  let version = '13.8.0';
+  const connection = new HostRuntimeConnection({
+    scope,
+    clock: systemClock,
+    openTimeoutMs: 2000,
+    initializeTimeoutMs: 2000,
+    healthTimeoutMs: 2000,
+    onDisconnect() {},
+    onRequestTimeout() {},
+    open: async () => {
+      const { left, right } = memoryTransportPair();
+      scope.add(
+        serve(
+          right,
+          createController(contract, {
+            initialize: ({ protocolVersion }) => {
+              const result = negotiateProtocol(protocolVersion, version);
+              if (!result.compatible) throw new Error('incompatible major');
+              return ok({
+                ...result,
+                protocolVersion: version,
+                server: { appVersion: 'test', daemonId: 'test', startedAt: 0 },
+              });
+            },
+            acp: { startSession, commitLaunch },
+          })
+        )
+      );
+      return left;
+    },
+  });
+  try {
+    const target = { kind: 'ssh', sshConnectionId: 'test', socketPath: '/test' } as const;
+    const input = {
+      mode: 'resume' as const,
+      conversationId: 'child',
+      providerId: 'codex',
+      cwd: '/tmp',
+      sessionId: null,
+    };
+    const launch = {
+      promptId: '00000000-0000-4000-8000-000000000001',
+      text: 'assignment',
+      fastMode: false,
+    };
+    const release = {
+      conversationId: 'child',
+      promptId: launch.promptId,
+      expectedIdle: { mode: '', providerId: 'codex', generation: 'gen', fastMode: false },
+    };
+    await connection.establish(target, scope.signal);
+    await connection.client.acp.startSession({ ...input, launch });
+    expect(startSession).toHaveBeenLastCalledWith({ ...input, launch }, expect.anything());
+    version = '13.7.0';
+    await connection.establish(target, scope.signal);
+    await expect(connection.client.acp.commitLaunch(release)).rejects.toMatchObject({
+      delivery: 'not-sent',
+    });
+    expect(commitLaunch).not.toHaveBeenCalled();
+    await connection.client.acp.startSession({ ...input, launch });
+    expect(startSession).toHaveBeenLastCalledWith(input, expect.anything());
+  } finally {
+    await scope.dispose();
+  }
+});
+
 it.each(['13.5.0', '13.6.0', '13.7.0'])(
   'only sends restricted worktrees to compatible servers (%s)',
   async (version) => {

@@ -27,6 +27,9 @@ import {
 } from './errors';
 import {
   acpStartInputSchema,
+  initialLaunchSchema,
+  preparedLaunchSchema,
+  commitLaunchSchema,
   acpSessionStartModeSchema,
   cancelTurnCommandSchema,
   changeQueuePromptOrderCommandSchema,
@@ -46,6 +49,7 @@ import {
 
 const startSessionResultSchema = z.object({
   sessionId: z.string(),
+  prepared: preparedLaunchSchema.optional(),
 });
 const sessionKeySchema = z.object({ conversationId: z.string() });
 const subagentKeySchema = z.object({ conversationId: z.string(), sessionId: z.string() });
@@ -58,11 +62,15 @@ export const acpApiContract = defineContract({
       sessionId: z.string().nullable(),
       unstarted: z.boolean().optional(),
       hasPendingInitialQueue: z.boolean().optional(),
+      pendingInitialPrompt: z.object({ id: z.uuid(), text: z.string() }).optional(),
     }),
     error: acpStartErrorSchema,
   }),
   startSession: fallible({
-    input: acpStartInputSchema.extend({ mode: acpSessionStartModeSchema }),
+    input: acpStartInputSchema.extend({
+      mode: acpSessionStartModeSchema,
+      launch: initialLaunchSchema.optional(),
+    }),
     data: startSessionResultSchema,
     error: acpLaunchErrorSchema,
   }),
@@ -74,6 +82,11 @@ export const acpApiContract = defineContract({
   terminate: fallible({
     input: terminateCommandSchema,
     error: acpTerminateErrorSchema,
+  }),
+  commitLaunch: fallible({
+    input: commitLaunchSchema,
+    data: sendPromptResponseSchema,
+    error: acpSendPromptErrorSchema,
   }),
   sendPrompt: fallible({
     input: sendPromptCommandSchema,

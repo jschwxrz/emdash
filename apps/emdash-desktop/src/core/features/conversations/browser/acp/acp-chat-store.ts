@@ -45,7 +45,10 @@ import {
 } from '@core/features/conversations/contributions/mementos';
 import { conversationSubject } from '@core/features/conversations/contributions/subject';
 import { getOrchestrationClient } from '@core/features/orchestration/api/browser/client';
-import { orchestrationContract } from '@core/features/orchestration/api/contract';
+import {
+  orchestrationContract,
+  type PendingLaunch,
+} from '@core/features/orchestration/api/contract';
 import type { ProjectHostAccess } from '@core/features/projects/api/browser/stores/project-context';
 import { getProjectSshConnectionId } from '@core/features/projects/api/browser/stores/project-selectors';
 import { getHostClient } from '@core/primitives/desktop-host/browser/host-client';
@@ -118,6 +121,7 @@ export class AcpChatStore {
   historyKnown: boolean;
   loadError: AcpLoadError | null = null;
   messageCount = 0;
+  initialLaunch: (PendingLaunch & { callerId: string; promptId: string }) | undefined = undefined;
   private readonly _draftText = observable.box('');
   get draftText(): string {
     return this._draftText.get();
@@ -216,6 +220,8 @@ export class AcpChatStore {
       historyKnown: observable,
       loadError: observable,
       messageCount: observable,
+      initialLaunch: observable.ref,
+      editFailedLaunch: action,
       draftText: computed,
       draftExceedsSaveLimit: computed,
       draftAttachments: observable.shallow,
@@ -390,6 +396,15 @@ export class AcpChatStore {
   }
 
   get affordances(): AgentAffordances {
+    if (this.initialLaunch && !this.initialLaunch.error)
+      return {
+        isWorking: true,
+        isBusy: true,
+        isResuming: true,
+        hasPendingPermission: false,
+        canSubmit: false,
+        canCancel: true,
+      };
     const state = this.session?.sessionState.current();
     const liveActionsEnabled = this.liveActionsEnabled;
     const isResuming = state?.lifecycle === 'starting' || state?.lifecycle === 'replaying';
@@ -407,6 +422,7 @@ export class AcpChatStore {
   }
 
   get liveActionsEnabled(): boolean {
+    if (this.initialLaunch && !this.initialLaunch.error) return false;
     return this.hostAccess?.liveAction.kind !== 'disabled' && (this.session?.usable ?? false);
   }
 
@@ -512,6 +528,7 @@ export class AcpChatStore {
     onAccepted?: () => void
   ): void {
     if (
+      (this.initialLaunch && !this.initialLaunch.error) ||
       this.hostAccess?.liveAction.kind === 'disabled' ||
       this.loadError?.kind === 'session_not_found'
     )
@@ -575,7 +592,29 @@ export class AcpChatStore {
     void this.deleteAttachment(id);
   }
 
+  editFailedLaunch(): void {
+    if (!this.initialLaunch?.error || this.draftText) return;
+    this.composerModel.setText(this.initialLaunch.text);
+    this.initialLaunch = undefined;
+    // Reconnect only the session. Sending the reviewed draft requires a user action.
+    if (this.loadError?.kind === 'generic') this.retry();
+    this.chatState.session.setPendingPrompt(null);
+    this._syncMessageCount();
+  }
+
   stop(): void {
+    const launch = this.initialLaunch;
+    if (launch && !launch.error) {
+      void getOrchestrationClient()
+        .then((client) =>
+          client.stop({ conversationId: launch.callerId, operationId: launch.operationId })
+        )
+        .then((stopped) => {
+          if (!stopped) toast.error('This turn is no longer running');
+        })
+        .catch((error: unknown) => this._toastError('Failed to stop', error));
+      return;
+    }
     if (!this.liveActionsEnabled) return;
     void this.session
       ?.cancelTurn()
@@ -804,6 +843,17 @@ export class AcpChatStore {
       .catch((error: unknown) => getMementoClient().reportError(error));
   }
 
+  private _showInitialPrompt(prompt: { id: string; text: string }) {
+    if (
+      this.chatState.session.state.pendingPrompt ||
+      this.chatState.transcript.state.displayTurns.length ||
+      this.chatState.transcript.state.activeTurnSnapshot
+    )
+      return;
+    this.chatState.session.setPendingPrompt(prompt);
+    this._syncMessageCount();
+  }
+
   private async _watchConversationActivity() {
     const scope = this._scope;
     const client = await getOrchestrationClient();
@@ -812,7 +862,33 @@ export class AcpChatStore {
     observe(
       model({ conversationId: this.conversationId }).states.value,
       (snapshot) => {
-        if (snapshot.value !== undefined) this.chatState.setConversationActivity(snapshot.value);
+        const activity = snapshot.value;
+        if (!activity || this._disposed) return;
+        this.chatState.setConversationActivity(activity);
+        runInAction(() => {
+          const pending = this.chatState.session.state.pendingPrompt;
+          const source = activity.messages.find((message) => message.launch);
+          const withdrawn = activity.messages.some(
+            (m) => m.withdrawn && m.promptId === pending?.id
+          );
+          const removed =
+            pending &&
+            pending.id === this.initialLaunch?.promptId &&
+            !activity.messages.some((m) => m.promptId === pending.id);
+          if (
+            withdrawn ||
+            removed ||
+            (this.initialLaunch?.error && !source && pending?.id === this.initialLaunch.promptId)
+          ) {
+            this.chatState.session.setPendingPrompt(null);
+            this._syncMessageCount();
+          }
+          this.initialLaunch = source?.launch
+            ? { ...source.launch, callerId: source.conversationId, promptId: source.promptId }
+            : undefined;
+          if (source?.launch)
+            this._showInitialPrompt({ id: source.promptId, text: source.launch.text });
+        });
       },
       { scope }
     );
@@ -857,6 +933,8 @@ export class AcpChatStore {
       runInAction(() => {
         this.session?.dispose();
         this.session = attachedSession;
+        if (attachedSession.pendingInitialPrompt)
+          this._showInitialPrompt(attachedSession.pendingInitialPrompt);
         const edit = this._returnEdit;
         if (edit) {
           const prompt = this.queuedPrompts.find((p) => p.id === edit.id);

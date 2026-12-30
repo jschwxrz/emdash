@@ -5,7 +5,7 @@ import {
   sshConnectionIdOf,
   type HostRef,
 } from '@emdash/core/primitives/host/api';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, isNotNull, isNull } from 'drizzle-orm';
 import { z } from 'zod';
 import type { AppDb } from '@core/services/app-db/node/db';
 import {
@@ -16,7 +16,7 @@ import { conversationLink } from '../../../api/conversation-link';
 import type { McpSessionScope } from '../../../api/node/mcp-server';
 import { conversationScope } from '../../conversation-scope';
 import { interactionModeSchema, runtimeModeSchema, orchestrationSupport } from '../../permissions';
-import { requestSchema } from '../../policy';
+import { requestSchema, type CoordinatorSessions } from '../../policy';
 import { scopedTask, destinations, type DestinationCheck } from '../../task-scope';
 import { toolBackend } from '../backend';
 
@@ -104,6 +104,9 @@ function receipt(db: AppDb, projectId: string, callerId: string, action: Action,
     .from(watches)
     .where(and(eq(watches.callerId, callerId), eq(watches.clientRequestId, row.clientRequestId)))
     .get();
+  if (watch && !watch.targetWorkspaceId) {
+    return { taskId: row.taskId, ...coordinator.status(callerId, watch.id) };
+  }
   if (watch) {
     const task = scopedTask(db, watch.targetProjectId ?? projectId, row.taskId);
     if (
@@ -177,7 +180,25 @@ export async function executeAction(context: ActionContext, action: Action) {
   let taskId = 'taskId' in action.args && action.args.taskId ? action.args.taskId : caller.taskId;
   let provider =
     'provider' in action.args && action.args.provider ? action.args.provider : caller.providerId;
-  if ('conversationId' in action.args) {
+  // While checkout is pending there is no conversation or target workspace
+  // to look up. Only the owner can stop this exact, still unbound launch.
+  const unboundLaunch =
+    action.name === 'cancel_conversation' &&
+    db
+      .select({ id: watches.id })
+      .from(watches)
+      .where(
+        and(
+          eq(watches.id, action.args.operationId),
+          eq(watches.callerId, callerId),
+          eq(watches.targetId, action.args.conversationId),
+          eq(watches.status, 'provisioning'),
+          isNull(watches.targetWorkspaceId),
+          isNotNull(watches.pendingLaunch)
+        )
+      )
+      .get();
+  if ('conversationId' in action.args && !unboundLaunch) {
     const target = conversationScope(db, action.args.conversationId, 'acp');
     if (!target || target.conversationId === callerId)
       throw new ActionError('Choose another available ACP conversation.');
@@ -283,36 +304,41 @@ export async function executeAction(context: ActionContext, action: Action) {
   try {
     let operationId: string | undefined;
     let cancelled: boolean | undefined;
-    if (
-      isolated &&
-      baseRef &&
-      (action.name === 'create_task' || action.name === 'start_conversation')
-    ) {
+    const taskTitle = ('title' in action.args && action.args.title) || 'Conversation';
+    const prepare = async (
+      initial?: Parameters<CoordinatorSessions['create']>[0],
+      stop?: AbortSignal
+    ) => {
+      if (!baseRef) throw new ActionError('Missing base branch.');
+      const setupSignal = stop ? AbortSignal.any([signal, stop]) : signal;
       const guard = async (liveHost?: HostRef) => {
+        setupSignal.throwIfAborted();
         if (liveHost && formatHostRef(liveHost) !== task.hostRef)
           throw new ActionError('Destination changed.');
         const live = await coordinator.verifyTaskAction(turn);
         if (runScripts && !live.fullAccess) throw new ActionError('Caller permissions changed.');
+        setupSignal.throwIfAborted();
         checkWorkspace();
       };
-      release = await coordinator.reserveTask(
-        turn,
-        taskId,
-        clientRequestId,
-        action.args.prompt
-          ? {
-              provider,
-              mode: action.args.runtimeMode,
-              interactionMode: action.args.interactionMode,
-            }
-          : undefined
-      );
+      setupSignal.throwIfAborted();
       check();
       const created = await tasks.createTask(
         {
           id: taskId,
           projectId,
-          taskConfig: { version: '1', name: action.args.title ?? 'Conversation' },
+          taskConfig: {
+            version: '1',
+            name: taskTitle,
+            ...(initial && {
+              initialConversation: {
+                id: initial.id,
+                provider: initial.provider,
+                type: 'acp' as const,
+                title: initial.title ?? taskTitle,
+                options: initial.options,
+              },
+            }),
+          },
           workspaceConfig: {
             version: '2',
             workspace: { kind: 'new-worktree' },
@@ -333,12 +359,16 @@ export async function executeAction(context: ActionContext, action: Action) {
       if (!created.success)
         throw new ActionError('Task creation failed. Check project and branch availability.');
       await guard();
-      const ready = await tasks.provisionWorkspace(taskId, signal);
+      const ready = await tasks.provisionWorkspace(taskId, setupSignal);
       if (!ready.success || (ready.data.sshConnectionId ?? undefined) !== sshConnectionIdOf(host))
         throw new ActionError(
           'Task created but workspace setup failed. Inspect the task in Emdash.'
         );
       await guard();
+    };
+    if (action.name === 'create_task' && !action.args.prompt) {
+      release = await coordinator.reserveTask(turn, taskId);
+      await prepare();
     }
     switch (action.name) {
       case 'rename_task': {
@@ -388,7 +418,8 @@ export async function executeAction(context: ActionContext, action: Action) {
                 text: prompt,
                 notify: action.name === 'start_conversation' && action.args.notifyOnComplete,
               },
-              checkWorkspace
+              checkWorkspace,
+              isolated ? prepare : undefined
             )
           ).operationId;
         break;

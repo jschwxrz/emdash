@@ -63,6 +63,48 @@ describe('createWorkspaceWireController', () => {
     }
   });
 
+  it('forwards startup configuration and releases the staged prompt without retransmitting it', async () => {
+    const acp = createFakeAcpClient();
+    const signal = new AbortController().signal;
+    const controller = createTestWorkspaceWireController({ acp });
+    const launch = {
+      promptId: '00000000-0000-4000-8000-000000000001',
+      text: 'first',
+      model: 'chosen',
+      effort: 'low',
+      fastMode: false,
+    };
+    const prepared = {
+      promptId: launch.promptId,
+      generation: 'gen',
+      mode: 'read-only',
+      entries: { models: 'chosen', level: 'low', fast: false },
+    };
+    vi.mocked(acp.startSession).mockResolvedValueOnce(ok({ sessionId: 'session', prepared }));
+    const input = { ...acpStartInput, mode: 'resume', launch };
+    await expect(controller.call('acp.startSession', input, { signal })).resolves.toEqual(
+      ok({ sessionId: 'session', prepared })
+    );
+    expect(acp.startSession).toHaveBeenCalledWith(input, { signal, timeoutMs: 300_000 });
+    const release = {
+      conversationId: input.conversationId,
+      promptId: launch.promptId,
+      expectedIdle: {
+        generation: 'gen',
+        mode: 'read-only',
+        providerId: 'codex',
+        model: 'chosen',
+        effort: 'low',
+        fastMode: false,
+      },
+    };
+    await expect(controller.call('acp.commitLaunch', release, { signal })).resolves.toEqual(
+      ok({ queued: false })
+    );
+    expect(acp.commitLaunch).toHaveBeenCalledWith(release, { signal, timeoutMs: 0 });
+    expect(acp.sendPrompt).not.toHaveBeenCalled();
+  });
+
   it('disables the worker deadline while activating the ACP session for prompt acceptance', async () => {
     const acp = createFakeAcpClient();
     const controller = createTestWorkspaceWireController({ acp });
@@ -402,6 +444,7 @@ function createFakeAcpClient(): ContractClient<AcpApiContract> {
     attach: vi.fn(),
     startSession: vi.fn(async () => ok({ sessionId: 'acp-session-1' })),
     terminate: vi.fn(),
+    commitLaunch: vi.fn(async () => ok({ queued: false })),
     sendPrompt: vi.fn(async () => ok({ queued: false })),
     editQueuedPrompt: vi.fn(),
     deleteQueuedPrompt: vi.fn(),
