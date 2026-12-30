@@ -1,4 +1,5 @@
 import { ok } from '@emdash/shared';
+import { deferred } from '@emdash/shared/testing';
 import {
   createEventStreamHost,
   LiveJobCancelledError,
@@ -39,6 +40,7 @@ const mocks = vi.hoisted(() => ({
   logError: vi.fn(),
   projectWireCreate: vi.fn(),
   projectWireCancel: vi.fn(),
+  projectWireReady: undefined as Promise<void> | undefined,
   projectWireDelete: vi.fn(),
   projectWireProgressCallbacks: [] as Array<(progress: ProjectCreationProgress) => void>,
   projectWireResult: undefined as Promise<LocalProject | SshProject> | undefined,
@@ -62,7 +64,6 @@ const mocks = vi.hoisted(() => ({
   taskProvision: vi.fn(),
   renameProject: vi.fn(),
   updateProjectConnection: vi.fn(),
-  updateProjectSettings: vi.fn(),
 }));
 
 let projectListState: ReturnType<typeof cell<ProjectListData>>;
@@ -192,14 +193,6 @@ function okProject(project: LocalProject) {
   return { success: true as const, data: project };
 }
 
-describe('ProjectManagerStore contract', () => {
-  it('does not expose renderer-driven Project mounting', () => {
-    const manager = new ProjectManagerStore();
-    expect(manager).not.toHaveProperty('mountProject');
-    manager.dispose();
-  });
-});
-
 function createProjectWire() {
   const events = createEventStreamHost(projectsWireContract.events);
   const projectListProvider = expose(projectsWireContract.projectList, {
@@ -207,9 +200,6 @@ function createProjectWire() {
   });
   const projectConfigProvider = expose(projectsWireContract.projectConfig, {
     current: () => cell(undefined as never),
-  });
-  const creationProvider = expose(projectsWireContract.creation, {
-    state: () => cell({ phase: 'error' as const, message: 'unused' }),
   });
   const attachmentsProvider = expose(projectsWireContract.attachments, {
     state: (key) => {
@@ -220,24 +210,12 @@ function createProjectWire() {
   const testWire = createTestWire(projectsWireContract, {
     createProject: (input: unknown) => mocks.createProject(input),
     inspectProjectPath: (input: unknown) => mocks.inspectProjectPath(input),
-    initializeRepository: vi.fn(),
-    getHostHomeDir: vi.fn(),
-    getDefaultRepositoriesRoot: vi.fn(),
-    ensureDefaultRepositoriesRoot: vi.fn(),
-    createHostDirectory: vi.fn(),
-    listHostDirectory: vi.fn(),
     resolveRepositoryDestination: (input: unknown) => mocks.resolveRepositoryDestination(input),
-    deleteProject: vi.fn(),
-    getProjectSettingsPage: vi.fn(),
-    shareProjectSettingsToConfig: vi.fn(),
-    migrateProjectConfig: vi.fn(),
-    countProjectsUsingGithubAccount: vi.fn(),
     recoverAttachment: (input: unknown) => mocks.recoverAttachment(input),
     events,
     projectList: projectListProvider,
     attachments: attachmentsProvider,
     projectConfig: projectConfigProvider,
-    creation: creationProvider,
     create: {
       run: async () => ({
         success: false as const,
@@ -246,7 +224,6 @@ function createProjectWire() {
     },
     renameProject: (input: unknown) => mocks.renameProject(input),
     updateProjectConnection: (input: unknown) => mocks.updateProjectConnection(input),
-    updateProjectSettings: (input: unknown) => mocks.updateProjectSettings(input),
     delete: (input: unknown) => mocks.projectWireDelete(input),
   } as never);
   return {
@@ -320,6 +297,7 @@ describe('ProjectManagerStore project creation', () => {
     mocks.recoverAttachment.mockResolvedValue(ok());
     mocks.deleteMementoSubject.mockResolvedValue(1);
     mocks.projectWireResult = undefined;
+    mocks.projectWireReady = undefined;
     mocks.createLiveJobReplicaCache.mockReturnValue({
       start: async (input: {
         projectId: string;
@@ -330,29 +308,32 @@ describe('ProjectManagerStore project creation', () => {
       }) => {
         mocks.projectWireCreate(input);
         return {
-          ready: async () => ({
-            result:
-              mocks.projectWireResult ??
-              Promise.resolve(
-                input.host.type === 'ssh'
-                  ? sshProject({
-                      id: input.projectId,
-                      name: input.name,
-                      path: input.targetPath,
-                      connectionId: input.host.connectionId,
-                    })
-                  : localProject({
-                      id: input.projectId,
-                      name: input.name,
-                      path: input.targetPath,
-                    })
-              ),
-            onProgress: (cb: (progress: ProjectCreationProgress) => void) => {
-              mocks.projectWireProgressCallbacks.push(cb);
-              return vi.fn();
-            },
-            cancel: mocks.projectWireCancel,
-          }),
+          ready: async () => {
+            await mocks.projectWireReady;
+            return {
+              result:
+                mocks.projectWireResult ??
+                Promise.resolve(
+                  input.host.type === 'ssh'
+                    ? sshProject({
+                        id: input.projectId,
+                        name: input.name,
+                        path: input.targetPath,
+                        connectionId: input.host.connectionId,
+                      })
+                    : localProject({
+                        id: input.projectId,
+                        name: input.name,
+                        path: input.targetPath,
+                      })
+                ),
+              onProgress: (cb: (progress: ProjectCreationProgress) => void) => {
+                mocks.projectWireProgressCallbacks.push(cb);
+                return vi.fn();
+              },
+              cancel: mocks.projectWireCancel,
+            };
+          },
           release: async () => {},
         };
       },
@@ -372,10 +353,6 @@ describe('ProjectManagerStore project creation', () => {
       nameWithOwner: 'parent/nested/project',
     });
     mocks.deleteGitlabRepository.mockResolvedValue({ success: true });
-    mocks.updateProjectSettings.mockResolvedValue({
-      success: true,
-      data: { githubAccountId: 'github.com:42' },
-    });
   });
 
   it('discards project and child task mementos before disposing a deleted project', async () => {
@@ -455,14 +432,8 @@ describe('ProjectManagerStore project creation', () => {
 
   it('resumes Project-context hydration when deletion rolls back', async () => {
     const project = localProject();
-    let resolveHydration = () => {};
-    mocks.contextReady = new Promise<void>((resolve) => {
-      resolveHydration = resolve;
-    });
-    mocks.mementoSubject.mockImplementation(() => ({
-      ready: mocks.contextReady,
-      release: mocks.mementoSubjectRelease,
-    }));
+    const hydration = deferred();
+    mocks.contextReady = hydration.promise;
     mocks.projectWireDelete.mockRejectedValueOnce(new Error('delete failed'));
     const manager = new ProjectManagerStore();
     projectListState.set({ projects: [project] });
@@ -472,7 +443,7 @@ describe('ProjectManagerStore project creation', () => {
     );
 
     await expect(manager.deleteProject(project.id)).rejects.toThrow('delete failed');
-    resolveHydration();
+    hydration.resolve();
     await vi.waitFor(() =>
       expect(manager.projects.get(project.id)?.context?.kind).toBe('available')
     );
@@ -500,12 +471,8 @@ describe('ProjectManagerStore project creation', () => {
   });
 
   it('creates unregistered project state before returning creating', async () => {
-    let resolveCreateProject: (project: LocalProject) => void = () => {};
-    mocks.createProject.mockReturnValueOnce(
-      new Promise<ReturnType<typeof okProject>>((resolve) => {
-        resolveCreateProject = (project) => resolve(okProject(project));
-      })
-    );
+    const registration = deferred<ReturnType<typeof okProject>>();
+    mocks.createProject.mockReturnValueOnce(registration.promise);
     const store = new ProjectManagerStore();
 
     const result = await store.startProjectCreation(
@@ -521,7 +488,7 @@ describe('ProjectManagerStore project creation', () => {
     expect(store.pendingCreationIds.has('optimistic-project')).toBe(true);
     expect(mocks.inspectProjectPath).toHaveBeenCalledTimes(1);
 
-    resolveCreateProject(localProject({ id: 'optimistic-project' }));
+    registration.resolve(okProject(localProject({ id: 'optimistic-project' })));
     if (result.kind === 'creating') await result.completion;
 
     expect(mocks.inspectProjectPath).toHaveBeenCalledTimes(1);
@@ -533,18 +500,10 @@ describe('ProjectManagerStore project creation', () => {
 
   it('keeps one Project context when the live list arrives before creation returns', async () => {
     const project = localProject({ id: 'optimistic-project' });
-    let resolveCreation: (result: ReturnType<typeof okProject>) => void = () => {};
-    mocks.createProject.mockReturnValueOnce(
-      new Promise<ReturnType<typeof okProject>>((resolve) => {
-        resolveCreation = resolve;
-      })
-    );
-    let resolveTaskList: () => void = () => {};
-    mocks.taskListLoad.mockReturnValueOnce(
-      new Promise<void>((resolve) => {
-        resolveTaskList = resolve;
-      })
-    );
+    const registration = deferred<ReturnType<typeof okProject>>();
+    mocks.createProject.mockReturnValueOnce(registration.promise);
+    const taskList = deferred();
+    mocks.taskListLoad.mockReturnValueOnce(taskList.promise);
     const store = new ProjectManagerStore();
 
     const creation = await store.startProjectCreation(
@@ -557,27 +516,21 @@ describe('ProjectManagerStore project creation', () => {
     await vi.waitFor(() => expect(store.projects.get(project.id)?.context?.kind).toBe('available'));
     const context = store.projects.get(project.id)?.context;
 
-    resolveCreation(okProject(project));
+    registration.resolve(okProject(project));
     if (creation.kind === 'creating') await creation.completion;
 
     expect(store.projects.get(project.id)?.context).toBe(context);
     expect(mocks.mementoSubject).toHaveBeenCalledOnce();
 
-    resolveTaskList();
+    taskList.resolve();
     await load;
   });
 
   it('reuses context hydration started by creation when the live list observes it afterward', async () => {
     const project = localProject({ id: 'optimistic-project' });
     mocks.createProject.mockResolvedValueOnce(okProject(project));
-    let resolveContext = () => {};
-    mocks.contextReady = new Promise<void>((resolve) => {
-      resolveContext = resolve;
-    });
-    mocks.mementoSubject.mockImplementation(() => ({
-      ready: mocks.contextReady,
-      release: mocks.mementoSubjectRelease,
-    }));
+    const contextSpace = deferred();
+    mocks.contextReady = contextSpace.promise;
     const store = new ProjectManagerStore();
 
     const creation = await store.startProjectCreation(
@@ -592,7 +545,7 @@ describe('ProjectManagerStore project creation', () => {
     const load = store.load();
 
     expect(mocks.mementoSubject).toHaveBeenCalledOnce();
-    resolveContext();
+    contextSpace.resolve();
     await load;
     await vi.waitFor(() => expect(store.projects.get(project.id)?.context?.kind).toBe('available'));
   });
@@ -628,30 +581,20 @@ describe('ProjectManagerStore project creation', () => {
 
   it('publishes Project context before background Task hydration finishes', async () => {
     const project = localProject();
-    let resolveTaskList: () => void = () => {};
-    mocks.taskListLoad.mockReturnValueOnce(
-      new Promise<void>((resolve) => {
-        resolveTaskList = resolve;
-      })
-    );
+    const taskList = deferred();
+    mocks.taskListLoad.mockReturnValueOnce(taskList.promise);
     const store = new ProjectManagerStore();
     projectListState.set({ projects: [project] });
     await store.load();
 
     await vi.waitFor(() => expect(store.projects.get(project.id)?.context?.kind).toBe('available'));
-    resolveTaskList();
+    taskList.resolve();
   });
 
   it('hydrates desktop context before retaining attachment tracking', async () => {
     const project = localProject();
-    let resolveContextSpace: () => void = () => {};
-    mocks.contextReady = new Promise<void>((resolve) => {
-      resolveContextSpace = resolve;
-    });
-    mocks.mementoSubject.mockImplementation(() => ({
-      ready: mocks.contextReady,
-      release: mocks.mementoSubjectRelease,
-    }));
+    const contextSpace = deferred();
+    mocks.contextReady = contextSpace.promise;
     projectListState.set({ projects: [project] });
     const store = new ProjectManagerStore();
 
@@ -662,7 +605,7 @@ describe('ProjectManagerStore project creation', () => {
       project: store.projects.get(project.id)?.data,
     });
     expect(mocks.attachmentTrack).not.toHaveBeenCalled();
-    resolveContextSpace();
+    contextSpace.resolve();
     await vi.waitFor(() => expect(store.projects.get(project.id)?.context?.kind).toBe('available'));
     await vi.waitFor(() =>
       expect(mocks.attachmentTrack).toHaveBeenCalledWith({ projectId: project.id })
@@ -745,14 +688,8 @@ describe('ProjectManagerStore project creation', () => {
 
   it('rejects stale context hydration after project-list removal', async () => {
     const project = localProject();
-    let resolveContextSpace: () => void = () => {};
-    mocks.contextReady = new Promise<void>((resolve) => {
-      resolveContextSpace = resolve;
-    });
-    mocks.mementoSubject.mockImplementation(() => ({
-      ready: mocks.contextReady,
-      release: mocks.mementoSubjectRelease,
-    }));
+    const contextSpace = deferred();
+    mocks.contextReady = contextSpace.promise;
     projectListState.set({ projects: [project] });
     const store = new ProjectManagerStore();
     await store.load();
@@ -760,7 +697,7 @@ describe('ProjectManagerStore project creation', () => {
 
     projectListState.set({ projects: [] });
     await vi.waitFor(() => expect(store.projects.has(project.id)).toBe(false));
-    resolveContextSpace();
+    contextSpace.resolve();
 
     await vi.waitFor(() => expect(mocks.mementoSubjectRelease).toHaveBeenCalledOnce());
     expect(store.projects.has(project.id)).toBe(false);
@@ -801,17 +738,15 @@ describe('ProjectManagerStore project creation', () => {
 
   it('rejects context hydration that completes after project deletion', async () => {
     const project = localProject();
-    let resolveContextSpace: () => void = () => {};
-    mocks.contextReady = new Promise<void>((resolve) => {
-      resolveContextSpace = resolve;
-    });
+    const contextSpace = deferred();
+    mocks.contextReady = contextSpace.promise;
     projectListState.set({ projects: [project] });
     const store = new ProjectManagerStore();
     await store.load();
     expect(store.projects.get(project.id)?.context?.kind).toBe('hydrating');
 
     await store.deleteProject(project.id);
-    resolveContextSpace();
+    contextSpace.resolve();
 
     await vi.waitFor(() => expect(mocks.mementoSubjectRelease).toHaveBeenCalledOnce());
     store.dispose();
@@ -998,10 +933,8 @@ describe('ProjectManagerStore project creation', () => {
   });
 
   it('stores remote creation progress on the pending project', async () => {
-    let resolveResult: (project: LocalProject) => void = () => {};
-    mocks.projectWireResult = new Promise<LocalProject>((resolve) => {
-      resolveResult = resolve;
-    });
+    const wireResult = deferred<LocalProject>();
+    mocks.projectWireResult = wireResult.promise;
     const store = new ProjectManagerStore();
 
     const result = await store.startProjectCreation(
@@ -1035,7 +968,7 @@ describe('ProjectManagerStore project creation', () => {
       });
     }
 
-    resolveResult(
+    wireResult.resolve(
       localProject({
         id: 'optimistic-project',
         name: 'child-project',
@@ -1064,10 +997,8 @@ describe('ProjectManagerStore project creation', () => {
   });
 
   it('cancels remote creation and removes the pending project', async () => {
-    let rejectResult: (error: unknown) => void = () => {};
-    mocks.projectWireResult = new Promise<LocalProject>((_, reject) => {
-      rejectResult = reject;
-    });
+    const wireResult = deferred<LocalProject>();
+    mocks.projectWireResult = wireResult.promise;
     const store = new ProjectManagerStore();
 
     const result = await store.startProjectCreation(
@@ -1083,7 +1014,7 @@ describe('ProjectManagerStore project creation', () => {
 
     await vi.waitFor(() => expect(mocks.projectWireProgressCallbacks).toHaveLength(1));
     store.cancelProjectCreation('optimistic-project');
-    rejectResult(new LiveJobCancelledError());
+    wireResult.reject(new LiveJobCancelledError());
 
     expect(mocks.projectWireCancel).toHaveBeenCalledOnce();
     if (result.kind === 'creating') {
@@ -1092,6 +1023,40 @@ describe('ProjectManagerStore project creation', () => {
         error: { type: 'cancelled', message: 'Project creation was cancelled' },
       });
     }
+    expect(store.projects.has('optimistic-project')).toBe(false);
+  });
+
+  it('cancel before the clone job registers cancels it', async () => {
+    const wireResult = deferred<LocalProject>();
+    mocks.projectWireResult = wireResult.promise;
+    mocks.projectWireCancel.mockImplementation(async () => {
+      wireResult.reject(new LiveJobCancelledError());
+    });
+    const registered = deferred();
+    mocks.projectWireReady = registered.promise;
+    const store = new ProjectManagerStore();
+
+    const result = await store.startProjectCreation(
+      { type: 'local' },
+      {
+        mode: 'clone',
+        name: 'child-project',
+        path: '/parent',
+        repositoryUrl: 'https://github.com/acme/child-project.git',
+      },
+      { id: 'optimistic-project' }
+    );
+    await vi.waitFor(() => expect(mocks.projectWireCreate).toHaveBeenCalledOnce());
+    store.cancelProjectCreation('optimistic-project');
+    expect(mocks.projectWireCancel).not.toHaveBeenCalled();
+    registered.resolve();
+
+    await vi.waitFor(() => expect(mocks.projectWireCancel).toHaveBeenCalledOnce());
+    if (result.kind !== 'creating') throw new Error('expected a pending creation');
+    await expect(result.completion).resolves.toMatchObject({
+      success: false,
+      error: { type: 'cancelled' },
+    });
     expect(store.projects.has('optimistic-project')).toBe(false);
   });
 
@@ -1182,7 +1147,7 @@ describe('ProjectManagerStore project creation', () => {
         repositoryName: 'project',
         repositoryOwner: 'acme',
         repositoryVisibility: 'private',
-        githubAccountId: 'github.com:42',
+        repositoryAccountId: 'github.com:42',
       },
       { id: 'optimistic-project' }
     );
@@ -1195,27 +1160,9 @@ describe('ProjectManagerStore project creation', () => {
         initialIntegrationAccounts: { github: { kind: 'account', accountId: 'github.com:42' } },
       })
     );
-    expect(mocks.updateProjectSettings).not.toHaveBeenCalled();
     await vi.waitFor(() =>
       expect(store.projects.get('optimistic-project')?.context?.kind).toBe('available')
     );
-  });
-
-  it('does not write GitHub account settings when creation did not specify one', async () => {
-    mocks.createProject.mockResolvedValueOnce(
-      okProject(localProject({ id: 'optimistic-project' }))
-    );
-    const store = new ProjectManagerStore();
-
-    const result = await store.startProjectCreation(
-      { type: 'local' },
-      { mode: 'pick', name: 'Project', path: '/project' },
-      { id: 'optimistic-project' }
-    );
-
-    if (result.kind === 'creating') await result.completion;
-
-    expect(mocks.updateProjectSettings).not.toHaveBeenCalled();
   });
 
   it('marks project creation as failed when the project RPC returns a typed error', async () => {
@@ -1411,7 +1358,6 @@ describe('ProjectManagerStore project creation', () => {
         initialIntegrationAccounts: { github: { kind: 'account', accountId: 'github.com:42' } },
       })
     );
-    expect(mocks.updateProjectSettings).not.toHaveBeenCalled();
   });
 
   it('does not persist a GitHub account for picked repositories that were already git repos', async () => {
@@ -1433,7 +1379,8 @@ describe('ProjectManagerStore project creation', () => {
 
     if (result.kind === 'creating') await result.completion;
 
-    expect(mocks.updateProjectSettings).not.toHaveBeenCalled();
+    expect(mocks.createProject).toHaveBeenCalledOnce();
+    expect(mocks.createProject.mock.calls[0]?.[0].initialIntegrationAccounts).toBeUndefined();
   });
 
   it('uses the selected GitHub account when creating a repository for the project', async () => {
@@ -1448,7 +1395,7 @@ describe('ProjectManagerStore project creation', () => {
         repositoryName: 'project',
         repositoryOwner: 'acme',
         repositoryVisibility: 'private',
-        githubAccountId: 'github.com:42',
+        repositoryAccountId: 'github.com:42',
       },
       { id: 'optimistic-project' }
     );
@@ -1542,7 +1489,7 @@ describe('ProjectManagerStore project creation', () => {
         repositoryName: 'project',
         repositoryOwner: 'acme',
         repositoryVisibility: 'private',
-        githubAccountId: 'ghe.example.com:168',
+        repositoryAccountId: 'ghe.example.com:168',
       },
       { id: 'optimistic-project' }
     );
@@ -1558,10 +1505,8 @@ describe('ProjectManagerStore project creation', () => {
   });
 
   it('deletes a newly created GitHub repository with the selected account if clone fails', async () => {
-    let rejectResult: (error: unknown) => void = () => {};
-    mocks.projectWireResult = new Promise<LocalProject>((_, reject) => {
-      rejectResult = reject;
-    });
+    const wireResult = deferred<LocalProject>();
+    mocks.projectWireResult = wireResult.promise;
     const store = new ProjectManagerStore();
 
     const result = await store.startProjectCreation(
@@ -1573,7 +1518,7 @@ describe('ProjectManagerStore project creation', () => {
         repositoryName: 'project',
         repositoryOwner: 'acme',
         repositoryVisibility: 'private',
-        githubAccountId: 'github.com:42',
+        repositoryAccountId: 'github.com:42',
       },
       { id: 'optimistic-project' }
     );
@@ -1581,7 +1526,7 @@ describe('ProjectManagerStore project creation', () => {
     expect(result.kind).toBe('creating');
     await vi.waitFor(() => expect(mocks.projectWireProgressCallbacks).toHaveLength(1));
     mocks.projectWireProgressCallbacks[0]?.({ phase: 'cloning' });
-    rejectResult(new LiveJobFailedError({ type: 'clone-failed', message: 'Clone failed' }));
+    wireResult.reject(new LiveJobFailedError({ type: 'clone-failed', message: 'Clone failed' }));
     if (result.kind === 'creating') {
       await expect(result.completion).resolves.toEqual({
         success: false,
@@ -1617,7 +1562,7 @@ describe('ProjectManagerStore project creation', () => {
         repositoryName: 'project',
         repositoryOwner: 'acme',
         repositoryVisibility: 'private',
-        githubAccountId: 'github.com:42',
+        repositoryAccountId: 'github.com:42',
       },
       { id: 'optimistic-project' }
     );
@@ -1638,7 +1583,6 @@ describe('ProjectManagerStore project creation', () => {
     expect(mocks.projectWireCreate).toHaveBeenCalledWith(
       expect.objectContaining({
         host: { type: 'ssh', connectionId: 'ssh-1' },
-        mode: 'create',
         repositoryUrl: 'https://github.com/acme/project.git',
         targetPath: '/remote/parent/Project',
       })
@@ -1666,7 +1610,7 @@ describe('ProjectManagerStore project creation', () => {
         repositoryName: 'project',
         repositoryOwner: 'acme',
         repositoryVisibility: 'private',
-        githubAccountId: 'github.com:42',
+        repositoryAccountId: 'github.com:42',
       },
       { id: 'optimistic-project' }
     );

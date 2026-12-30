@@ -1,27 +1,17 @@
 /**
- * Baseline ACP SessionUpdate decoder.
- *
  * Converts raw ACP SDK SessionUpdate notifications into the parser's internal
- * NormalizedEvent vocabulary. This is the parser-owned equivalent of the
- * legacy toAgentUpdate in agent-update.ts — it is stateless, pure, and
- * handles all ACP-specific decoding:
- *
- *   - Extracts text from content blocks for message and thinking variants.
- *   - Extracts diff blocks from ToolCallContent arrays.
- *   - Passes status and kind through unchanged (no UI-level remapping here).
- *   - Preserves missing message ids for the stateful reducer to segment.
- *   - Sets parentToolCallId to null (providers enrich via EnrichHook).
- *   - Returns { kind: 'ignored' } for variants not yet rendered.
+ * NormalizedEvent vocabulary. Stateless and pure; handles all ACP-specific
+ * decoding rules.
  */
 
 import type { SessionUpdate, ToolCallContent, ToolCallLocation } from '@agentclientprotocol/sdk';
-import { isHiddenContextBlock, replayReportRef } from '../models/prompt';
 import type {
   NormalizedDiff,
   NormalizedEvent,
   NormalizedToolLocation,
   NormalizedToolStatus,
-} from './normalized-event';
+} from '#primitives/acp-transcript/api';
+import { isHiddenContextBlock, replayReportRef } from '../models/prompt';
 
 function extractDiffs(
   content: ReadonlyArray<ToolCallContent> | null | undefined
@@ -175,6 +165,7 @@ export function decodeSessionUpdate(update: SessionUpdate): NormalizedEvent {
           : undefined;
       const terminalId = extractTerminalId(update);
       const inputSummary = extractInputSummary(update);
+      const outputText = extractTextOutput(update.content ?? undefined);
       return {
         kind: 'tool_call',
         ...(typeof requestId === 'string' && requestId.length <= 128
@@ -188,6 +179,7 @@ export function decodeSessionUpdate(update: SessionUpdate): NormalizedEvent {
         diffs: extractDiffs(update.content),
         locations: extractLocations(update.locations),
         ...(inputSummary !== undefined ? { inputSummary } : {}),
+        ...(outputText !== undefined ? { outputText } : {}),
         ...(terminalId !== undefined ? { terminalId } : {}),
       };
     }

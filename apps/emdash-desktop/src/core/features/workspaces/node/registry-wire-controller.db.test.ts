@@ -2,9 +2,11 @@ import { hostRef, LOCAL_HOST_REF, type HostRef } from '@emdash/core/primitives/h
 import type { WorkspaceRecord } from '@emdash/core/runtimes/workspace-registry/api';
 import { runtimeHostUnavailable } from '@emdash/core/services/runtime-broker/api';
 import { err, ok } from '@emdash/shared';
+import { WireError } from '@emdash/wire/rpc';
 import { openFixture } from '@tooling/utils/db';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createWorkspaceRegistry } from '@core/features/workspaces/api/node/registry';
+import { workspaceRegistryWireContract } from '@core/features/workspaces/api/registry-wire-contract';
 import type { WorkspaceConfig, WorkspaceMirrorRow } from '@core/primitives/workspaces/api';
 import type { WorkspaceInsert } from '@core/services/app-db/node/schema';
 import { createWorkspaceRegistryWireController } from './registry-wire-controller';
@@ -295,6 +297,32 @@ describe('createWorkspaceRegistryWireController', () => {
       expect(hostVerbs.refresh).toHaveBeenCalledWith({});
     });
 
+    it.each(['deleteWorkspace', 'deleteWorktree'] as const)(
+      'returns a typed removal failure when the Host is too old for %s',
+      async (verb) => {
+        hostVerbs[verb].mockRejectedValueOnce(
+          new WireError('CONTRACT_MISMATCH', 'Update it', { delivery: 'not-sent' })
+        );
+        const wire = controller();
+        const input = { host: LOCAL_HOST_REF, workspaceId: 'ws-1' };
+
+        const result = await wire.call(verb, input);
+
+        expect(result).toEqual(
+          err({
+            type: 'remove-failed',
+            stage: 'teardown',
+            class: 'terminal',
+            message: 'Update it',
+          })
+        );
+        expect(workspaceRegistryWireContract[verb].output.safeParse(result).success).toBe(true);
+
+        hostVerbs[verb].mockRejectedValueOnce(new WireError('DISCONNECTED', 'Dropped'));
+        await expect(wire.call(verb, input)).rejects.toThrow('Dropped');
+      }
+    );
+
     it('passes the desktop-compiled update instruction through and returns guard refusals unchanged', async () => {
       hostVerbs.updateWorktree.mockResolvedValueOnce(
         err({ type: 'worktree-dirty', workspaceId: 'wt-1' })
@@ -360,6 +388,7 @@ describe('createWorkspaceRegistryWireController', () => {
         markedMissing: 0,
         untracked: 0,
         purgedTombstones: 0,
+        purged: 0,
       });
       expect(registry.getLive('wt-1')).toBeUndefined();
     });

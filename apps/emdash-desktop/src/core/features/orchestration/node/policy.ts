@@ -1,5 +1,9 @@
 import { createHash } from 'node:crypto';
-import type { ExpectedIdle } from '@emdash/core/runtimes/acp/api/client';
+import type {
+  ExpectedIdle,
+  InitialLaunch,
+  PreparedLaunch,
+} from '@emdash/core/runtimes/acp/api/client';
 import { z } from 'zod';
 import { runtimeModeSchema, interactionModeSchema } from './permissions';
 
@@ -17,7 +21,6 @@ const selectionId = z
   .min(1)
   .max(256)
   .regex(/^[^\p{Cc}\p{Cf}]+$/u);
-export class SelectionError extends Error {}
 export type LaunchSelection = Pick<ExpectedIdle, 'model' | 'effort' | 'fastMode'>;
 
 export const requestSchema = z.strictObject({
@@ -91,11 +94,24 @@ export interface CoordinatorSessions {
     title?: string;
     options: Record<string, string>;
   }): Promise<void>;
-  start(conversationId: string, guard: () => Promise<void>): Promise<void>;
+  start(
+    conversationId: string,
+    guard: () => Promise<void>,
+    launch: InitialLaunch,
+    signal: AbortSignal
+  ): Promise<{ sessionId: string; prepared?: PreparedLaunch }>;
+  subscribe(conversationId: string, changed: () => void, signal: AbortSignal): Promise<void>;
+  commitLaunch(
+    conversationId: string,
+    prepared: PreparedLaunch,
+    expected: ExpectedIdle,
+    claim: () => Promise<void>
+  ): Promise<void>;
   configure(
     conversationId: string,
     selection: LaunchSelection,
-    guard: () => Promise<void>
+    guard: () => Promise<void>,
+    prepared?: PreparedLaunch
   ): Promise<void>;
   snapshot(conversationId: string): Promise<Snapshot | null>;
   completion(

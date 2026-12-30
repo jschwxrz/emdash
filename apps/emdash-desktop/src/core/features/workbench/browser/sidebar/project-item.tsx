@@ -11,7 +11,7 @@ import {
   TriangleAlert,
 } from 'lucide-react';
 import { observer } from 'mobx-react-lite';
-import React, { useCallback, useEffect } from 'react';
+import { useCallback, useEffect } from 'react';
 import { ConnectionStatusDot } from '@core/features/machines/contributions/browser/connection-status-dot';
 import {
   isUnregisteredProject,
@@ -38,12 +38,7 @@ import {
   useWorkspaceSlots,
 } from '@core/primitives/navigation/browser/navigation-hooks';
 import { cn } from '@core/primitives/styling/browser/cn';
-import {
-  SidebarItemMiniButton,
-  SidebarMenuAction,
-  SidebarMenuButton,
-  SidebarMenuRow,
-} from './sidebar-primitives';
+import { SidebarItemMiniButton, SidebarMenuAction, SidebarMenuRow } from './sidebar-primitives';
 
 const UNREGISTERED_STAGE_LABEL: Record<ProjectCreationStage, string> = {
   'creating-repo': 'Creating repository…',
@@ -68,8 +63,7 @@ export const SidebarProjectItem = observer(function SidebarProjectItem({
 
   const prefetchRepository = useCallback(() => {
     const repo = getGitRepositoryStore(projectId);
-    void repo?.localData.load();
-    void repo?.remoteData.load();
+    repo?.refreshLocal();
   }, [projectId]);
 
   const currentProjectId =
@@ -113,19 +107,23 @@ export const SidebarProjectItem = observer(function SidebarProjectItem({
       : undefined;
   const navigateToProject = () => navigate(projectViewDef({ projectId }));
 
-  const renderSpinnerWithTooltip = () => {
+  const renderCreationStatus = () => {
     if (!isUnregisteredProject(project)) return null;
-    const label =
-      project.creation.kind === 'failed'
-        ? 'Failed'
-        : UNREGISTERED_STAGE_LABEL[project.creation.stage];
+    const failed = project.creation.kind === 'failed';
+    const label = failed ? 'Failed' : UNREGISTERED_STAGE_LABEL[project.creation.stage];
     return (
       <Tooltip.Root>
-        <Tooltip.Trigger>
-          <SidebarItemMiniButton type="button" disabled aria-label="Loading">
-            <Loader2 className="h-4 w-4 animate-spin text-foreground/60" />
-          </SidebarItemMiniButton>
-        </Tooltip.Trigger>
+        <Tooltip.Trigger
+          render={
+            <SidebarItemMiniButton type="button" aria-label={label}>
+              {failed ? (
+                <TriangleAlert className="h-4 w-4 text-foreground-destructive" />
+              ) : (
+                <Loader2 className="h-4 w-4 animate-spin text-foreground/60" />
+              )}
+            </SidebarItemMiniButton>
+          }
+        />
         <Tooltip.Content>{label}</Tooltip.Content>
       </Tooltip.Root>
     );
@@ -143,7 +141,7 @@ export const SidebarProjectItem = observer(function SidebarProjectItem({
         >
           <div className="flex min-w-0 flex-1 items-center gap-1">
             {project.state === 'unregistered' ? (
-              renderSpinnerWithTooltip()
+              renderCreationStatus()
             ) : (
               <SidebarItemMiniButton
                 type="button"
@@ -259,17 +257,3 @@ export const SidebarProjectItem = observer(function SidebarProjectItem({
     </ContextMenu.Root>
   );
 });
-
-interface BaseProjectItemProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
-  isActive: boolean;
-}
-
-export function BaseProjectItem({ isActive, className, ...props }: BaseProjectItemProps) {
-  return (
-    <SidebarMenuButton
-      className={cn('justify-between flex item px-1 py-1', className)}
-      isActive={isActive}
-      {...props}
-    />
-  );
-}

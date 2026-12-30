@@ -1,7 +1,8 @@
+import { emdashExecutableConfig } from '@emdash/core/primitives/emdash-config/api';
 import { err, type Result } from '@emdash/shared';
 import { Button, Dialog, Field, RadioGroup, Select } from '@emdash/ui/react/primitives';
 import { Check, Loader2 } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useState } from 'react';
 import { useModalController } from '@core/manifests/browser/modal-api';
 import { ConfirmButton } from '@core/primitives/keybindings/browser/confirm-button';
 import { defineModal } from '@core/primitives/modals/react';
@@ -15,7 +16,7 @@ import type {
   MigrateProjectConfigResult,
   ProjectSettingsError,
 } from '../../../api/project-settings-page';
-import { SHAREABLE_FIELD_DESCRIPTOR_BY_ID } from './shareable-project-settings-fields';
+import { CommandList } from './command-list';
 
 type ImportStatus = 'idle' | 'importing' | 'imported' | 'error';
 
@@ -30,14 +31,6 @@ function unknownErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function fieldLabel(field: ProjectConfigMigration['fields'][number]): string {
-  return SHAREABLE_FIELD_DESCRIPTOR_BY_ID[field].modalLabel;
-}
-
-function filesLabel(files: string[]): string {
-  return files.length === 1 ? files[0] : files.join(', ');
-}
-
 export function ProjectConfigImportModal({
   migrations,
   migrateProjectConfig,
@@ -50,14 +43,15 @@ export function ProjectConfigImportModal({
   const [status, setStatus] = useState<ImportStatus>('idle');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  const selectedMigration = useMemo(
-    () => migrations.find((migration) => migration.provider === selectedProvider) ?? migrations[0],
-    [migrations, selectedProvider]
-  );
+  const selectedMigration =
+    migrations.find((migration) => migration.provider === selectedProvider) ?? migrations[0];
   const description =
     migrations.length === 1 && selectedMigration
       ? `Found configuration file from ${selectedMigration.label} that can be imported into Emdash.`
       : 'Found configuration files that can be imported into Emdash.';
+
+  const commands = emdashExecutableConfig(selectedMigration?.settings ?? {});
+  const preservePatterns = selectedMigration?.settings.preservePatterns ?? [];
 
   const disabled = !selectedMigration || status === 'importing' || status === 'imported';
 
@@ -69,6 +63,7 @@ export function ProjectConfigImportModal({
     const result = await migrateProjectConfig({
       provider: selectedMigration.provider,
       destination,
+      reviewedCommands: commands,
     }).catch((error) =>
       err({
         type: 'write-config-failed' as const,
@@ -114,7 +109,7 @@ export function ProjectConfigImportModal({
                 <Select.Content align="start" alignItemWithTrigger={false} sideOffset={6}>
                   {migrations.map((migration) => (
                     <Select.Item key={migration.provider} value={migration.provider}>
-                      {migration.label} ({filesLabel(migration.files)})
+                      {migration.label} ({migration.files.join(', ')})
                     </Select.Item>
                   ))}
                 </Select.Content>
@@ -125,11 +120,21 @@ export function ProjectConfigImportModal({
           {selectedMigration ? (
             <div className="space-y-2 text-sm">
               <p>Settings to import</p>
-              <ul className="list-disc space-y-1 pl-5 text-foreground-muted">
-                {selectedMigration.fields.map((field) => (
-                  <li key={field}>{fieldLabel(field)}</li>
-                ))}
-              </ul>
+              <CommandList commands={commands} />
+              {preservePatterns.length > 0 ? (
+                <div className="flex flex-col gap-1">
+                  <p className="text-xs text-foreground-muted">Preserve patterns</p>
+                  <p className="font-mono text-xs wrap-anywhere whitespace-pre-wrap">
+                    {preservePatterns.join('\n')}
+                  </p>
+                </div>
+              ) : null}
+              {Object.keys(commands).length > 0 ? (
+                <p className="text-xs text-foreground-muted">
+                  Importing lets Emdash run these commands on this machine. Scripts and programs
+                  they call are not checked.
+                </p>
+              ) : null}
             </div>
           ) : null}
 

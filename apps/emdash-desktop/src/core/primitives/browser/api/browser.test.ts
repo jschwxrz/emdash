@@ -24,6 +24,14 @@ describe('normalizeBrowserUrl', () => {
     });
   });
 
+  it('treats a single-label host with a port as a navigable host', () => {
+    expect(normalizeBrowserUrl('devbox:3000')).toEqual({
+      ok: true,
+      url: 'https://devbox:3000/',
+      protocol: 'https:',
+    });
+  });
+
   it('defaults public domains to https', () => {
     expect(normalizeBrowserUrl('example.com/path')).toEqual({
       ok: true,
@@ -77,15 +85,10 @@ describe('normalizeBrowserUrl', () => {
     });
   });
 
-  it('blocks file URLs unless explicitly allowed', () => {
+  it('blocks file URLs', () => {
     expect(normalizeBrowserUrl('file:///tmp/index.html')).toEqual({
       ok: false,
       reason: 'unsupported-file-url',
-    });
-    expect(normalizeBrowserUrl('file:///tmp/index.html', { allowFileUrls: true })).toEqual({
-      ok: true,
-      url: 'file:///tmp/index.html',
-      protocol: 'file:',
     });
   });
 });

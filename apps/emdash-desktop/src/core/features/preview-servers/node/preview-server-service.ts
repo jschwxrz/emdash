@@ -15,7 +15,6 @@ import type {
   PreviewServerProtocol,
   PreviewServerSource,
 } from '@core/primitives/preview-servers/api';
-import type { ConnectionState } from '@core/primitives/ssh/api';
 import type { SshClientProxy } from '@core/primitives/ssh/api/node/ssh-client-proxy';
 import type { SshConnectionManagerEvent } from '@core/primitives/ssh/api/node/ssh-connection-manager';
 import { PortForwardService, type PortForwardRecord } from './port-forward-service';
@@ -32,11 +31,6 @@ export type PreviewTargetTransport =
   | { transport: 'local' }
   | { transport: 'ssh'; connectionId: string };
 
-type PreviewSourceClosed =
-  | { reason: 'pty-exit' }
-  | { reason: 'local-probe-failed'; server: DetectedPreviewUrl }
-  | { reason: 'source-detached' };
-
 export type RegisterDetectedPreviewTarget = PreviewTargetTransport & {
   projectId: string;
   workspaceId: string;
@@ -51,17 +45,18 @@ export type TerminalSourceClosedInput = PreviewTargetTransport & {
   projectId: string;
   workspaceId: string;
   terminalId: string;
-  reason: PreviewSourceClosed['reason'];
-  server?: DetectedPreviewUrl;
+  server: DetectedPreviewUrl;
 };
 
 type PreviewMetadata = {
-  identity: string;
   tunnelId?: string;
+  /** The local port the user asked for; absent when the remote port number is only a default. */
+  chosenLocalPort?: number;
 };
 
 type PreviewSshRuntime = {
-  getConnectionState: (connectionId: string) => ConnectionState;
+  /** True once the user has disconnected the machine, so nothing will reconnect it by itself. */
+  isUserDisconnected?: (connectionId: string) => boolean;
   getSshProxy: (
     connectionId: string
   ) => Promise<Pick<SshClientProxy, 'openTcpChannel' | 'isConnected'>>;
@@ -81,7 +76,6 @@ export type StopTerminalServerHandler = (server: PreviewServer) => Promise<void>
 
 export class PreviewServerService {
   private readonly servers = new Map<string, PreviewServer>();
-  private readonly identities = new Map<string, string>();
   private readonly metadata = new Map<string, PreviewMetadata>();
   private readonly portForwards: PortForwardService;
   private readonly emit: (event: PreviewServerEvent) => void;
@@ -155,12 +149,15 @@ export class PreviewServerService {
       connectionId: request.connectionId,
       remotePort: request.remotePort,
     };
-    this.addServer(id, server, { identity: id, tunnelId });
+    this.addServer(server, {
+      tunnelId,
+      chosenLocalPort: request.preferredLocalPort,
+    });
 
     const proxyResult = await this.resolveManualSshProxy(request.connectionId);
     if (!proxyResult.success) {
       if (!this.servers.has(id)) return err(manualForwardCancelledError());
-      await this.removeFailedManualForward(id);
+      await this.stop(id);
       return err(proxyResult.error);
     }
     const currentBeforeOpen = this.servers.get(id);
@@ -176,11 +173,12 @@ export class PreviewServerService {
       proxy: proxyResult.data,
       remotePort: request.remotePort,
       preferredLocalPort: request.preferredLocalPort ?? request.remotePort,
+      localPortIsDefault: request.preferredLocalPort === undefined,
       probe: this.probeFor(request.connectionId),
     });
     if (!forwardResult.success) {
       if (!this.servers.has(id)) return err(manualForwardCancelledError());
-      await this.removeFailedManualForward(id);
+      await this.stop(id);
       return err(forwardResult.error);
     }
 
@@ -202,6 +200,7 @@ export class PreviewServerService {
 
   handleSshConnectionEvent(event: Pick<SshConnectionManagerEvent, 'type' | 'connectionId'>): void {
     if (
+      event.type !== 'connected' &&
       event.type !== 'disconnected' &&
       event.type !== 'reconnecting' &&
       event.type !== 'reconnected' &&
@@ -212,41 +211,51 @@ export class PreviewServerService {
 
     for (const server of this.servers.values()) {
       if (server.kind !== 'forwarded' || server.connectionId !== event.connectionId) continue;
-      if (server.localPort === undefined && server.status.kind === 'failed') {
-        const metadata = this.metadata.get(server.id);
-        if (event.type === 'reconnected' && metadata?.tunnelId) {
-          void this.restart(server.id).catch((error) => {
-            log.warn('PreviewServerService: failed to retry SSH preview tunnel after reconnect', {
-              serverId: server.id,
-              connectionId: server.connectionId,
-              error: String(error),
-            });
-          });
+      if (event.type === 'connected') {
+        // A connection made anew has a new proxy, so tunnels of the old one cannot carry traffic.
+        if (server.status.kind === 'reconnecting' || server.status.kind === 'failed') {
+          this.retryForward(server);
         }
+        continue;
+      }
+      if (server.localPort === undefined && server.status.kind === 'failed') {
+        if (event.type === 'reconnected') this.retryForward(server);
         continue;
       }
       if (event.type === 'reconnected' && server.localPort === undefined) continue;
 
-      const next =
-        event.type === 'disconnected' || event.type === 'reconnecting'
-          ? { ...server, status: { kind: 'reconnecting' as const } }
-          : event.type === 'reconnected'
-            ? { ...server, status: { kind: 'ready' as const } }
-            : {
-                ...server,
-                status: {
-                  kind: 'failed' as const,
-                  message: 'SSH connection failed to reconnect',
-                },
-              };
-
+      const next: PreviewServer = {
+        ...server,
+        status: this.statusForConnectionEvent(event.type, event.connectionId),
+      };
       this.servers.set(next.id, next);
       this.emit({ type: 'upsert', server: next });
     }
   }
 
-  async handleTerminalSourceClosed(input: TerminalSourceClosedInput): Promise<void> {
-    await this.stopForTerminal(input);
+  private statusForConnectionEvent(
+    type: 'disconnected' | 'reconnecting' | 'reconnected' | 'reconnect-failed',
+    connectionId: string
+  ): PreviewServer['status'] {
+    if (type === 'reconnected') return { kind: 'ready' };
+    if (type === 'reconnect-failed') {
+      return { kind: 'failed', message: 'SSH connection failed to reconnect' };
+    }
+    if (type === 'disconnected' && this.sshRuntime?.isUserDisconnected?.(connectionId)) {
+      return { kind: 'failed', message: 'Machine is disconnected' };
+    }
+    return { kind: 'reconnecting' };
+  }
+
+  private retryForward(server: ForwardedPreviewServer): void {
+    if (!this.metadata.get(server.id)?.tunnelId) return;
+    void this.restart(server.id).catch((error) => {
+      log.warn('PreviewServerService: failed to retry SSH preview tunnel after reconnect', {
+        serverId: server.id,
+        connectionId: server.connectionId,
+        error: String(error),
+      });
+    });
   }
 
   registerStopTerminalServerHandler(key: string, handler: StopTerminalServerHandler): () => void {
@@ -268,7 +277,6 @@ export class PreviewServerService {
     this.servers.delete(id);
     const metadata = this.metadata.get(id);
     this.metadata.delete(id);
-    if (metadata) this.identities.delete(metadata.identity);
     if (metadata?.tunnelId) {
       this.notListeningTunnels.delete(metadata.tunnelId);
       await this.portForwards.stop(metadata.tunnelId);
@@ -305,12 +313,10 @@ export class PreviewServerService {
       const proxy = await this.getSshProxy(server.connectionId);
       const forward = await this.portForwards.open({
         id: metadata.tunnelId,
-        projectId: server.projectId,
-        workspaceId: server.workspaceId,
-        connectionId: server.connectionId,
         proxy,
         remotePort: server.remotePort,
-        preferredLocalPort: server.localPort ?? server.remotePort,
+        preferredLocalPort: server.localPort ?? metadata.chosenLocalPort ?? server.remotePort,
+        localPortIsDefault: metadata.chosenLocalPort === undefined,
         probe: this.probeFor(server.connectionId),
       });
       const current = this.servers.get(id);
@@ -338,6 +344,8 @@ export class PreviewServerService {
       if (!current || current.kind !== 'forwarded') return starting;
       const next: PreviewServer = {
         ...current,
+        // The old tunnel is closed; a port here would let a reconnect report it ready.
+        localPort: undefined,
         status: { kind: 'failed', message: 'Failed to open SSH port forward' },
       };
       this.servers.set(id, next);
@@ -362,7 +370,7 @@ export class PreviewServerService {
 
   private registerLocalTarget(target: RegisterDetectedPreviewTarget): DirectPreviewServer {
     const identity = localAutoIdentity(target);
-    const existing = this.serverForIdentity(identity);
+    const existing = this.servers.get(identity);
     if (existing?.kind === 'direct') return existing;
 
     const server: DirectPreviewServer = {
@@ -377,7 +385,7 @@ export class PreviewServerService {
       host: target.host,
       port: target.port,
     };
-    this.addServer(identity, server, { identity });
+    this.addServer(server, {});
     return server;
   }
 
@@ -392,12 +400,13 @@ export class PreviewServerService {
         server.projectId === target.projectId &&
         server.workspaceId === target.workspaceId
     );
-    if (existingForward) return existingForward;
+    if (existingForward) {
+      if (existingForward.status.kind !== 'failed') return existingForward;
+      const restarted = await this.restart(existingForward.id);
+      return restarted?.kind === 'forwarded' ? restarted : existingForward;
+    }
 
     const identity = sshAutoIdentity(target);
-    const existing = this.serverForIdentity(identity);
-    if (existing?.kind === 'forwarded') return existing;
-
     const tunnelId = `preview:${identity}`;
     const server: ForwardedPreviewServer = {
       id: identity,
@@ -411,7 +420,7 @@ export class PreviewServerService {
       connectionId: target.connectionId,
       remotePort: target.port,
     };
-    this.addServer(identity, server, { identity, tunnelId });
+    this.addServer(server, { tunnelId });
 
     try {
       const proxy = await this.getSshProxy(target.connectionId);
@@ -420,12 +429,10 @@ export class PreviewServerService {
 
       const forward = await this.portForwards.open({
         id: tunnelId,
-        projectId: target.projectId,
-        workspaceId: target.workspaceId,
-        connectionId: target.connectionId,
         proxy,
         remotePort: target.port,
         preferredLocalPort: target.port,
+        localPortIsDefault: true,
         probe: this.probeFor(target.connectionId),
       });
       const current = this.servers.get(server.id);
@@ -462,7 +469,7 @@ export class PreviewServerService {
     }
   }
 
-  private async stopForTerminal(input: TerminalSourceClosedInput): Promise<void> {
+  async handleTerminalSourceClosed(input: TerminalSourceClosedInput): Promise<void> {
     const ids = Array.from(this.servers.values())
       .filter(
         (server) =>
@@ -580,6 +587,7 @@ export class PreviewServerService {
     proxy: Pick<SshClientProxy, 'openTcpChannel' | 'isConnected'>;
     remotePort: number;
     preferredLocalPort: number;
+    localPortIsDefault: boolean;
     probe?: PortForwardProbe;
   }): Promise<Result<PortForwardRecord, ManualPreviewServerError>> {
     try {
@@ -596,22 +604,10 @@ export class PreviewServerService {
     }
   }
 
-  private async removeFailedManualForward(id: string): Promise<void> {
-    if (this.servers.has(id)) {
-      await this.stop(id);
-    }
-  }
-
-  private addServer(identity: string, server: PreviewServer, metadata: PreviewMetadata): void {
-    this.identities.set(identity, server.id);
+  private addServer(server: PreviewServer, metadata: PreviewMetadata): void {
     this.servers.set(server.id, server);
     this.metadata.set(server.id, metadata);
     this.emit({ type: 'upsert', server });
-  }
-
-  private serverForIdentity(identity: string): PreviewServer | undefined {
-    const id = this.identities.get(identity);
-    return id ? this.servers.get(id) : undefined;
   }
 
   private serverForTunnel(tunnelId: string): PreviewServer | undefined {
@@ -647,11 +643,7 @@ function matchesTransport(server: PreviewServer, transport: PreviewTargetTranspo
     : server.kind === 'forwarded' && server.connectionId === transport.connectionId;
 }
 
-function matchesDetectedServer(
-  server: PreviewServer,
-  detected: DetectedPreviewUrl | undefined
-): boolean {
-  if (!detected) return true;
+function matchesDetectedServer(server: PreviewServer, detected: DetectedPreviewUrl): boolean {
   if (server.protocol !== detected.protocol) return false;
   if (server.kind === 'direct') {
     return server.host === detected.host && server.port === detected.port;

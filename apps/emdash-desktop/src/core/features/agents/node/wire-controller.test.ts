@@ -1,4 +1,4 @@
-import { hostRef, LOCAL_HOST_REF } from '@emdash/core/primitives/host/api';
+import { hostRef } from '@emdash/core/primitives/host/api';
 import { err, ok } from '@emdash/shared';
 import { noopLogger } from '@emdash/shared/logger';
 import { deferred } from '@emdash/shared/testing';
@@ -15,6 +15,21 @@ const legacyOperations = vi.hoisted(() => ({
 
 const remoteHost = hostRef('remote', 'ssh-1');
 const noSettings = { getItem: async () => undefined, getAll: async () => ({}) } as never;
+const resolveError = {
+  type: 'host-unavailable' as const,
+  host: remoteHost,
+  reason: 'runtime-unavailable' as const,
+  message: 'Remote runtime sessions are not enabled',
+};
+
+function createTestController({ operations, client }: { operations: object; client: unknown }) {
+  return createAgentsWireController({
+    providerSettings: noSettings,
+    logger: noopLogger,
+    operations: operations as never,
+    runtimes: { client } as never,
+  });
+}
 
 describe('createAgentsWireController', () => {
   it('carries override validation results and errors across Wire on the selected host', async () => {
@@ -29,11 +44,9 @@ describe('createAgentsWireController', () => {
     const failure = { type: 'invalid-selection' as const, id: 'claude', message: 'Not executable' };
     const setUsedInstallation = vi.fn(async () => err(failure));
     const hostDependencies = {};
-    const controller = createAgentsWireController({
-      providerSettings: noSettings,
-      logger: noopLogger,
-      operations: { resolveInstallation, setUsedInstallation } as never,
-      runtimes: { client: async () => ok({ hostDependencies }) } as never,
+    const controller = createTestController({
+      operations: { resolveInstallation, setUsedInstallation },
+      client: async () => ok({ hostDependencies }),
     });
     const wire = createTestWire(agentsContract, controller);
     try {
@@ -47,7 +60,6 @@ describe('createAgentsWireController', () => {
       expect(resolveInstallation).toHaveBeenCalledWith(
         'claude',
         { kind: 'cli', command: 'wrapper' },
-        'ssh-1',
         hostDependencies
       );
       expect(
@@ -57,6 +69,11 @@ describe('createAgentsWireController', () => {
           selection: { kind: 'cli', command: 'wrapper' },
         })
       ).toEqual(err(failure));
+      expect(setUsedInstallation).toHaveBeenCalledWith(
+        'claude',
+        { kind: 'cli', command: 'wrapper' },
+        hostDependencies
+      );
     } finally {
       await wire.dispose();
     }
@@ -64,12 +81,7 @@ describe('createAgentsWireController', () => {
   it('maps a remote HostRef to the existing SSH connection identity', async () => {
     const hostDependencies = {};
     const client = vi.fn(async () => ok({ hostDependencies }));
-    const controller = createAgentsWireController({
-      providerSettings: noSettings,
-      logger: noopLogger,
-      operations: legacyOperations as never,
-      runtimes: { client } as never,
-    });
+    const controller = createTestController({ operations: legacyOperations, client });
 
     await expect(controller.call('list', { host: remoteHost })).resolves.toEqual(ok([]));
 
@@ -81,12 +93,7 @@ describe('createAgentsWireController', () => {
     const metadata = [{ id: 'claude', name: 'Claude Code' }];
     const listMetadata = vi.fn(async () => metadata);
     const client = vi.fn(async () => ok({}));
-    const controller = createAgentsWireController({
-      providerSettings: noSettings,
-      logger: noopLogger,
-      operations: { listMetadata } as never,
-      runtimes: { client } as never,
-    });
+    const controller = createTestController({ operations: { listMetadata }, client });
 
     await expect(controller.call('listMetadata', undefined)).resolves.toEqual(metadata);
 
@@ -98,12 +105,7 @@ describe('createAgentsWireController', () => {
     const refreshAuthStatus = vi.fn(async () => ok({ kind: 'unknown' as const }));
     const startLogin = vi.fn(async () => ok(undefined));
     const client = vi.fn(async () => ok({ agentConfig: { refreshAuthStatus, startLogin } }));
-    const controller = createAgentsWireController({
-      providerSettings: noSettings,
-      logger: noopLogger,
-      operations: legacyOperations as never,
-      runtimes: { client } as never,
-    });
+    const controller = createTestController({ operations: legacyOperations, client });
 
     await expect(
       controller.call('refreshAuthStatus', { host: remoteHost, providerId: 'claude' })
@@ -128,19 +130,9 @@ describe('createAgentsWireController', () => {
   });
 
   it('returns RuntimeResolveError from fallible login procedures', async () => {
-    const resolveError = {
-      type: 'host-unavailable' as const,
-      host: remoteHost,
-      reason: 'runtime-unavailable' as const,
-      message: 'Remote runtime sessions are not enabled',
-    };
-    const controller = createAgentsWireController({
-      providerSettings: noSettings,
-      logger: noopLogger,
-      operations: legacyOperations as never,
-      runtimes: {
-        client: async () => err(resolveError),
-      } as never,
+    const controller = createTestController({
+      operations: legacyOperations,
+      client: async () => err(resolveError),
     });
 
     await expect(
@@ -153,19 +145,9 @@ describe('createAgentsWireController', () => {
   });
 
   it('returns RuntimeResolveError from installation status procedures', async () => {
-    const resolveError = {
-      type: 'host-unavailable' as const,
-      host: remoteHost,
-      reason: 'runtime-unavailable' as const,
-      message: 'Remote runtime sessions are not enabled',
-    };
-    const controller = createAgentsWireController({
-      providerSettings: noSettings,
-      logger: noopLogger,
-      operations: legacyOperations as never,
-      runtimes: {
-        client: async () => err(resolveError),
-      } as never,
+    const controller = createTestController({
+      operations: legacyOperations,
+      client: async () => err(resolveError),
     });
 
     await expect(
@@ -180,36 +162,12 @@ describe('createAgentsWireController', () => {
     };
     const hooksStatus = vi.fn(async () => status);
     const client = vi.fn(async () => ok({ agentConfig: { hooksStatus } }));
-    const controller = createAgentsWireController({
-      providerSettings: noSettings,
-      logger: noopLogger,
-      operations: legacyOperations as never,
-      runtimes: { client } as never,
-    });
+    const controller = createTestController({ operations: legacyOperations, client });
 
     await expect(
       controller.call('hooksStatus', { host: remoteHost, providerId: 'claude' })
     ).resolves.toEqual(ok(status));
-    expect(hooksStatus).toHaveBeenCalledWith({ providerId: 'claude' }, {});
-  });
-
-  it('forwards local hook status', async () => {
-    const status = {
-      state: 'pending-install' as const,
-      resolvedRoot: '/home/user/.claude',
-    };
-    const hooksStatus = vi.fn(async () => status);
-    const client = vi.fn(async () => ok({ agentConfig: { hooksStatus } }));
-    const controller = createAgentsWireController({
-      providerSettings: noSettings,
-      logger: noopLogger,
-      operations: legacyOperations as never,
-      runtimes: { client } as never,
-    });
-
-    await expect(
-      controller.call('hooksStatus', { host: LOCAL_HOST_REF, providerId: 'claude' })
-    ).resolves.toEqual(ok(status));
+    expect(client).toHaveBeenCalledWith(remoteHost);
     expect(hooksStatus).toHaveBeenCalledWith({ providerId: 'claude' }, {});
   });
 
@@ -218,12 +176,7 @@ describe('createAgentsWireController', () => {
     const status = { id: 'claude' };
     const install = vi.fn(async () => ok(status));
     const client = vi.fn(async () => ok({ hostDependencies }));
-    const controller = createAgentsWireController({
-      providerSettings: noSettings,
-      logger: noopLogger,
-      operations: { install } as never,
-      runtimes: { client } as never,
-    });
+    const controller = createTestController({ operations: { install }, client });
     const wire = createTestWire(agentsContract, controller);
     const jobs = createLiveJobReplicaCache(agentsContract.install, wire.client.install);
     const lease = await jobs.start({
@@ -263,13 +216,9 @@ describe('createAgentsWireController', () => {
       );
       return err({ type: 'command-failed', message: 'cancelled', output: '' });
     });
-    const controller = createAgentsWireController({
-      providerSettings: noSettings,
-      logger: noopLogger,
-      operations: { install } as never,
-      runtimes: {
-        client: async () => ok({ hostDependencies: {} }),
-      } as never,
+    const controller = createTestController({
+      operations: { install },
+      client: async () => ok({ hostDependencies: {} }),
     });
     const wire = createTestWire(agentsContract, controller);
     const jobs = createLiveJobReplicaCache(agentsContract.install, wire.client.install);
@@ -297,12 +246,7 @@ describe('createAgentsWireController', () => {
     const asLiveSource = vi.fn(() => source);
     const handle = vi.fn(() => ({ asLiveSource }));
     const client = vi.fn(async () => ok({ agentConfig: { loginOutput: { handle } } }));
-    const controller = createAgentsWireController({
-      providerSettings: noSettings,
-      logger: noopLogger,
-      operations: legacyOperations as never,
-      runtimes: { client } as never,
-    });
+    const controller = createTestController({ operations: legacyOperations, client });
     const key = { host: remoteHost, providerId: 'claude' };
     const lease = controller.acquireLive(encodeTopic(agentsContract.loginOutput.id, key));
 
@@ -317,6 +261,77 @@ describe('createAgentsWireController', () => {
 
     unsubscribe?.();
     await lease?.release();
+  });
+
+  describe('updateSettings', () => {
+    type Config = { env?: Record<string, string> };
+
+    /** Stores like the settings service: reads the record of all agents, then writes it back. */
+    function setup(options: { beforeWrite?: () => Promise<void>; hangHostRefresh?: boolean } = {}) {
+      let record: Record<string, Config> = {};
+      let { beforeWrite } = options;
+      const updateSettings = async (id: string, config: Config) => {
+        const next = { ...record, [id]: config };
+        const wait = beforeWrite;
+        beforeWrite = undefined;
+        await wait?.();
+        record = next;
+      };
+      const invalidateAuthStatus = vi.fn(() =>
+        options.hangHostRefresh ? new Promise<void>(() => {}) : Promise.resolve()
+      );
+      const controller = createAgentsWireController({
+        providerSettings: {
+          getItem: async (id: string) => record[id],
+          getAll: async () => record,
+        } as never,
+        logger: noopLogger,
+        operations: { updateSettings } as never,
+        runtimes: {
+          client: async () =>
+            ok({ agentConfig: { invalidateAuthStatus, refreshMcpServers: async () => {} } }),
+        } as never,
+      });
+      const save = (id: string, key: string) =>
+        controller.call('updateSettings', { host: remoteHost, id, config: { env: { KEY: key } } });
+      return { save, invalidateAuthStatus, stored: (id: string) => record[id]?.env?.KEY };
+    }
+
+    const nextTask = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+    it('ends with the newer value when two saves overlap', async () => {
+      const slowWrite = deferred<void>();
+      const { save, stored } = setup({ beforeWrite: () => slowWrite.promise });
+
+      const saves = [save('claude', 'older'), save('claude', 'newer')];
+      await nextTask();
+      slowWrite.resolve();
+      await Promise.all(saves);
+
+      expect(stored('claude')).toBe('newer');
+    });
+
+    it('keeps both values when two agents are saved at once', async () => {
+      const slowWrite = deferred<void>();
+      const { save, stored } = setup({ beforeWrite: () => slowWrite.promise });
+
+      const saves = [save('claude', 'one'), save('codex', 'two')];
+      await nextTask();
+      slowWrite.resolve();
+      await Promise.all(saves);
+
+      expect([stored('claude'), stored('codex')]).toEqual(['one', 'two']);
+    });
+
+    it('stores the next save while the host refresh of the previous one never settles', async () => {
+      const { save, stored, invalidateAuthStatus } = setup({ hangHostRefresh: true });
+
+      void save('claude', 'older');
+      await vi.waitFor(() => expect(invalidateAuthStatus).toHaveBeenCalledOnce());
+      void save('claude', 'newer');
+
+      await vi.waitFor(() => expect(stored('claude')).toBe('newer'));
+    });
   });
 });
 

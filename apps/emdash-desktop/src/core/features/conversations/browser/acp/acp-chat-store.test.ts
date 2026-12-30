@@ -1,8 +1,6 @@
+import type { TerminalOutputSnapshot } from '@emdash/chat-ui';
 import { describe, expect, it, vi } from 'vitest';
-import {
-  bindSessionTerminalOutputs,
-  type TerminalOutputSnapshot,
-} from './acp-terminal-output-binding';
+import { bindSessionTerminalOutputs } from './acp-terminal-output-binding';
 
 class FakeLiveList<T> {
   private listeners = new Set<() => void>();
@@ -133,6 +131,27 @@ describe('bindSessionTerminalOutputs', () => {
 
     terminals.set([{ terminalId: 'term-1', truncated: true }]);
     expect(outputs.get('term-1')?.truncated).toBe(true);
+
+    dispose();
+  });
+
+  it('retries terminal output after a failed first snapshot', async () => {
+    const terminals = new FakeLiveList([{ terminalId: 'term-1' }]);
+    const log = new FakeLineLog(['recovered output']);
+    const terminalOutput = vi
+      .fn(async () => log)
+      .mockRejectedValueOnce(new Error('Connection lost'));
+    const outputs = new Map<string, TerminalOutputSnapshot | null>();
+
+    const dispose = bindSessionTerminalOutputs(
+      { terminals, terminalOutput },
+      (terminalId, snapshot) => outputs.set(terminalId, snapshot)
+    );
+    await vi.waitFor(() => expect(outputs.get('term-1')).toBeNull());
+
+    terminals.set([{ terminalId: 'term-1' }]);
+    await vi.waitFor(() => expect(outputs.get('term-1')?.lines).toEqual(['recovered output']));
+    expect(terminalOutput).toHaveBeenCalledTimes(2);
 
     dispose();
   });

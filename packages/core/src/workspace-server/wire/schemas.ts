@@ -7,6 +7,13 @@ export const wireServerInfoSchema = z.object({
   appVersion: z.string(),
   daemonId: z.string(),
   startedAt: z.number(),
+  // Extensions are optional even on peers with the same protocol minor.
+  capabilities: z
+    .object({
+      preparedAcpLaunch: z.boolean().optional(),
+      restrictedWorktrees: z.boolean().optional(),
+    })
+    .optional(),
 });
 
 export const wireInitializeResultSchema = z.object({
@@ -30,7 +37,5 @@ export const wireHealthSchema = z.object({
   protocolVersion: z.string(),
 });
 
-export type WireInitializeInput = z.infer<typeof wireInitializeInputSchema>;
 export type WireInitializeResult = z.infer<typeof wireInitializeResultSchema>;
 export type WireProtocolIncompatible = z.infer<typeof wireProtocolIncompatibleSchema>;
-export type WireHealth = z.infer<typeof wireHealthSchema>;

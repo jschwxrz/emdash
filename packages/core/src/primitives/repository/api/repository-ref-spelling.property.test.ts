@@ -3,8 +3,8 @@
  * repository identity (owner, name, repository URL).
  *
  * Law: for every host, owner/repository path of one-segment names (none ending in `.git`), and
- * https, scp (`git@host:path`) and ssh remote forms, the endings `""`, `.git`, `/`, `//`, `.git/`
- * and `.git//` parse to the same result as the plain path.
+ * https, scp (`git@host:path` and `host:path`) and ssh remote forms, the endings `""`, `.git`,
+ * `.GIT`, `/`, `//`, `.git/` and `.git//` parse to the same result as the plain path.
  *
  * Guards:
  * - 5f21b7f0b1 fix(repository): read a remote ending in .git/ as the same repository: `.git` was
@@ -24,6 +24,7 @@ const segment = fc
 const remote = fc.constantFrom(
   (host: string, path: string) => `https://${host}/${path}`,
   (host: string, path: string) => `git@${host}:${path}`,
+  (host: string, path: string) => `${host}:${path}`,
   (host: string, path: string) => `ssh://git@${host}/${path}`
 );
 
@@ -34,7 +35,7 @@ describe('parseRepositoryRef', () => {
         fc.constantFrom('github.com', 'gitlab.example.com'),
         fc.array(segment, { minLength: 2, maxLength: 3 }),
         remote,
-        fc.constantFrom('', '.git', '/', '//', '.git/', '.git//'),
+        fc.constantFrom('', '.git', '.GIT', '/', '//', '.git/', '.git//'),
         (host, parts, format, suffix) => {
           const path = parts.join('/');
           const plain = parseRepositoryRef(format(host, path));

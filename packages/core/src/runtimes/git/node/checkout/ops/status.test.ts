@@ -3,9 +3,11 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { afterEach, describe, expect, it } from 'vitest';
+import type { Logger } from '@emdash/shared/logger';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { checkoutStatusStateSchema } from '#runtimes/git/api/checkout/states/status';
 import { createBoundExec } from '#services/exec/api';
-import { computeStatusState } from './status';
+import { buildStatusState, computeStatusState } from './status';
 import { UntrackedStatsCache } from './untracked-stats';
 
 const execFileAsync = promisify(execFile);
@@ -84,6 +86,114 @@ describe('computeStatusState with file names that are Object.prototype members',
         '__proto__'
       );
     }
+  });
+});
+
+describe('computeStatusState with unrepresentable paths', () => {
+  it('keeps a representable rename destination and logs the skipped source once', () => {
+    const warn = vi.fn();
+    const state = buildStatusState(
+      [
+        { x: 'R', y: ' ', rename: 'ok.txt', path: 'C:\\Users\\me\\old.txt' },
+        { x: '?', y: '?', path: 'C:\\Users\\me\\other.txt' },
+      ],
+      'none',
+      { warn } as unknown as Logger
+    );
+
+    expect(state.kind).toBe('ok');
+    if (state.kind !== 'ok') return;
+    expect(Object.keys(state.entries)).toEqual(['ok.txt']);
+    expect((state.entries as Record<string, unknown>)['ok.txt']).toMatchObject({
+      path: 'ok.txt',
+      index: 'renamed',
+    });
+    expect(warn).toHaveBeenCalledOnce();
+    expect(warn).toHaveBeenCalledWith(
+      'Git status skipped an unrepresentable path',
+      expect.objectContaining({ path: 'C:\\Users\\me\\old.txt' })
+    );
+  });
+
+  it('does not log the same skipped path on every refresh', () => {
+    const warn = vi.fn();
+    const logger = { warn } as unknown as Logger;
+    const loggedPaths = new Set<string>();
+    const entries = [{ x: '?', y: '?', path: 'C:\\Users\\me\\file.txt' }];
+
+    buildStatusState(entries, 'none', logger, loggedPaths);
+    buildStatusState(entries, 'none', logger, loggedPaths);
+
+    expect(warn).toHaveBeenCalledOnce();
+  });
+});
+
+describe('status of file names that start with backslashes', () => {
+  it('keeps them as entries instead of skipping them as UNC paths', () => {
+    const warn = vi.fn();
+    const state = buildStatusState(
+      [
+        { x: '?', y: '?', path: '\\\\untracked.txt' },
+        { x: 'A', y: 'M', path: 'dir/\\\\nested.txt' },
+        { x: 'R', y: ' ', rename: '\\\\new.txt', path: '\\\\old.txt' },
+        { x: ' ', y: 'M', path: '\\single.txt' },
+      ],
+      'none',
+      { warn } as unknown as Logger
+    );
+
+    expect(warn).not.toHaveBeenCalled();
+    expect(state).toEqual({
+      kind: 'ok',
+      entries: {
+        '\\\\untracked.txt': expect.objectContaining({ index: 'untracked', worktree: 'untracked' }),
+        'dir/\\\\nested.txt': expect.objectContaining({ index: 'added', worktree: 'modified' }),
+        '\\\\new.txt': expect.objectContaining({ index: 'renamed', origPath: '\\\\old.txt' }),
+        '\\single.txt': expect.objectContaining({ worktree: 'modified' }),
+      },
+      summary: { staged: 2, unstaged: 2, conflicted: 0, untracked: 1 },
+      operation: 'none',
+    });
+  });
+
+  it.skipIf(process.platform === 'win32')('reports real files in every state', async () => {
+    const repo = await repoWithUnusualFiles();
+    await execFileAsync('mkdir', ['dir'], { cwd: repo });
+    await writeFile(path.join(repo, '\\\\modified.txt'), 'one\n');
+    await writeFile(path.join(repo, '\\\\old.txt'), 'one\ntwo\nthree\n');
+    await git(repo, ['add', '-A']);
+    await git(repo, ['commit', '-m', 'backslash names']);
+    await writeFile(path.join(repo, '\\\\modified.txt'), 'two\n');
+    await git(repo, ['mv', '\\\\old.txt', '\\\\new.txt']);
+    await writeFile(path.join(repo, 'dir', '\\\\staged.txt'), 'staged\n');
+    await git(repo, ['add', 'dir']);
+    await writeFile(path.join(repo, '\\\\untracked.txt'), 'one\ntwo\n');
+    const warn = vi.fn();
+
+    const state = await computeStatusState(
+      createBoundExec({ file: 'git', cwd: repo }),
+      path.join(repo, '.git'),
+      { checkoutRoot: repo, stats: new UntrackedStatsCache() },
+      { warn } as unknown as Logger
+    );
+
+    expect(warn).not.toHaveBeenCalled();
+    expect(state).toEqual({
+      kind: 'ok',
+      entries: {
+        '\\\\modified.txt': expect.objectContaining({ index: 'unmodified', worktree: 'modified' }),
+        '\\\\new.txt': expect.objectContaining({ index: 'renamed', origPath: '\\\\old.txt' }),
+        'dir/\\\\staged.txt': expect.objectContaining({ index: 'added' }),
+        '\\\\untracked.txt': expect.objectContaining({
+          index: 'untracked',
+          untrackedStats: { lines: 2, binary: false },
+        }),
+      },
+      summary: { staged: 2, unstaged: 1, conflicted: 0, untracked: 1 },
+      operation: 'none',
+    });
+    // The Wire validates the state it sends against this schema outside production.
+    expect(checkoutStatusStateSchema.parse(state)).toEqual(state);
   });
 });
 

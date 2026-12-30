@@ -1,8 +1,7 @@
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
-import { homedir, tmpdir } from 'node:os';
+import { mkdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
-import { ok } from '@emdash/shared';
 import { waitFor } from '@emdash/shared/testing';
 import { createLiveJobReplicaCache } from '@emdash/wire/live';
 import {
@@ -13,19 +12,17 @@ import {
   streamTransport,
   type LiveUpdate,
 } from '@emdash/wire/rpc';
-import { afterEach, describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { createPathProfile } from '#primitives/path/api';
 import { filesContract, listingEntry, type FolderListing } from '#runtimes/files/api';
 import { FilesRuntime } from '#runtimes/files/node/files-runtime';
-import { relativePath, runtimeRoot } from '#runtimes/files/node/testing/paths';
-import type { IWatchService, WatchEvent, WatchOptions } from '#services/fs-watch/api';
+import {
+  makeRoot as makeTempRoot,
+  relativePath,
+  runtimeRoot,
+} from '#runtimes/files/node/testing/paths';
+import { ManualWatcher } from '#runtimes/files/node/testing/watchers';
 import { createFilesController } from './controller';
-
-const roots: string[] = [];
-
-afterEach(async () => {
-  await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
-});
 
 describe('createFilesController', () => {
   it('serves filesystem, listing, content, mutation, and download behavior through Wire', async () => {
@@ -190,6 +187,39 @@ describe('createFilesController', () => {
       }
     } finally {
       detachListing?.();
+      connection.dispose();
+      await runtime.dispose();
+    }
+  });
+
+  it('keeps the byte order mark of a file across content writes', async () => {
+    const root = await makeRoot();
+    const markedPath = path.join(root, 'marked.ps1');
+    const plainPath = path.join(root, 'plain.ps1');
+    await writeFile(markedPath, '\uFEFFWrite-Host "Zürich"\r\n');
+    await writeFile(plainPath, 'Write-Host "Zürich"\r\n');
+    const runtime = new FilesRuntime({ watcher: new ManualWatcher(), idleTtlMs: 10_000 });
+    const connection = makeClient(runtime);
+    const save = async (filePath: string, content: string, overwrite = false) => {
+      const key = { path: runtimeRoot(filePath) };
+      const { data } = await connection.api.content.state(key, 'content').snapshot();
+      if (data.kind !== 'text') throw new Error('Expected text content');
+      const precondition = overwrite
+        ? ({ kind: 'overwrite' } as const)
+        : ({ kind: 'etag', etag: data.etag } as const);
+      await expect(
+        connection.api.content.mutate('write', { key, input: { content, precondition } })
+      ).resolves.toMatchObject({ success: true });
+      return readFile(filePath, 'utf8');
+    };
+
+    try {
+      await expect(save(markedPath, 'first\r\n')).resolves.toBe('\uFEFFfirst\r\n');
+      await expect(save(markedPath, 'second\r\n')).resolves.toBe('\uFEFFsecond\r\n');
+      await expect(save(markedPath, 'third\r\n', true)).resolves.toBe('\uFEFFthird\r\n');
+      await expect(save(markedPath, '\uFEFFfourth\r\n')).resolves.toBe('\uFEFFfourth\r\n');
+      await expect(save(plainPath, 'first\r\n')).resolves.toBe('first\r\n');
+    } finally {
       connection.dispose();
       await runtime.dispose();
     }
@@ -443,37 +473,4 @@ function makeStreamClient(runtime: FilesRuntime) {
   };
 }
 
-async function makeRoot(): Promise<string> {
-  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'emdash-files-runtime-')));
-  roots.push(root);
-  return root;
-}
-
-class ManualWatcher implements IWatchService {
-  private readonly entries = new Map<
-    string,
-    { onEvents: (events: WatchEvent[]) => void; options: WatchOptions }
-  >();
-
-  watch(root: string, onEvents: (events: WatchEvent[]) => void, options: WatchOptions = {}) {
-    this.entries.set(root, { onEvents, options });
-    return {
-      ready: async () => ok(undefined),
-      release: async () => {
-        this.entries.delete(root);
-      },
-    };
-  }
-
-  emit(root: string, events: WatchEvent[]): void {
-    this.entries.get(root)?.onEvents(events);
-  }
-
-  resync(root: string): void {
-    this.entries.get(root)?.options.onResync?.();
-  }
-
-  async dispose(): Promise<void> {
-    this.entries.clear();
-  }
-}
+const makeRoot = () => makeTempRoot('emdash-files-runtime-');

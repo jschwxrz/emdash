@@ -35,11 +35,23 @@ const row = z.object({
       branch: z.string().nullable(),
     })
     .optional(),
+  preparing: z.boolean().optional(),
   approval: z.string().optional(),
   interrupted: z.boolean().optional(),
   deliveryUnknown: z.boolean().optional(),
 });
+const pendingLaunch = z.object({
+  operationId: z.string(),
+  text: z.string(),
+  model: z.string().optional(),
+  effort: z.string().optional(),
+  fastMode: z.boolean().optional(),
+  error: z.string().optional(),
+});
+export type PendingLaunch = z.infer<typeof pendingLaunch>;
 const message = z.object({
+  launch: pendingLaunch.optional(),
+  withdrawn: z.boolean().optional(),
   promptId: z.string(),
   conversationId: z.string(),
   providerId: z.string(),

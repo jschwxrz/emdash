@@ -63,6 +63,7 @@ export function createWorkspaceWireController(deps: WorkspaceWireControllerDeps)
           appVersion,
           daemonId,
           startedAt,
+          capabilities: { preparedAcpLaunch: true, restrictedWorktrees: true },
         },
       });
     },
@@ -74,6 +75,10 @@ export function createWorkspaceWireController(deps: WorkspaceWireControllerDeps)
             signal: meta.signal,
             timeoutMs: ACP_START_SESSION_TIMEOUT_MS,
           })
+        ),
+      commitLaunch: (input, meta) =>
+        launch(meta, 'acp', input.conversationId, () =>
+          deps.runtimes.acp.commitLaunch(input, { signal: meta.signal, timeoutMs: 0 })
         ),
       sendPrompt: (input, meta) =>
         launch(meta, 'acp', input.conversationId, () =>
@@ -135,24 +140,17 @@ function createPortForwardsController(): NonNullable<
 > {
   return {
     inspect: async ({ port }) => {
-      try {
-        const results = await Promise.all([
-          probeLoopbackPort('127.0.0.1', port),
-          probeLoopbackPort('::1', port),
-        ]);
-        const families = results.flatMap((result, index) =>
-          result ? ([index === 0 ? 'ipv4' : 'ipv6'] as const) : []
-        );
-        return ok({
-          listening: families.length > 0,
-          families,
-        });
-      } catch (error) {
-        return err({
-          type: 'io' as const,
-          message: error instanceof Error ? error.message : String(error),
-        });
-      }
+      const results = await Promise.all([
+        probeLoopbackPort('127.0.0.1', port),
+        probeLoopbackPort('::1', port),
+      ]);
+      const families = results.flatMap((result, index) =>
+        result ? ([index === 0 ? 'ipv4' : 'ipv6'] as const) : []
+      );
+      return ok({
+        listening: families.length > 0,
+        families,
+      });
     },
   };
 }

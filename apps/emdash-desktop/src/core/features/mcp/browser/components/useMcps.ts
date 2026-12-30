@@ -2,7 +2,7 @@ import type { HostRef } from '@emdash/core/primitives/host/api';
 import type { McpProvidersResponse, McpServer } from '@emdash/core/primitives/mcp/api';
 import { useToast } from '@emdash/ui/react/primitives';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useCallback, useMemo } from 'react';
+import { useMemo } from 'react';
 import { useAgentInstallationStatuses } from '@core/features/agents/api/browser/use-agent-installation-statuses';
 import { useAgents } from '@core/features/agents/api/browser/use-agents';
 import { getCatalogClient } from '@core/features/catalog/api/browser/client';
@@ -15,7 +15,12 @@ const MCP_CATALOG_QUERY_KEY = ['mcp', 'catalog'] as const;
 export function useMcps(host: HostRef) {
   const { toast } = useToast();
   const queryClient = useQueryClient();
-  const { data: installed, isLoading: isLoadingInstalled } = useInstalledMcpServersLiveModel(host);
+  const {
+    data: installed,
+    isLoading: isLoadingInstalled,
+    error: installedError,
+    refresh: reloadInstalled,
+  } = useInstalledMcpServersLiveModel(host);
   const { data: agents } = useAgents(host);
   const {
     data: agentStatuses,
@@ -23,13 +28,7 @@ export function useMcps(host: HostRef) {
     probeAll,
   } = useAgentInstallationStatuses(host);
 
-  // ── Queries ──────────────────────────────────────────────────────────
-
-  const {
-    data: catalog = [],
-    isPending: isLoadingCatalog,
-    refetch: reload,
-  } = useQuery({
+  const { data: catalog = [], isPending: isLoadingCatalog } = useQuery({
     queryKey: MCP_CATALOG_QUERY_KEY,
     queryFn: async () => {
       const client = await getCatalogClient();
@@ -50,8 +49,6 @@ export function useMcps(host: HostRef) {
 
   const isLoading = isLoadingCatalog || isLoadingInstalled || isLoadingAgentStatuses;
 
-  // ── Mutations ────────────────────────────────────────────────────────
-
   const saveMutation = useMutation({
     mutationFn: async (payload: { server: McpServer; source: 'catalog' | 'custom' | null }) => {
       const client = await getMcpClient();
@@ -68,12 +65,9 @@ export function useMcps(host: HostRef) {
     },
   });
 
-  const saveServer = useCallback(
-    async (server: McpServer, source: 'catalog' | 'custom' | null = null) => {
-      await saveMutation.mutateAsync({ server, source });
-    },
-    [saveMutation]
-  );
+  const saveServer = async (server: McpServer, source: 'catalog' | 'custom' | null = null) => {
+    await saveMutation.mutateAsync({ server, source });
+  };
 
   const removeMutation = useMutation({
     mutationFn: async (serverName: string) => {
@@ -89,18 +83,11 @@ export function useMcps(host: HostRef) {
     },
   });
 
-  const removeServer = useCallback(
-    async (serverName: string) => {
-      await removeMutation.mutateAsync(serverName);
-    },
-    [removeMutation]
-  );
+  const removeServer = (serverName: string) => removeMutation.mutate(serverName);
 
   const refreshMutation = useMutation({
     mutationFn: async () => {
-      await new Promise<void>((resolve) => {
-        probeAll(undefined, { onSettled: () => resolve() });
-      });
+      await probeAll();
       await queryClient.invalidateQueries({ queryKey: MCP_CATALOG_QUERY_KEY });
     },
     onError: () => {
@@ -108,10 +95,13 @@ export function useMcps(host: HostRef) {
     },
   });
 
-  const refresh = useCallback(() => refreshMutation.mutate(), [refreshMutation]);
+  const refresh = () => refreshMutation.mutate();
 
   return {
     installed,
+    installedError,
+    // A failure shows up as `installedError` again.
+    reloadInstalled: () => void reloadInstalled().catch(() => {}),
     catalog,
     providers,
     isLoading,
@@ -119,7 +109,6 @@ export function useMcps(host: HostRef) {
     saveServer,
     removeServer,
     refresh,
-    reload,
   };
 }
 

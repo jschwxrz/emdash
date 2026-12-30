@@ -1,12 +1,16 @@
+import { runWithTimeout } from '@emdash/shared/scheduling';
 import type { EmdashAccountService } from '@core/features/account/node/services/emdash-account-service';
+import { submitFeedback } from '@core/features/account/node/submit-feedback';
 import { provisionWorkspaceErrorToWorkspaceError } from '@core/features/workspaces/node/wire-controller';
 import type { DesktopControllerContext } from '@core/manifests/node/controllers';
+import { appDbPokes } from '@core/services/app-db/node/pokes';
+import {
+  applySettingsRuntimeState,
+  type SettingsRuntimePort,
+} from '@core/services/settings/node/wire-controller';
 import { appOperations } from '@main/core/app/controller';
 import { terminalFileSources } from '@main/core/app/persist-terminal-attachment';
-import {
-  createDependencyManagerResolver,
-  ensureAgentDependenciesProbed,
-} from '@main/core/dependencies/dependency-managers';
+import { ensureAgentDependenciesProbed } from '@main/core/dependencies/dependency-managers';
 import { getTerminalColorEnv } from '@main/core/terminal-shell/color-env';
 import { withCompensation } from '@main/core/utils/compensation';
 import { getGitExecutable } from '@main/core/utils/exec';
@@ -25,6 +29,9 @@ import { log } from '@main/lib/logger';
 import { telemetryService } from '@main/lib/telemetry';
 import type { DatabaseBundle } from './phases/database';
 import type { ServicesBundle } from './phases/services';
+
+// Well within the 30 s deadline of the import call, which has already committed by then.
+const IMPORT_REFRESH_TIMEOUT_MS = 10_000;
 
 export function wireAccountTelemetry(accountService: EmdashAccountService): void {
   accountService.on('accountChanged', (username, userId, email) => {
@@ -47,14 +54,16 @@ export function createDesktopWireOptions(
 ): DesktopControllerOptions {
   const taskService = services.taskService;
   const github = services.github;
-  const getDependencyManager = createDependencyManagerResolver(runtimes.clients.hostDependencies);
+  const settingsRuntime: SettingsRuntimePort = {
+    setKeyboardSettings: (settings) => browserWebContentsRegistry.setKeyboardSettings(settings),
+    setBrowserSettings: setBrowserCorsRelaxationSettings,
+    setTheme: applyNativeTheme,
+    setTrayVisible,
+  };
   return {
     terminalFileSources,
     accountService: services.account,
-    agentDependencies: {
-      ensureAgentDependenciesProbed,
-      getDependencyManager,
-    },
+    agentDependencies: { ensureAgentDependenciesProbed },
     appSettings: database.appSettings,
     automations: services.automations,
     browserOperations,
@@ -87,7 +96,7 @@ export function createDesktopWireOptions(
       openIn: (input) => appOperations.openIn(input),
       checkInstalledApps: () => appOperations.checkInstalledApps(),
       checkLegacyMsiInstall: () => appOperations.checkLegacyMsiInstall(),
-      listInstalledFonts: (input) => appOperations.listInstalledFonts(input),
+      listInstalledFonts: () => appOperations.listInstalledFonts(),
       openSelectDirectoryDialog: (input) => appOperations.openSelectDirectoryDialog(input),
       openSelectAudioFileDialog: (input) => appOperations.openSelectAudioFileDialog(input),
       saveTextFile: (input) => appOperations.saveTextFile(input),
@@ -96,22 +105,46 @@ export function createDesktopWireOptions(
       toggleMaximizeWindow: () => appOperations.toggleMaximizeWindow(),
       closeWindow: () => appOperations.closeWindow(),
       isWindowMaximized: () => appOperations.isWindowMaximized(),
-      getAppVersion: () => appOperations.getAppVersion(),
-      getElectronVersion: () => appOperations.getElectronVersion(),
       getPlatform: () => appOperations.getPlatform(),
       getPlatformDisplayName: () => appOperations.getPlatformDisplayName(),
       getDiagnosticLogAttachment: () => appOperations.getDiagnosticLogAttachment(),
-      submitFeedback: (input) => appOperations.submitFeedback(input),
+      submitFeedback: (input) => submitFeedback(services.account, log, input),
     },
     hostIsReachable: services.hostIsReachable,
     issueProviders: services.issueProviders,
     legacyPortOperations: {
       ...legacyPortOperations,
       runImport: async (input) => {
-        const result = await legacyPortOperations.runImport(input);
+        let refreshed: Promise<unknown> = Promise.resolve();
+        const result = await legacyPortOperations.runImport(input, {
+          onDataReplaced: () => {
+            database.appSettings.reload();
+            services.providerSettings.clearCache();
+            refreshed = Promise.all([
+              // Detaches the replaced projects, which would otherwise keep fetching and writing
+              // for rows that are gone. Projects that still exist attach again from their new row.
+              services.projects.invalidateAll('database-replaced'),
+              // Registers the imported workspaces and conversations with their hosts. Until then
+              // imported tasks cannot be opened.
+              services.hostAttachments.reattachHosts(),
+            ]);
+          },
+        });
+        if (!result.success) return result;
+        // On timeout this finishes in the background, as the registration does after a launch.
+        await runWithTimeout(() => refreshed, {
+          timeoutMs: IMPORT_REFRESH_TIMEOUT_MS,
+        }).catch((error) =>
+          log.warn('Replaced projects or imported workspaces are still being refreshed', { error })
+        );
         // The import clears and refills the live database without entity events, so nothing
-        // else indexes the rows it brings in.
-        if (result.success) services.search.rebuildIndex();
+        // else indexes the rows it brings in, re-queries the live lists or applies the settings.
+        services.search.rebuildIndex();
+        appDbPokes.projects.poke({});
+        appDbPokes.tasks.poke({});
+        appDbPokes.workspaces.poke({});
+        appDbPokes.conversations.poke({});
+        await applySettingsRuntimeState(database.appSettings, settingsRuntime);
         return result;
       },
     },
@@ -134,12 +167,7 @@ export function createDesktopWireOptions(
       getMementosRuntimeClient: async () => runtimes.clients.mementos,
       getPullRequestsRuntimeClient: async () => runtimes.clients.pullRequests,
     },
-    settingsRuntime: {
-      setKeyboardSettings: (settings) => browserWebContentsRegistry.setKeyboardSettings(settings),
-      setBrowserSettings: setBrowserCorsRelaxationSettings,
-      setTheme: applyNativeTheme,
-      setTrayVisible,
-    },
+    settingsRuntime,
     telemetry: telemetryService,
     taskService,
     taskSessions: services.taskSessions,

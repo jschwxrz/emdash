@@ -1,8 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import {
-  buildPromptInjectionPayload,
-  pastePromptInjection,
-} from '@core/features/terminals/api/browser/pty/prompt-injection';
+import { pastePromptInjection } from '@core/features/terminals/api/browser/pty/prompt-injection';
+import { buildPromptInjectionPayload } from '@core/primitives/prompt-injection/api/prompt-injection';
 
 describe('prompt injection', () => {
   it('keeps Claude multiline input unwrapped by default', () => {
@@ -35,5 +33,14 @@ describe('prompt injection', () => {
         forceBracketedPaste: true,
       })
     ).toBe('\x1b[200~/var/folders/example image.png\x1b[201~');
+  });
+
+  it('strips paste-end and control sequences', () => {
+    expect(
+      buildPromptInjectionPayload({
+        providerId: 'codex',
+        text: 'a\x1b[201~\rb\nc',
+      })
+    ).toBe('\x1b[200~a[201~\nb\nc\x1b[201~');
   });
 });

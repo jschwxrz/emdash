@@ -35,7 +35,7 @@ export async function bootRuntimes(
       appVersion: app.getVersion(),
       stdioBridge: join(app.getAppPath(), 'out', 'main', 'mcp-stdio.js'),
       getSettings: () => database.appSettings.get('emdashMcp'),
-      supportsRestrictedWorktree: (id) => remoteMcp.isBound(id, 7),
+      supportsRestrictedWorktree: (id) => remoteMcp.supportsRestrictedWorktree(id),
       getHostAvailability: (host) =>
         host.type === 'remote'
           ? remoteMcp.isBound(host.id)

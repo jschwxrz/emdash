@@ -1,5 +1,5 @@
 import type Database from 'better-sqlite3';
-import { and, eq, inArray, or, sql } from 'drizzle-orm';
+import { and, eq, gte, inArray, lt, or, sql } from 'drizzle-orm';
 import {
   parsePortableRelativePath,
   portableRelativePathBasename,
@@ -7,6 +7,7 @@ import {
 } from '#primitives/path/api';
 import type { StoreHandle } from '#primitives/sqlite-store/api';
 import type { PathEntryKind, PathSearchHit } from '#runtimes/file-search/api';
+import { otherLetterCases } from '../path/index/letter-case';
 import type {
   PathIndexBuild,
   PathIndexEntry,
@@ -42,6 +43,7 @@ export class SqliteFileSearchStore implements RootCatalogStore, PathIndexStore {
    * in 'start' also finishes a merge a previous session left behind.
    */
   private ftsMerge: 'start' | 'continue' | 'done' = 'start';
+  private firstPathFrom: Database.Statement<[number, number, string], PathRow> | undefined;
 
   /** `onRetired` runs after a publish or discard leaves a generation for `reclaimStep`. */
   constructor(
@@ -113,7 +115,7 @@ export class SqliteFileSearchStore implements RootCatalogStore, PathIndexStore {
             .set({ currentGeneration: generation })
             .where(eq(registeredRoots.id, rootId))
             .run();
-          if (changesAsNumber(updated.changes) !== 1) {
+          if (updated.changes !== 1) {
             throw new Error(`File-search root disappeared during build: ${rootId}`);
           }
         });
@@ -305,6 +307,11 @@ export class SqliteFileSearchStore implements RootCatalogStore, PathIndexStore {
         case 'delete-subtree':
           this.deleteSubtree(rootId, generation, patch.path);
           break;
+        case 'delete-case-variants':
+          for (const variant of this.caseVariants(rootId, generation, patch.path)) {
+            this.deleteSubtree(rootId, generation, variant);
+          }
+          break;
         case 'replace-subtree':
           this.assertReplacementEntries(patch.path, patch.entries);
           this.deleteSubtree(rootId, generation, patch.path);
@@ -344,7 +351,10 @@ export class SqliteFileSearchStore implements RootCatalogStore, PathIndexStore {
         ? undefined
         : or(
             eq(pathEntries.relativePath, subtree),
-            sql<boolean>`${pathEntries.relativePath} LIKE ${`${escapeLike(subtree)}/%`} ESCAPE '\\'`
+            and(
+              gte(pathEntries.relativePath, `${subtree}/`),
+              lt(pathEntries.relativePath, `${subtree}0`)
+            )
           );
     this.handle.db
       .delete(pathEntries)
@@ -352,6 +362,40 @@ export class SqliteFileSearchStore implements RootCatalogStore, PathIndexStore {
         and(eq(pathEntries.rootId, rootId), eq(pathEntries.generation, generation), pathCondition)
       )
       .run();
+  }
+
+  /**
+   * Spellings of `path` in the generation that differ only in the letter case of its last segment.
+   * The name is spelled out one letter at a time, keeping the spellings some indexed path starts
+   * with, so the cost follows the length of the name and not the size of the index.
+   */
+  private caseVariants(
+    rootId: number,
+    generation: number,
+    path: PortableRelativePath
+  ): PortableRelativePath[] {
+    const name = portableRelativePathBasename(path);
+    let spellings = [path.slice(0, path.length - name.length)];
+    for (const letter of name) {
+      spellings = spellings.flatMap((spelling) =>
+        [letter, ...otherLetterCases(letter)]
+          .map((next) => spelling + next)
+          .filter((candidate) => this.hasPathStartingWith(rootId, generation, candidate))
+      );
+    }
+    return spellings.filter((spelling) => spelling !== path) as PortableRelativePath[];
+  }
+
+  private hasPathStartingWith(rootId: number, generation: number, prefix: string): boolean {
+    // The first path at or after the prefix starts with it whenever any path does.
+    this.firstPathFrom ??= this.database.prepare(
+      `SELECT relative_path AS relativePath, kind FROM path_entries
+       WHERE root_id = ? AND generation = ? AND relative_path >= ?
+       ORDER BY relative_path LIMIT 1`
+    );
+    return (
+      this.firstPathFrom.get(rootId, generation, prefix)?.relativePath.startsWith(prefix) === true
+    );
   }
 
   private assertReplacementEntries(
@@ -411,12 +455,4 @@ function placeholders(count: number): string {
 
 function assertPathKinds(kinds: readonly PathEntryKind[]): void {
   if (kinds.length < 1) throw new Error('At least one path kind is required');
-}
-
-function escapeLike(value: string): string {
-  return value.replace(/[\\%_]/g, (character) => `\\${character}`);
-}
-
-function changesAsNumber(changes: number | bigint): number {
-  return typeof changes === 'bigint' ? Number(changes) : changes;
 }

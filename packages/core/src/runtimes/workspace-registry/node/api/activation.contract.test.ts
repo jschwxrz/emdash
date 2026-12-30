@@ -4,7 +4,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { deferred, ManualClock } from '@emdash/shared/testing';
-import { remote, snapshot } from '@emdash/wire/state';
 import { createTestWire, type TestWire } from '@emdash/wire/testing';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { TempStoreHandle } from '#primitives/sqlite-store/api';
@@ -22,14 +21,20 @@ import {
   type WorkspaceRegistryDb,
 } from '#runtimes/workspace-registry/node/persistence/store';
 import { WorkspaceRegistryRuntime } from '#runtimes/workspace-registry/node/runtime';
+import { approveCurrentTeamConfig } from '#runtimes/workspace-registry/node/team-config-test-support';
 import { LocalAttachmentStore } from '#services/attachments/node/local-attachment-store';
+import {
+  eventually,
+  exportCommand,
+  readRecords,
+  readScriptOutput,
+  TEST_USER_ENV,
+  waitForFileCommand,
+} from '../registry-test-support';
 import type { ObservedScriptRun, ScriptRunsObserver } from '../scripts-plane';
 import { createWorkspaceRegistryController } from './controller';
 
 const execFileAsync = promisify(execFile);
-const TEST_USER_ENV = Object.fromEntries(
-  Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined)
-);
 
 // Contract-seam tests for the activation lifecycle (ADR 0005): activate returns at the
 // session-gating point (prepare); setup and run continue in the background and are
@@ -38,19 +43,6 @@ const TEST_USER_ENV = Object.fromEntries(
 // ephemeral — a daemon restart leaves only lastActivatedAt. Scripts execute on a real
 // in-process scripts runtime (spec: activation-scripts-via-terminals) whose run state
 // the registry observes to write durable lifecycle steps.
-
-async function eventually(assertion: () => Promise<void>, timeoutMs = 10_000): Promise<void> {
-  const started = Date.now();
-  for (;;) {
-    try {
-      await assertion();
-      return;
-    } catch (error) {
-      if (Date.now() - started > timeoutMs) throw error;
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    }
-  }
-}
 
 describe('workspace registry activation lifecycle', () => {
   let root: string;
@@ -75,6 +67,13 @@ describe('workspace registry activation lifecycle', () => {
     });
   }
 
+  function restartRegistry(): void {
+    wire.dispose();
+    runtime.dispose();
+    runtime = createRegistryRuntime();
+    wire = createTestWire(workspaceRegistryContract, createWorkspaceRegistryController(runtime));
+  }
+
   beforeEach(async () => {
     root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'ws-activation-')));
     handle = await workspaceRegistryStore.openTemp();
@@ -95,19 +94,8 @@ describe('workspace registry activation lifecycle', () => {
     scriptsWire.dispose();
     scriptsRuntime.dispose();
     handle.close();
-    await fs.rm(root, { recursive: true, force: true });
+    await fs.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   });
-
-  async function listRecords() {
-    const records = remote(workspaceRegistryContract.records, wire.client.records);
-    const model = records(undefined);
-    try {
-      await model.states.list.refresh();
-      return snapshot(model.states.list).value ?? {};
-    } finally {
-      await records.dispose();
-    }
-  }
 
   async function makeWorkspace(
     name: string,
@@ -126,6 +114,7 @@ describe('workspace registry activation lifecycle', () => {
       path: workspacePath,
     });
     expect(created.success).toBe(true);
+    await approveCurrentTeamConfig(wire.client, `ws-${name}`);
     if (scripts.run) {
       const toggled = await wire.client.patchPersonalProjectConfig({
         workspaceId: `ws-${name}`,
@@ -139,7 +128,7 @@ describe('workspace registry activation lifecycle', () => {
   it('activate returns after prepare; setup and run progress through the overlay', async () => {
     const workspacePath = await makeWorkspace('staged', {
       prepare: 'echo prepared > prepare-marker',
-      setup: 'until [ -f gate ]; do sleep 0.05; done; echo done > setup-marker',
+      setup: `${waitForFileCommand('gate')} && echo done > setup-marker`,
       run: 'echo ran > run-marker',
     });
 
@@ -147,7 +136,7 @@ describe('workspace registry activation lifecycle', () => {
     if (!activated.success) throw new Error('activate failed');
 
     // The verb returned at the session-gating point: prepare is done, setup is not.
-    await expect(fs.readFile(path.join(workspacePath, 'prepare-marker'), 'utf8')).resolves.toBe(
+    await expect(readScriptOutput(path.join(workspacePath, 'prepare-marker'))).resolves.toBe(
       'prepared\n'
     );
     expect(activated.data.lastActivatedAt).toBe(10_000);
@@ -162,20 +151,18 @@ describe('workspace registry activation lifecycle', () => {
     // Releasing the gate lets setup finish; run waits on setup success, then exits.
     await fs.writeFile(path.join(workspacePath, 'gate'), '');
     await eventually(async () => {
-      const records = await listRecords();
+      const records = await readRecords(wire.client);
       expect(records['ws-staged']?.runtime?.activation?.scripts).toEqual({
         prepare: 'succeeded',
         setup: 'succeeded',
         run: 'exited',
       });
     });
-    await expect(fs.readFile(path.join(workspacePath, 'run-marker'), 'utf8')).resolves.toBe(
-      'ran\n'
-    );
+    await expect(readScriptOutput(path.join(workspacePath, 'run-marker'))).resolves.toBe('ran\n');
   });
 
   it('a failing prepare script yields a notice, never a verb error', async () => {
-    await makeWorkspace('broken', { prepare: 'echo broken >&2; exit 7' });
+    await makeWorkspace('broken', { prepare: 'echo broken >&2 && exit 7' });
 
     const activated = await wire.client.activateWorkspace({ workspaceId: 'ws-broken' });
     if (!activated.success) throw new Error('activate failed');
@@ -199,7 +186,7 @@ describe('workspace registry activation lifecycle', () => {
     expect(activated.success).toBe(true);
 
     await eventually(async () => {
-      const records = await listRecords();
+      const records = await readRecords(wire.client);
       expect(records['ws-half']?.runtime?.activation?.scripts).toEqual({
         prepare: 'skipped',
         setup: 'failed',
@@ -220,15 +207,15 @@ describe('workspace registry activation lifecycle', () => {
     const deactivated = await wire.client.deactivateWorkspace({ workspaceId: 'ws-lifecycle' });
     expect(deactivated).toEqual({ success: true, data: undefined });
     expect(killedPaths).toEqual([workspacePath]);
-    await expect(fs.readFile(path.join(workspacePath, 'teardown-log'), 'utf8')).resolves.toBe(
+    await expect(readScriptOutput(path.join(workspacePath, 'teardown-log'))).resolves.toBe(
       'teardown\n'
     );
-    const records = await listRecords();
+    const records = await readRecords(wire.client);
     expect(records['ws-lifecycle']?.runtime?.activation ?? null).toBeNull();
 
     // Teardown joins the Activity timeline like every other lifecycle step.
     await eventually(async () => {
-      const current = await listRecords();
+      const current = await readRecords(wire.client);
       expect(current['ws-lifecycle']?.runtime?.lifecycle).toEqual([
         expect.objectContaining({
           id: 'teardown',
@@ -241,13 +228,13 @@ describe('workspace registry activation lifecycle', () => {
     // Idempotent on inactive workspaces: sessions are swept again, teardown is not re-run.
     const again = await wire.client.deactivateWorkspace({ workspaceId: 'ws-lifecycle' });
     expect(again.success).toBe(true);
-    await expect(fs.readFile(path.join(workspacePath, 'teardown-log'), 'utf8')).resolves.toBe(
+    await expect(readScriptOutput(path.join(workspacePath, 'teardown-log'))).resolves.toBe(
       'teardown\n'
     );
   });
 
   it('a hanging teardown is cut off at the time-box and deactivation still succeeds', async () => {
-    await makeWorkspace('hanging', { teardown: 'sleep 30' });
+    await makeWorkspace('hanging', { teardown: waitForFileCommand('never') });
     const activated = await wire.client.activateWorkspace({ workspaceId: 'ws-hanging' });
     expect(activated.success).toBe(true);
 
@@ -256,7 +243,7 @@ describe('workspace registry activation lifecycle', () => {
     expect(deactivated.success).toBe(true);
     expect(Date.now() - startedAt).toBeLessThan(10_000);
 
-    const records = await listRecords();
+    const records = await readRecords(wire.client);
     expect(records['ws-hanging']?.runtime?.notices).toEqual([
       expect.objectContaining({ kind: 'script-failed', script: 'teardown' }),
     ]);
@@ -265,8 +252,11 @@ describe('workspace registry activation lifecycle', () => {
 
   it.each([
     { outcome: 'succeeded', command: 'echo attempt >> teardown-log' },
-    { outcome: 'failed', command: 'echo attempt >> teardown-log; exit 9' },
-    { outcome: 'failed', command: 'echo attempt >> teardown-log; sleep 30' },
+    { outcome: 'failed', command: 'echo attempt >> teardown-log && exit 9' },
+    {
+      outcome: 'failed',
+      command: `echo attempt >> teardown-log && ${waitForFileCommand('never')}`,
+    },
   ])(
     'persists a $outcome teardown before returning and only repeats after reactivation',
     async ({ outcome, command }) => {
@@ -275,11 +265,8 @@ describe('workspace registry activation lifecycle', () => {
       expect((await wire.client.deactivateWorkspace({ workspaceId: 'ws-settled' })).success).toBe(
         true
       );
-      wire.dispose();
-      runtime.dispose();
-      runtime = createRegistryRuntime();
-      wire = createTestWire(workspaceRegistryContract, createWorkspaceRegistryController(runtime));
-      expect((await listRecords())['ws-settled']?.lifecycle?.steps).toContainEqual(
+      restartRegistry();
+      expect((await readRecords(wire.client))['ws-settled']?.lifecycle?.steps).toContainEqual(
         expect.objectContaining({
           id: 'teardown',
           status: outcome,
@@ -288,20 +275,20 @@ describe('workspace registry activation lifecycle', () => {
       expect((await wire.client.deactivateWorkspace({ workspaceId: 'ws-settled' })).success).toBe(
         true
       );
-      await expect(fs.readFile(path.join(workspacePath, 'teardown-log'), 'utf8')).resolves.toBe(
+      await expect(readScriptOutput(path.join(workspacePath, 'teardown-log'))).resolves.toBe(
         'attempt\n'
       );
       await wire.client.activateWorkspace({ workspaceId: 'ws-settled' });
       expect((await wire.client.deactivateWorkspace({ workspaceId: 'ws-settled' })).success).toBe(
         true
       );
-      await expect(fs.readFile(path.join(workspacePath, 'teardown-log'), 'utf8')).resolves.toBe(
+      await expect(readScriptOutput(path.join(workspacePath, 'teardown-log'))).resolves.toBe(
         'attempt\nattempt\n'
       );
     }
   );
 
-  it.each(['', '; exit 9'])(
+  it.each(['', ' && exit 9'])(
     'does not revive a previous teardown after reactivation and a registry-only restart (%s)',
     async (exit) => {
       const workspacePath = await makeWorkspace('new-cycle', {
@@ -315,12 +302,9 @@ describe('workspace registry activation lifecycle', () => {
       await wire.client.activateWorkspace({ workspaceId: 'ws-new-cycle' });
       await wire.client.deactivateWorkspace({ workspaceId: 'ws-new-cycle' });
       await wire.client.activateWorkspace({ workspaceId: 'ws-new-cycle' });
-      expect((await listRecords())['ws-new-cycle']?.lifecycle?.steps).toEqual([]);
+      expect((await readRecords(wire.client))['ws-new-cycle']?.lifecycle?.steps).toEqual([]);
 
-      wire.dispose();
-      runtime.dispose();
-      runtime = createRegistryRuntime();
-      wire = createTestWire(workspaceRegistryContract, createWorkspaceRegistryController(runtime));
+      restartRegistry();
 
       // Observe a fresh script through the same per-workspace snapshot stream. This
       // drains the retained teardown observation without relying on a timed sleep.
@@ -330,24 +314,21 @@ describe('workspace registry activation lifecycle', () => {
         provenance: 'manual',
       });
       await eventually(async () => {
-        expect((await listRecords())['ws-new-cycle']?.lifecycle?.steps).toContainEqual(
+        expect((await readRecords(wire.client))['ws-new-cycle']?.lifecycle?.steps).toContainEqual(
           expect.objectContaining({ id: 'setup', status: 'succeeded' })
         );
       });
       expect((await wire.client.deactivateWorkspace({ workspaceId: 'ws-new-cycle' })).success).toBe(
         true
       );
-      expect(await fs.readFile(path.join(workspacePath, 'teardown-log'), 'utf8')).toBe(
+      expect(await readScriptOutput(path.join(workspacePath, 'teardown-log'))).toBe(
         'attempt\nattempt\n'
       );
 
       // The new cycle's result is still a cleanup receipt across another restart.
-      wire.dispose();
-      runtime.dispose();
-      runtime = createRegistryRuntime();
-      wire = createTestWire(workspaceRegistryContract, createWorkspaceRegistryController(runtime));
+      restartRegistry();
       await wire.client.deactivateWorkspace({ workspaceId: 'ws-new-cycle' });
-      expect(await fs.readFile(path.join(workspacePath, 'teardown-log'), 'utf8')).toBe(
+      expect(await readScriptOutput(path.join(workspacePath, 'teardown-log'))).toBe(
         'attempt\nattempt\n'
       );
     }
@@ -355,7 +336,7 @@ describe('workspace registry activation lifecycle', () => {
 
   it('still observes the completion of a setup that was already running at activation', async () => {
     const workspacePath = await makeWorkspace('live-setup', {
-      setup: 'echo started > started; until [ -f finish ]; do sleep 0.05; done',
+      setup: `echo started > started && ${waitForFileCommand('finish')}`,
     });
     await wire.client.runScript({
       workspaceId: 'ws-live-setup',
@@ -363,19 +344,19 @@ describe('workspace registry activation lifecycle', () => {
       provenance: 'manual',
     });
     await eventually(async () => {
-      expect(await fs.readFile(path.join(workspacePath, 'started'), 'utf8')).toBe('started\n');
+      expect(await readScriptOutput(path.join(workspacePath, 'started'))).toBe('started\n');
     });
     await wire.client.activateWorkspace({ workspaceId: 'ws-live-setup' });
     await eventually(async () => {
       // The activation's second start is rejected while the manual run is alive.
-      expect((await listRecords())['ws-live-setup']?.runtime?.activation?.scripts.setup).toBe(
-        'failed'
-      );
+      expect(
+        (await readRecords(wire.client))['ws-live-setup']?.runtime?.activation?.scripts.setup
+      ).toBe('failed');
     });
     await fs.writeFile(path.join(workspacePath, 'finish'), '');
     expect((await scriptsWire.client.wait({ workspacePath, script: 'setup' })).success).toBe(true);
     await eventually(async () => {
-      expect((await listRecords())['ws-live-setup']?.lifecycle?.steps).toContainEqual(
+      expect((await readRecords(wire.client))['ws-live-setup']?.lifecycle?.steps).toContainEqual(
         expect.objectContaining({ id: 'setup', status: 'succeeded' })
       );
     }, 1_000);
@@ -384,7 +365,7 @@ describe('workspace registry activation lifecycle', () => {
   it('does not let a teardown already running before activation consume the new cleanup attempt', async () => {
     const workspacePath = await makeWorkspace('live-teardown', {
       setup: 'echo observed',
-      teardown: 'echo attempt >> teardown-log; until [ -f finish ]; do sleep 0.05; done',
+      teardown: `echo attempt >> teardown-log && ${waitForFileCommand('finish')}`,
     });
     await wire.client.patchPersonalProjectConfig({
       workspaceId: 'ws-live-teardown',
@@ -396,7 +377,7 @@ describe('workspace registry activation lifecycle', () => {
       provenance: 'manual',
     });
     await eventually(async () => {
-      expect(await fs.readFile(path.join(workspacePath, 'teardown-log'), 'utf8')).toBe('attempt\n');
+      expect(await readScriptOutput(path.join(workspacePath, 'teardown-log'))).toBe('attempt\n');
     });
     await wire.client.activateWorkspace({ workspaceId: 'ws-live-teardown' });
     await fs.writeFile(path.join(workspacePath, 'finish'), '');
@@ -407,19 +388,19 @@ describe('workspace registry activation lifecycle', () => {
       provenance: 'manual',
     });
     await eventually(async () => {
-      expect((await listRecords())['ws-live-teardown']?.lifecycle?.steps).toContainEqual(
+      expect((await readRecords(wire.client))['ws-live-teardown']?.lifecycle?.steps).toContainEqual(
         expect.objectContaining({ id: 'setup', status: 'succeeded' })
       );
     });
     await wire.client.deactivateWorkspace({ workspaceId: 'ws-live-teardown' });
-    expect(await fs.readFile(path.join(workspacePath, 'teardown-log'), 'utf8')).toBe(
+    expect(await readScriptOutput(path.join(workspacePath, 'teardown-log'))).toBe(
       'attempt\nattempt\n'
     );
   });
 
   it('an interrupted teardown remains eligible for a later explicit deactivation', async () => {
     const workspacePath = await makeWorkspace('interrupted', {
-      teardown: 'echo attempt >> teardown-log; [ -f finish ] || sleep 30',
+      teardown: `echo attempt >> teardown-log && ${waitForFileCommand('finish')}`,
     });
     await wire.client.runScript({
       workspaceId: 'ws-interrupted',
@@ -427,11 +408,11 @@ describe('workspace registry activation lifecycle', () => {
       provenance: 'manual',
     });
     await eventually(async () => {
-      expect(await fs.readFile(path.join(workspacePath, 'teardown-log'), 'utf8')).toBe('attempt\n');
+      expect(await readScriptOutput(path.join(workspacePath, 'teardown-log'))).toBe('attempt\n');
     });
     await scriptsWire.client.stop({ workspacePath, script: 'teardown' });
     await eventually(async () => {
-      expect((await listRecords())['ws-interrupted']?.lifecycle?.steps).toContainEqual(
+      expect((await readRecords(wire.client))['ws-interrupted']?.lifecycle?.steps).toContainEqual(
         expect.objectContaining({
           id: 'teardown',
           status: 'cancelled',
@@ -439,14 +420,11 @@ describe('workspace registry activation lifecycle', () => {
       );
     });
     await fs.writeFile(path.join(workspacePath, 'finish'), '');
-    wire.dispose();
-    runtime.dispose();
-    runtime = createRegistryRuntime();
-    wire = createTestWire(workspaceRegistryContract, createWorkspaceRegistryController(runtime));
+    restartRegistry();
     expect((await wire.client.deactivateWorkspace({ workspaceId: 'ws-interrupted' })).success).toBe(
       true
     );
-    expect(await fs.readFile(path.join(workspacePath, 'teardown-log'), 'utf8')).toBe(
+    expect(await readScriptOutput(path.join(workspacePath, 'teardown-log'))).toBe(
       'attempt\nattempt\n'
     );
   });
@@ -455,7 +433,7 @@ describe('workspace registry activation lifecycle', () => {
     'rejects a retained teardown result queued behind activation reset (exit %s)',
     async (exitCode) => {
       const workspacePath = await makeWorkspace('reset-race', {
-        teardown: `echo attempt >> teardown-log; until [ -f finish ]; do sleep 0.05; done; exit ${exitCode}`,
+        teardown: `echo attempt >> teardown-log && ${waitForFileCommand('finish')} && exit ${exitCode}`,
       });
       await wire.client.runScript({
         workspaceId: 'ws-reset-race',
@@ -463,9 +441,7 @@ describe('workspace registry activation lifecycle', () => {
         provenance: 'manual',
       });
       await eventually(async () => {
-        expect(await fs.readFile(path.join(workspacePath, 'teardown-log'), 'utf8')).toBe(
-          'attempt\n'
-        );
+        expect(await readScriptOutput(path.join(workspacePath, 'teardown-log'))).toBe('attempt\n');
       });
 
       // Control the mutation lane, not the write implementation: refresh drains the
@@ -525,13 +501,13 @@ describe('workspace registry activation lifecycle', () => {
       }
 
       expect((await activation).success).toBe(true);
-      const activated = (await listRecords())['ws-reset-race'];
+      const activated = (await readRecords(wire.client))['ws-reset-race'];
       expect(retainedRunId).toBeDefined();
       expect(activated?.lifecycle?.previousScriptRuns?.teardown).toBe(retainedRunId);
       expect(
         (await wire.client.deactivateWorkspace({ workspaceId: 'ws-reset-race' })).success
       ).toBe(true);
-      expect(await fs.readFile(path.join(workspacePath, 'teardown-log'), 'utf8')).toBe(
+      expect(await readScriptOutput(path.join(workspacePath, 'teardown-log'))).toBe(
         'attempt\nattempt\n'
       );
       expect(activated?.lifecycle?.steps.some((step) => step.id === 'teardown')).toBe(false);
@@ -565,26 +541,23 @@ describe('workspace registry activation lifecycle', () => {
       true
     );
     expect(killedPaths).toContain(workspacePath);
-    expect((await listRecords())['ws-unreachable']?.runtime?.notices).toContainEqual(
+    expect((await readRecords(wire.client))['ws-unreachable']?.runtime?.notices).toContainEqual(
       expect.objectContaining({
         script: 'teardown',
         message: 'Scripts runtime disconnected',
       })
     );
-    wire.dispose();
-    runtime.dispose();
-    runtime = createRegistryRuntime();
-    wire = createTestWire(workspaceRegistryContract, createWorkspaceRegistryController(runtime));
+    restartRegistry();
     expect((await wire.client.deactivateWorkspace({ workspaceId: 'ws-unreachable' })).success).toBe(
       true
     );
-    expect(await fs.readFile(path.join(workspacePath, 'teardown-log'), 'utf8')).toBe('attempt\n');
+    expect(await readScriptOutput(path.join(workspacePath, 'teardown-log'))).toBe('attempt\n');
   });
 
   it('script steps are durable: a failed setup survives a restart and reactivation overwrites', async () => {
     const workspacePath = await makeWorkspace('outcomes', {
       prepare: 'echo prepared',
-      setup: '[ -f fixed ] || { echo setup broke >&2; exit 3; }',
+      setup: `node -e "if (!require('fs').existsSync('fixed')) { console.error('setup broke'); process.exit(3); }"`,
       run: 'echo ran',
     });
 
@@ -592,7 +565,7 @@ describe('workspace registry activation lifecycle', () => {
       true
     );
     await eventually(async () => {
-      const records = await listRecords();
+      const records = await readRecords(wire.client);
       expect(records['ws-outcomes']?.runtime?.lifecycle).toEqual([
         expect.objectContaining({
           id: 'prepare',
@@ -612,11 +585,8 @@ describe('workspace registry activation lifecycle', () => {
     });
 
     // Simulated daemon restart: the overlay dies, the durable steps do not.
-    wire.dispose();
-    runtime.dispose();
-    runtime = createRegistryRuntime();
-    wire = createTestWire(workspaceRegistryContract, createWorkspaceRegistryController(runtime));
-    const restarted = (await listRecords())['ws-outcomes'];
+    restartRegistry();
+    const restarted = (await readRecords(wire.client))['ws-outcomes'];
     expect(restarted?.runtime?.activation ?? null).toBeNull();
     expect(restarted?.runtime?.lifecycle).toEqual([
       expect.objectContaining({ id: 'prepare', status: 'succeeded' }),
@@ -631,71 +601,13 @@ describe('workspace registry activation lifecycle', () => {
       true
     );
     await eventually(async () => {
-      const records = await listRecords();
+      const records = await readRecords(wire.client);
       expect(records['ws-outcomes']?.runtime?.lifecycle).toEqual([
         expect.objectContaining({ id: 'prepare', status: 'succeeded', finishedAt: 17_000 }),
         expect.objectContaining({ id: 'setup', status: 'succeeded', finishedAt: 17_000 }),
         expect.objectContaining({ id: 'run', status: 'succeeded', finishedAt: 17_000 }),
       ]);
     });
-  });
-
-  it('a manual run routed through the registry lands in the timeline', async () => {
-    await makeWorkspace('manual', { setup: 'echo manual' });
-
-    const started = await wire.client.runScript({
-      workspaceId: 'ws-manual',
-      script: 'setup',
-      provenance: 'manual',
-    });
-    expect(started.success).toBe(true);
-
-    // No activation happened — observation alone mirrors the run into the timeline.
-    await eventually(async () => {
-      const records = await listRecords();
-      expect(records['ws-manual']?.runtime?.lifecycle).toEqual([
-        expect.objectContaining({
-          id: 'setup',
-          status: 'succeeded',
-          params: { provenance: 'manual' },
-        }),
-      ]);
-    });
-  });
-
-  it('runScript brokers a manual run host-side and it lands in the timeline', async () => {
-    const workspacePath = await makeWorkspace(
-      'brokered',
-      { setup: 'printf "$STRICT_EXECUTOR_VALUE" > shell-setup-marker' },
-      'export STRICT_EXECUTOR_VALUE=resolved'
-    );
-
-    const started = await wire.client.runScript({
-      workspaceId: 'ws-brokered',
-      script: 'setup',
-      provenance: 'retry',
-    });
-    expect(started.success).toBe(true);
-    await eventually(async () => {
-      await expect(
-        fs.readFile(path.join(workspacePath, 'shell-setup-marker'), 'utf8')
-      ).resolves.toBe('resolved');
-    });
-
-    await eventually(async () => {
-      const records = await listRecords();
-      expect(records['ws-brokered']?.runtime?.lifecycle).toEqual([
-        expect.objectContaining({
-          id: 'setup',
-          status: 'succeeded',
-          params: { provenance: 'retry' },
-        }),
-      ]);
-    });
-
-    // The registry built the request from its record: the run saw record facts.
-    const run = await scriptsWire.client.wait({ workspacePath, script: 'setup' });
-    expect(run.success && run.data.provenance === 'retry').toBe(true);
   });
 
   it('uses one personal config for auto-run toggles and manual Play commands', async () => {
@@ -728,11 +640,47 @@ describe('workspace registry activation lifecycle', () => {
       ).success
     ).toBe(true);
     await eventually(async () => {
-      await expect(fs.readFile(path.join(workspacePath, 'personal-marker'), 'utf8')).resolves.toBe(
+      await expect(readScriptOutput(path.join(workspacePath, 'personal-marker'))).resolves.toBe(
         'personal\n'
       );
     });
     await expect(fs.stat(path.join(workspacePath, 'team-marker'))).rejects.toThrow();
+  });
+
+  it('runScript brokers a manual run host-side and it lands in the timeline', async () => {
+    const workspacePath = await makeWorkspace(
+      'brokered',
+      { setup: 'node -p process.env.STRICT_EXECUTOR_VALUE > shell-setup-marker' },
+      exportCommand('STRICT_EXECUTOR_VALUE', 'resolved')
+    );
+
+    const started = await wire.client.runScript({
+      workspaceId: 'ws-brokered',
+      script: 'setup',
+      provenance: 'retry',
+    });
+    expect(started.success).toBe(true);
+
+    // The host resolves shell setup before handing the command to the strict executor.
+    await eventually(async () => {
+      await expect(readScriptOutput(path.join(workspacePath, 'shell-setup-marker'))).resolves.toBe(
+        'resolved\n'
+      );
+    });
+
+    // Provenance is carried through the executor and the durable observation.
+    await eventually(async () => {
+      const records = await readRecords(wire.client);
+      expect(records['ws-brokered']?.runtime?.lifecycle).toEqual([
+        expect.objectContaining({
+          id: 'setup',
+          status: 'succeeded',
+          params: { provenance: 'retry' },
+        }),
+      ]);
+    });
+    const run = await scriptsWire.client.wait({ workspacePath, script: 'setup' });
+    expect(run.success && run.data.provenance === 'retry').toBe(true);
   });
 
   it('runScript rejects unknown workspaces and unconfigured scripts', async () => {
@@ -754,11 +702,11 @@ describe('workspace registry activation lifecycle', () => {
   });
 
   it('deactivation stops an in-flight run script and its step settles as cancelled', async () => {
-    await makeWorkspace('stopped', { run: 'sleep 30' });
+    await makeWorkspace('stopped', { run: waitForFileCommand('never') });
 
     expect((await wire.client.activateWorkspace({ workspaceId: 'ws-stopped' })).success).toBe(true);
     await eventually(async () => {
-      const records = await listRecords();
+      const records = await readRecords(wire.client);
       expect(records['ws-stopped']?.runtime?.activation?.scripts.run).toBe('running');
     });
 
@@ -769,7 +717,7 @@ describe('workspace registry activation lifecycle', () => {
     expect(Date.now() - startedAt).toBeLessThan(10_000);
 
     await eventually(async () => {
-      const records = await listRecords();
+      const records = await readRecords(wire.client);
       expect(records['ws-stopped']?.runtime?.lifecycle).toEqual([
         expect.objectContaining({ id: 'run', status: 'cancelled', message: 'Stopped' }),
       ]);
@@ -782,7 +730,7 @@ describe('workspace registry activation lifecycle', () => {
       true
     );
     await eventually(async () => {
-      const records = await listRecords();
+      const records = await readRecords(wire.client);
       expect(records['ws-scriptless']?.runtime?.lifecycle?.map((step) => step.id)).toEqual([
         'prepare',
       ]);
@@ -794,12 +742,9 @@ describe('workspace registry activation lifecycle', () => {
     const activated = await wire.client.activateWorkspace({ workspaceId: 'ws-restarted' });
     expect(activated.success).toBe(true);
 
-    wire.dispose();
-    runtime.dispose();
-    runtime = createRegistryRuntime();
-    wire = createTestWire(workspaceRegistryContract, createWorkspaceRegistryController(runtime));
+    restartRegistry();
 
-    const records = await listRecords();
+    const records = await readRecords(wire.client);
     expect(records['ws-restarted']).toMatchObject({
       lastActivatedAt: 10_000,
       runtime: null,
@@ -808,14 +753,13 @@ describe('workspace registry activation lifecycle', () => {
 
   it('concurrent activate and deactivate on one workspace serialize via the claim', async () => {
     const workspacePath = await makeWorkspace('contended', {
-      prepare:
-        'echo started > prepare-started; until [ -f prepare-release ]; do sleep 0.01; done; echo prepare >> order-log',
+      prepare: `echo started > prepare-started && ${waitForFileCommand('prepare-release')} && echo prepare >> order-log`,
       teardown: 'echo teardown >> order-log',
     });
 
     const activating = wire.client.activateWorkspace({ workspaceId: 'ws-contended' });
     await eventually(async () => {
-      await expect(fs.readFile(path.join(workspacePath, 'prepare-started'), 'utf8')).resolves.toBe(
+      await expect(readScriptOutput(path.join(workspacePath, 'prepare-started'))).resolves.toBe(
         'started\n'
       );
     });
@@ -825,10 +769,10 @@ describe('workspace registry activation lifecycle', () => {
     const [activated, deactivated] = await Promise.all([activating, deactivating]);
     expect(activated.success).toBe(true);
     expect(deactivated.success).toBe(true);
-    await expect(fs.readFile(path.join(workspacePath, 'order-log'), 'utf8')).resolves.toBe(
+    await expect(readScriptOutput(path.join(workspacePath, 'order-log'))).resolves.toBe(
       'prepare\nteardown\n'
     );
-    const records = await listRecords();
+    const records = await readRecords(wire.client);
     expect(records['ws-contended']?.runtime?.activation ?? null).toBeNull();
   });
 

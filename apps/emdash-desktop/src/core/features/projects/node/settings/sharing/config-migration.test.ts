@@ -1,75 +1,22 @@
+import {
+  emdashExecutableConfig,
+  type EmdashExecutableConfig,
+} from '@emdash/core/primitives/emdash-config/api';
 import { err, ok } from '@emdash/shared';
 import { describe, expect, it, vi } from 'vitest';
 import type { ProjectProvider } from '@core/features/projects/api/node/project-provider';
-import { nativePathFromHost } from '@core/primitives/desktop-runtime/api';
-import { filesClientScope } from '@core/services/runtime-broker/node/files';
 import {
   inspectProjectConfigMigrations,
   migrateProjectConfigFromProvider as migrateProjectConfigFromProviderWithWriter,
+  type ProjectConfigMigrationWriter,
 } from './config-migration';
+import { createFs, repoPath } from './testing';
 
 vi.mock('@emdash/shared/logger', () => ({
   log: {
     warn: vi.fn(),
   },
 }));
-
-const repoPath = '/repo';
-
-function createFs(initialFiles: Record<string, string>) {
-  const files = new Map(
-    Object.entries(initialFiles).map(([filePath, content]) => [
-      filePath.startsWith('/') ? filePath : `${repoPath}/${filePath}`,
-      content,
-    ])
-  );
-  const exists = vi.fn((filePath: string) => Promise.resolve(ok({ exists: files.has(filePath) })));
-  const readText = vi.fn((filePath: string) => {
-    const content = files.get(filePath);
-    if (content === undefined) {
-      return Promise.resolve(
-        err({
-          type: 'not-found' as const,
-          path: filePath,
-        })
-      );
-    }
-    return Promise.resolve(
-      ok({
-        content,
-        truncated: false,
-        totalSize: Buffer.byteLength(content),
-        etag: 'test-etag',
-      })
-    );
-  });
-  const writeText = vi.fn((filePath: string, content: string) => {
-    files.set(filePath, content);
-    return Promise.resolve(ok({ bytesWritten: Buffer.byteLength(content) }));
-  });
-  type AbsoluteKey = { path: Parameters<typeof nativePathFromHost>[0] };
-  const scope = filesClientScope(
-    {
-      fs: {
-        exists: ({ path }: AbsoluteKey) => exists(nativePathFromHost(path)),
-        readText: ({ path }: AbsoluteKey) => readText(nativePathFromHost(path)),
-        writeFile: ({ path, content }: AbsoluteKey & { content: string }) =>
-          writeText(nativePathFromHost(path), content).then((result) =>
-            result.success ? ok(undefined) : result
-          ),
-      },
-    } as never,
-    repoPath
-  );
-  return Object.assign(scope, {
-    exists,
-    readText,
-    writeText,
-    content(filePath: string) {
-      return files.get(filePath) ?? files.get(`${repoPath}/${filePath}`);
-    },
-  });
-}
 
 function createProject(files: ReturnType<typeof createFs>, settings: Record<string, unknown> = {}) {
   const join = (...parts: string[]) => parts.join('/').replace(/\/+/g, '/');
@@ -88,43 +35,24 @@ async function migrateProjectConfigFromProvider(
   request: {
     provider: 'conductor' | 'superset' | 'paseo' | 'codex';
     destination: 'local' | 'shared';
+    /** Defaults to what the import dialog would have shown. */
+    reviewedCommands?: EmdashExecutableConfig;
   }
 ) {
-  const settings = project.settings as {
-    get?: () => Promise<Record<string, unknown>>;
-    update?: (settings: Record<string, unknown>) => Promise<{ success: boolean }>;
-    patch?: (patch: { clearShareableFields: string[] }) => Promise<{ success: boolean }>;
-    patchPersonalConfig?: (patch: Record<string, unknown>) => Promise<{ success: boolean }>;
-    clearPersonalFields?: (fields: string[]) => Promise<{ success: boolean }>;
-  };
-  return migrateProjectConfigFromProviderWithWriter(project, request, {
-    patchPersonalConfig: async (patch) => {
-      if (settings.patchPersonalConfig) {
-        const result = await settings.patchPersonalConfig(patch);
-        return result.success ? ok() : err({ type: 'error' as const });
-      }
-      const current = (await settings.get?.()) ?? {};
-      const result = await settings.update?.({
-        ...current,
-        ...patch,
-        ...(patch.scripts
-          ? {
-              scripts: {
-                ...((current.scripts as Record<string, unknown> | undefined) ?? {}),
-                ...patch.scripts,
-              },
-            }
-          : {}),
-      });
-      return result?.success !== false ? ok() : err({ type: 'error' as const });
-    },
-    clearPersonalFields: async (fields) => {
-      const result = settings.clearPersonalFields
-        ? await settings.clearPersonalFields(fields)
-        : await settings.patch?.({ clearShareableFields: fields });
-      return result?.success !== false ? ok() : err({ type: 'error' as const });
-    },
-  });
+  const shown = (await inspectProjectConfigMigrations(project)).find(
+    (migration) => migration.provider === request.provider
+  );
+  const reviewedCommands =
+    request.reviewedCommands ?? emdashExecutableConfig(shown?.settings ?? {});
+  return migrateProjectConfigFromProviderWithWriter(
+    project,
+    { ...request, reviewedCommands },
+    {
+      patchPersonalConfig: async () => ok(),
+      clearPersonalFields: async () => ok(),
+      ...(project.settings as unknown as Partial<ProjectConfigMigrationWriter>),
+    }
+  );
 }
 
 describe('config migration', () => {
@@ -153,7 +81,10 @@ describe('config migration', () => {
         label: 'Conductor',
         files: ['conductor.json', '.worktreeinclude'],
         fields: ['scripts.setup', 'scripts.run', 'scripts.teardown', 'preservePatterns'],
-        unsupportedFields: ['runScriptMode', 'enterpriseDataPrivacy'],
+        settings: {
+          scripts: { setup: 'pnpm install', run: 'pnpm dev', teardown: 'pnpm cleanup' },
+          preservePatterns: ['.env', '.env.local', '!*.example'],
+        },
       },
     ]);
   });
@@ -169,12 +100,12 @@ describe('config migration', () => {
       }),
       '.worktreeinclude': '.env\n.env.local\n',
     });
-    const patch = vi.fn().mockResolvedValue({ success: true });
+    const clearPersonalFields = vi.fn().mockResolvedValue({ success: true });
 
-    const result = await migrateProjectConfigFromProvider(createProject(fs, { patch }), {
-      provider: 'conductor',
-      destination: 'shared',
-    });
+    const result = await migrateProjectConfigFromProvider(
+      createProject(fs, { clearPersonalFields }),
+      { provider: 'conductor', destination: 'shared' }
+    );
 
     expect(result.success).toBe(true);
     expect(JSON.parse(fs.content('.emdash.json') ?? '{}')).toEqual({
@@ -185,14 +116,12 @@ describe('config migration', () => {
       },
       preservePatterns: ['.env', '.env.local'],
     });
-    expect(patch).toHaveBeenCalledWith({
-      clearShareableFields: [
-        'scripts.setup',
-        'scripts.run',
-        'scripts.teardown',
-        'preservePatterns',
-      ],
-    });
+    expect(clearPersonalFields).toHaveBeenCalledWith([
+      'scripts.setup',
+      'scripts.run',
+      'scripts.teardown',
+      'preservePatterns',
+    ]);
   });
 
   it('does not import Conductor files to copy when .worktreeinclude is missing', async () => {
@@ -210,15 +139,15 @@ describe('config migration', () => {
         label: 'Conductor',
         files: ['conductor.json'],
         fields: ['scripts.setup'],
-        unsupportedFields: [],
+        settings: { scripts: { setup: 'pnpm install' } },
       },
     ]);
 
-    const patch = vi.fn().mockResolvedValue({ success: true });
-    const result = await migrateProjectConfigFromProvider(createProject(fs, { patch }), {
-      provider: 'conductor',
-      destination: 'shared',
-    });
+    const clearPersonalFields = vi.fn().mockResolvedValue({ success: true });
+    const result = await migrateProjectConfigFromProvider(
+      createProject(fs, { clearPersonalFields }),
+      { provider: 'conductor', destination: 'shared' }
+    );
 
     expect(result.success).toBe(true);
     expect(JSON.parse(fs.content('.emdash.json') ?? '{}')).toEqual({
@@ -226,9 +155,25 @@ describe('config migration', () => {
         setup: 'pnpm install',
       },
     });
-    expect(patch).toHaveBeenCalledWith({
-      clearShareableFields: ['scripts.setup'],
-    });
+    expect(clearPersonalFields).toHaveBeenCalledWith(['scripts.setup']);
+  });
+
+  it.each([
+    ['fails', err({ type: 'io', path: 'conductor.json', message: 'permission denied' })],
+    ['is truncated', ok({ content: '{"scripts":', truncated: true, totalSize: 204_801 })],
+  ])('still imports .worktreeinclude when reading conductor.json %s', async (_case, read) => {
+    const fs = createFs({ 'conductor.json': '{}', '.worktreeinclude': '.env\n' });
+    vi.mocked(fs.client.fs.readText).mockResolvedValueOnce(read as never);
+
+    await expect(inspectProjectConfigMigrations(createProject(fs))).resolves.toEqual([
+      {
+        provider: 'conductor',
+        label: 'Conductor',
+        files: ['.worktreeinclude'],
+        fields: ['preservePatterns'],
+        settings: { preservePatterns: ['.env'] },
+      },
+    ]);
   });
 
   it('imports Conductor settings into local project settings', async () => {
@@ -243,9 +188,7 @@ describe('config migration', () => {
     const patchPersonalConfig = vi.fn().mockResolvedValue({ success: true });
 
     const result = await migrateProjectConfigFromProvider(
-      createProject(fs, {
-        patchPersonalConfig,
-      }),
+      createProject(fs, { patchPersonalConfig }),
       { provider: 'conductor', destination: 'local' }
     );
 
@@ -274,7 +217,13 @@ describe('config migration', () => {
         label: 'Superset',
         files: ['.superset/config.json'],
         fields: ['scripts.setup', 'scripts.run', 'scripts.teardown'],
-        unsupportedFields: [],
+        settings: {
+          scripts: {
+            setup: 'bun install\ncp "$SUPERSET_ROOT_PATH/.env" .env',
+            run: './.superset/run.sh',
+            teardown: 'docker-compose down',
+          },
+        },
       },
     ]);
   });
@@ -287,12 +236,12 @@ describe('config migration', () => {
         teardown: ['docker-compose down'],
       }),
     });
-    const patch = vi.fn().mockResolvedValue({ success: true });
+    const clearPersonalFields = vi.fn().mockResolvedValue({ success: true });
 
-    const result = await migrateProjectConfigFromProvider(createProject(fs, { patch }), {
-      provider: 'superset',
-      destination: 'shared',
-    });
+    const result = await migrateProjectConfigFromProvider(
+      createProject(fs, { clearPersonalFields }),
+      { provider: 'superset', destination: 'shared' }
+    );
 
     expect(result.success).toBe(true);
     expect(JSON.parse(fs.content('.emdash.json') ?? '{}')).toEqual({
@@ -302,9 +251,11 @@ describe('config migration', () => {
         teardown: 'docker-compose down',
       },
     });
-    expect(patch).toHaveBeenCalledWith({
-      clearShareableFields: ['scripts.setup', 'scripts.run', 'scripts.teardown'],
-    });
+    expect(clearPersonalFields).toHaveBeenCalledWith([
+      'scripts.setup',
+      'scripts.run',
+      'scripts.teardown',
+    ]);
   });
 
   it('imports Superset settings into local project settings', async () => {
@@ -313,25 +264,17 @@ describe('config migration', () => {
         run: ['./.superset/run.sh'],
       }),
     });
-    const update = vi.fn().mockResolvedValue({ success: true });
+    const patchPersonalConfig = vi.fn().mockResolvedValue({ success: true });
 
     const result = await migrateProjectConfigFromProvider(
-      createProject(fs, {
-        get: vi.fn().mockResolvedValue({
-          scripts: {
-            setup: 'bun install',
-          },
-        }),
-        update,
-      }),
+      createProject(fs, { patchPersonalConfig }),
       { provider: 'superset', destination: 'local' }
     );
 
     expect(result.success).toBe(true);
     expect(fs.writeText).not.toHaveBeenCalled();
-    expect(update).toHaveBeenCalledWith({
+    expect(patchPersonalConfig).toHaveBeenCalledWith({
       scripts: {
-        setup: 'bun install',
         run: './.superset/run.sh',
       },
     });
@@ -386,13 +329,12 @@ describe('config migration', () => {
         label: 'Paseo',
         files: ['paseo.json'],
         fields: ['scripts.setup', 'scripts.teardown'],
-        unsupportedFields: [
-          'scripts.test.command',
-          'scripts.web.command',
-          'scripts.web.type',
-          'scripts.web.port',
-          'worktree.terminals',
-        ],
+        settings: {
+          scripts: {
+            setup: 'npm ci\ncp "$PASEO_SOURCE_CHECKOUT_PATH/.env" .env\nnpm run db:migrate',
+            teardown: 'npm run db:drop || true',
+          },
+        },
       },
     ]);
   });
@@ -410,12 +352,12 @@ describe('config migration', () => {
         },
       }),
     });
-    const patch = vi.fn().mockResolvedValue({ success: true });
+    const clearPersonalFields = vi.fn().mockResolvedValue({ success: true });
 
-    const result = await migrateProjectConfigFromProvider(createProject(fs, { patch }), {
-      provider: 'paseo',
-      destination: 'shared',
-    });
+    const result = await migrateProjectConfigFromProvider(
+      createProject(fs, { clearPersonalFields }),
+      { provider: 'paseo', destination: 'shared' }
+    );
 
     expect(result.success).toBe(true);
     expect(JSON.parse(fs.content('.emdash.json') ?? '{}')).toEqual({
@@ -424,9 +366,7 @@ describe('config migration', () => {
         teardown: 'rm -rf .cache',
       },
     });
-    expect(patch).toHaveBeenCalledWith({
-      clearShareableFields: ['scripts.setup', 'scripts.teardown'],
-    });
+    expect(clearPersonalFields).toHaveBeenCalledWith(['scripts.setup', 'scripts.teardown']);
   });
 
   it('imports Paseo settings into local project settings', async () => {
@@ -440,26 +380,18 @@ describe('config migration', () => {
         },
       }),
     });
-    const update = vi.fn().mockResolvedValue({ success: true });
+    const patchPersonalConfig = vi.fn().mockResolvedValue({ success: true });
 
     const result = await migrateProjectConfigFromProvider(
-      createProject(fs, {
-        get: vi.fn().mockResolvedValue({
-          scripts: {
-            teardown: 'docker compose down',
-          },
-        }),
-        update,
-      }),
+      createProject(fs, { patchPersonalConfig }),
       { provider: 'paseo', destination: 'local' }
     );
 
     expect(result.success).toBe(true);
     expect(fs.writeText).not.toHaveBeenCalled();
-    expect(update).toHaveBeenCalledWith({
+    expect(patchPersonalConfig).toHaveBeenCalledWith({
       scripts: {
         setup: 'npm ci',
-        teardown: 'docker compose down',
       },
     });
   });
@@ -517,7 +449,12 @@ describe('config migration', () => {
         label: 'Codex',
         files: ['.codex/environments/environment.toml'],
         fields: ['scripts.setup', 'scripts.teardown'],
-        unsupportedFields: ['actions.Run.command', 'actions.Run.icon'],
+        settings: {
+          scripts: {
+            setup: 'npm install\n        npm run build',
+            teardown: 'docker compose down',
+          },
+        },
       },
     ]);
   });
@@ -536,12 +473,12 @@ describe('config migration', () => {
         command = "npm test"
       `,
     });
-    const patch = vi.fn().mockResolvedValue({ success: true });
+    const clearPersonalFields = vi.fn().mockResolvedValue({ success: true });
 
-    const result = await migrateProjectConfigFromProvider(createProject(fs, { patch }), {
-      provider: 'codex',
-      destination: 'shared',
-    });
+    const result = await migrateProjectConfigFromProvider(
+      createProject(fs, { clearPersonalFields }),
+      { provider: 'codex', destination: 'shared' }
+    );
 
     expect(result.success).toBe(true);
     expect(JSON.parse(fs.content('.emdash.json') ?? '{}')).toEqual({
@@ -550,9 +487,7 @@ describe('config migration', () => {
         teardown: 'rm -rf .cache',
       },
     });
-    expect(patch).toHaveBeenCalledWith({
-      clearShareableFields: ['scripts.setup', 'scripts.teardown'],
-    });
+    expect(clearPersonalFields).toHaveBeenCalledWith(['scripts.setup', 'scripts.teardown']);
   });
 
   it('imports Codex local environment settings into local project settings', async () => {
@@ -562,26 +497,18 @@ describe('config migration', () => {
         script = "npm ci"
       `,
     });
-    const update = vi.fn().mockResolvedValue({ success: true });
+    const patchPersonalConfig = vi.fn().mockResolvedValue({ success: true });
 
     const result = await migrateProjectConfigFromProvider(
-      createProject(fs, {
-        get: vi.fn().mockResolvedValue({
-          scripts: {
-            teardown: 'docker compose down',
-          },
-        }),
-        update,
-      }),
+      createProject(fs, { patchPersonalConfig }),
       { provider: 'codex', destination: 'local' }
     );
 
     expect(result.success).toBe(true);
     expect(fs.writeText).not.toHaveBeenCalled();
-    expect(update).toHaveBeenCalledWith({
+    expect(patchPersonalConfig).toHaveBeenCalledWith({
       scripts: {
         setup: 'npm ci',
-        teardown: 'docker compose down',
       },
     });
   });
@@ -648,7 +575,6 @@ describe('config migration', () => {
       destination: 'shared',
     });
 
-    expect(result.success).toBe(false);
     expect(result).toEqual({
       success: false,
       error: {
@@ -657,6 +583,41 @@ describe('config migration', () => {
       },
     });
     expect(fs.writeText).not.toHaveBeenCalled();
+  });
+
+  it.each(['local', 'shared'] as const)(
+    'writes nothing to %s settings when the commands changed after they were shown',
+    async (destination) => {
+      const fs = createFs({ 'conductor.json': JSON.stringify({ scripts: { setup: 'swapped' } }) });
+      const patchPersonalConfig = vi.fn().mockResolvedValue({ success: true });
+
+      const result = await migrateProjectConfigFromProvider(
+        createProject(fs, { patchPersonalConfig }),
+        { provider: 'conductor', destination, reviewedCommands: { setup: 'pnpm install' } }
+      );
+
+      expect(result).toMatchObject({
+        success: false,
+        error: { message: expect.stringContaining('changed after they were shown') },
+      });
+      expect(fs.writeText).not.toHaveBeenCalled();
+      expect(patchPersonalConfig).not.toHaveBeenCalled();
+    }
+  );
+
+  it('leaves the personal layer alone when a shared import only partly succeeds', async () => {
+    const fs = createFs({ 'conductor.json': JSON.stringify({ scripts: { setup: 'x' } }) });
+    const patchPersonalConfig = vi.fn();
+    const result = await migrateProjectConfigFromProvider(
+      createProject(fs, {
+        patchPersonalConfig,
+        clearPersonalFields: vi.fn().mockResolvedValue({ success: false }),
+      }),
+      { provider: 'conductor', destination: 'shared' }
+    );
+
+    expect(result.success).toBe(false);
+    expect(patchPersonalConfig).not.toHaveBeenCalled();
   });
 
   it('returns an error for unknown providers', async () => {

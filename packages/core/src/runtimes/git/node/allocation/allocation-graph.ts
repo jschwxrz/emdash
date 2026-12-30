@@ -1,6 +1,7 @@
 import { toPendingLease, type Lease, type PendingLease, type Result } from '@emdash/shared';
 import { createResourceCache, type ResourceCache } from '@emdash/shared/concurrency';
 import { KeyedMutex } from '@emdash/shared/concurrency';
+import type { Logger } from '@emdash/shared/logger';
 import type { Clock } from '@emdash/shared/scheduling';
 import type { CheckoutSelector, GitResolutionError, RepositorySelector } from '#runtimes/git/api';
 import { CheckoutResource } from '#runtimes/git/node/checkout/checkout-resource';
@@ -26,13 +27,11 @@ export type GitAllocationGraphOptions = Readonly<{
   watcher: IWatchService;
   watchIgnoreGlobs?: readonly string[];
   identityResolver?: GitIdentityResolver;
-  objectStoreMutex?: KeyedMutex;
   idleTtlMs?: number;
-  aliasTtlMs?: number;
-  maxFileContentStates?: number;
   untrackedStats?: UntrackedStatsOptions;
   clock?: Clock;
   onError?: (context: string, error: unknown) => void;
+  logger?: Logger;
 }>;
 
 export class GitResolutionException extends Error {
@@ -52,13 +51,12 @@ export class GitAllocationGraph {
 
   constructor(private readonly options: GitAllocationGraphOptions) {
     const idleTtlMs = options.idleTtlMs ?? DEFAULT_IDLE_TTL_MS;
-    const objectStoreMutex = options.objectStoreMutex ?? new KeyedMutex();
+    const objectStoreMutex = new KeyedMutex();
     const onError = options.onError ?? (() => {});
     const contentWatchIgnore = workspaceContentWatchIgnore(options.watchIgnoreGlobs);
     this.ownsResolver = !options.identityResolver;
     this.resolver =
-      options.identityResolver ??
-      new CanonicalGitIdentityResolver({ exec: options.exec, aliasTtlMs: options.aliasTtlMs });
+      options.identityResolver ?? new CanonicalGitIdentityResolver({ exec: options.exec });
 
     this.repositories = createResourceCache({
       key: (identity: RepositoryIdentity) => identity.repositoryId,
@@ -66,10 +64,9 @@ export class GitAllocationGraph {
       onError: (error, id) => onError(`git repository ${id}`, error),
       create: async (identity, scope) => {
         const commands = new GitRepository({
-          identity,
           exec: bindGitDir(options.exec, identity.gitCommonDir),
         });
-        const resource = await RepositoryResource.create({
+        const resource = new RepositoryResource({
           identity,
           commands,
           watcher: options.watcher,
@@ -93,14 +90,14 @@ export class GitAllocationGraph {
           identity,
           exec: options.exec.withCwd(identity.checkoutRoot),
           untrackedStats: options.untrackedStats,
+          logger: options.logger,
         });
-        const resource = await CheckoutResource.create({
+        const resource = new CheckoutResource({
           identity,
           commands,
           repository,
           watcher: options.watcher,
           watchIgnore: contentWatchIgnore,
-          maxFileContentStates: options.maxFileContentStates,
           clock: options.clock,
           onError,
         });

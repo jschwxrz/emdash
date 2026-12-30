@@ -4,9 +4,9 @@ import type { ProjectSettingsDomains } from '../../../api/project-settings-page'
 import {
   areFormStatesEqual,
   effectiveAutoRunToggleValue,
+  environmentVariablesError,
   formToProjectSettingsDomainPatch,
   formToStoredGitSettings,
-  formToStoredIntegrationAccounts,
   getAvailableWriteFields,
   normalizeShareableFieldValue,
   projectSettingsDomainsToForm,
@@ -71,6 +71,7 @@ function domains(): ProjectSettingsDomains {
       },
       sources: { prepare: [], setup: [], run: [], teardown: [] },
       writeTargets: [],
+      teamConfigBlock: null,
     },
     fileHandling: {
       personal: { preservePatterns: ['.env.local'] },
@@ -187,6 +188,27 @@ describe('project settings form model', () => {
     });
   });
 
+  it.each([
+    [[{ key: 'A_1', value: 'x' }], null],
+    [[{ key: '', value: '' }], null],
+    [[{ key: ' PADDED ', value: 'x' }], null],
+    [[{ key: 'MY-VAR', value: '' }], '"MY-VAR" is not a valid name'],
+    [[{ key: '1A', value: 'x' }], '"1A" is not a valid name'],
+    [[{ key: ' ', value: 'x' }], 'Enter a name'],
+    [[{ key: '__proto__', value: 'x' }], '"__proto__" cannot be used'],
+    [
+      [
+        { key: 'A', value: 'x' },
+        { key: 'A ', value: 'y' },
+      ],
+      '"A" is set more than once',
+    ],
+  ])('explains environment variables that cannot be saved: %j', (variables, message) => {
+    const error = environmentVariablesError({ variables });
+    if (message === null) expect(error).toBeNull();
+    else expect(error).toContain(message);
+  });
+
   it('uses touched fields alone when live domains change during an edit', () => {
     const staleForm = projectSettingsDomainsToForm(domains(), [origin]);
     staleForm.gitIdentity.baseRemote = 'upstream';
@@ -282,18 +304,13 @@ describe('project settings form model', () => {
         baseRemote: 'origin',
         pushRemote: 'upstream',
       },
-      integrationAccounts: { github: { kind: 'none' }, jira: null },
       placement: { worktreeDirectory: ' ../worktrees ' },
     });
-    // Tombstoned entries (jira: null) never leak into the resolver preview.
     expect(formToStoredGitSettings(form)).toEqual({
       worktreeRoot: '../worktrees',
       defaultBranch: { remote: 'origin', branch: 'main' },
       baseRemote: 'origin',
       pushRemote: 'upstream',
-    });
-    expect(formToStoredIntegrationAccounts(form.integrationAccounts)).toEqual({
-      github: { kind: 'none' },
     });
   });
 

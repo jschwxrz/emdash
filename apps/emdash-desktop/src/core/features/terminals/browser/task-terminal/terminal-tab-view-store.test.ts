@@ -1,3 +1,4 @@
+import { toast } from '@emdash/ui/react/primitives';
 import { observable, runInAction } from 'mobx';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { TaskTerminalSelectionState } from '@core/features/tasks/contributions/mementos';
@@ -8,11 +9,8 @@ import type {
 } from '@core/features/terminals/api/browser/task-terminal/terminal-manager';
 import { TerminalTabViewStore } from '@core/features/terminals/api/browser/task-terminal/terminal-tab-view-store';
 import type { MementoHandle } from '@core/primitives/mementos/browser';
+import { handle } from '@core/primitives/mementos/browser/testing';
 import type { Terminal } from '@core/primitives/terminals/api';
-
-vi.mock('./terminal-manager', () => ({
-  TerminalManagerStore: class {},
-}));
 
 function makeTerminal(id: string, name = 'Terminal 1'): TerminalStore {
   return {
@@ -43,28 +41,12 @@ function makeLoadingManager(terminals: TerminalManagerStore['terminals']): Termi
 function makeHandle(
   initial: Partial<TaskTerminalSelectionState> = {}
 ): MementoHandle<TaskTerminalSelectionState> {
-  let value: TaskTerminalSelectionState = {
+  const value: TaskTerminalSelectionState = {
     version: '1',
     tabOrder: [],
     ...initial,
   };
-  return {
-    get value() {
-      return value;
-    },
-    ready: Promise.resolve(),
-    isPending: false,
-    hasStoredValue: true,
-    read: () => value,
-    update: (next) => {
-      value = typeof next === 'function' ? next(value) : next;
-    },
-    reset: async () => {},
-    flush: async () => {},
-    autoPersist: () =>
-      (() => {}) as ReturnType<MementoHandle<TaskTerminalSelectionState>['autoPersist']>,
-    dispose: async () => {},
-  };
+  return handle(value);
 }
 
 function registryEntries(): {
@@ -85,6 +67,29 @@ describe('TerminalTabViewStore', () => {
   afterEach(() => {
     terminalRegistry.release('task-1');
     registryEntries().delete('task-1');
+  });
+
+  it('failed close shows a toast', async () => {
+    const errorToast = vi.spyOn(toast, 'error').mockImplementation(() => 'toast');
+    const terminals = observable.map<string, TerminalStore>();
+    terminals.set('terminal-1', makeTerminal('terminal-1'));
+    const deleteTerminal = vi.fn(async () => {
+      throw new Error('Host unavailable');
+    });
+    const manager = Object.assign(makeManager(terminals), { deleteTerminal });
+    const view = new TerminalTabViewStore(makeHandle(), () => manager);
+    try {
+      view.removeTab('terminal-1');
+      await vi.waitFor(() =>
+        expect(errorToast).toHaveBeenCalledWith('Failed to close terminal', {
+          description: 'Host unavailable',
+        })
+      );
+      expect(deleteTerminal).toHaveBeenCalledWith('terminal-1');
+    } finally {
+      view.dispose();
+      errorToast.mockRestore();
+    }
   });
 
   it('syncs terminal ids when the terminal manager becomes available after construction', () => {

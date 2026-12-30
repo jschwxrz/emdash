@@ -5,7 +5,6 @@ import { Box } from '@/react/primitives/box';
 import { Button } from '@/react/primitives/button';
 import { ChatComposer } from '.';
 import type {
-  ComposerAgentOption,
   ComposerCollaborationModeOption,
   ComposerEffortOption,
   ComposerModelOption,
@@ -28,59 +27,19 @@ const MOCK_MODELS: Record<string, ComposerModelOption> = {
   'claude-opus-4': {
     name: 'Claude Opus 4',
     description: 'Most capable model for complex reasoning and nuanced tasks.',
-    modelFeatures: { contextWindowSize: 200_000, speed: 0.4, intelligence: 1 },
+    modelFeatures: { contextWindowSize: 200_000, speed: 2, intelligence: 5 },
   },
   'claude-sonnet-4-5': {
     name: 'Claude Sonnet 4.5',
     description: 'Excellent balance of speed and intelligence for everyday tasks.',
-    modelFeatures: { contextWindowSize: 200_000, speed: 0.75, intelligence: 0.85 },
+    modelFeatures: { contextWindowSize: 200_000, speed: 4, intelligence: 4 },
   },
   'gpt-4o': {
     name: 'GPT-4o',
     description: 'OpenAI flagship multimodal model.',
-    modelFeatures: { contextWindowSize: 128_000, speed: 0.7, intelligence: 0.9 },
+    modelFeatures: { contextWindowSize: 128_000, speed: 4, intelligence: 5 },
   },
 };
-
-function AgentDot({ color }: { color: string }) {
-  return (
-    <span
-      style={{
-        display: 'inline-block',
-        width: 16,
-        height: 16,
-        borderRadius: 4,
-        background: color,
-        flexShrink: 0,
-      }}
-    />
-  );
-}
-
-const MOCK_AGENTS: ComposerAgentOption[] = [
-  {
-    id: 'claude',
-    name: 'Claude',
-    icon: <AgentDot color="#d97706" />,
-    description: 'Anthropic Claude coding agent.',
-    groupLabel: 'Installed',
-  },
-  {
-    id: 'codex',
-    name: 'OpenAI Codex',
-    icon: <AgentDot color="#10b981" />,
-    description: 'OpenAI Codex CLI agent.',
-    groupLabel: 'Installed',
-  },
-  {
-    id: 'gemini',
-    name: 'Gemini CLI',
-    icon: <AgentDot color="#6366f1" />,
-    description: 'Google Gemini CLI agent.',
-    disabled: true,
-    groupLabel: 'Not installed',
-  },
-];
 
 // ── Mock @ mentions ───────────────────────────────────────────────────────────
 
@@ -340,8 +299,6 @@ interface PlaygroundArgs {
   disabled: boolean;
   isWorking: boolean;
   canSubmit: boolean;
-  showAgentSelector: boolean;
-  agentLocked: boolean;
   showModelSelector: boolean;
   showAttachButton: boolean;
   showNotice: boolean;
@@ -359,8 +316,6 @@ function ComposerPlayground(args: PlaygroundArgs) {
     disabled,
     isWorking,
     canSubmit,
-    showAgentSelector,
-    agentLocked,
     showModelSelector,
     showAttachButton,
     showNotice,
@@ -373,7 +328,6 @@ function ComposerPlayground(args: PlaygroundArgs) {
     showQueuedPrompts,
   } = args;
 
-  const [selectedAgent, setSelectedAgent] = useState('claude');
   const [selectedModel, setSelectedModel] = useState('claude-sonnet-4-5');
   const [dismissed, setDismissed] = useState(false);
   const [selectedPermissionMode, setSelectedPermissionMode] = useState('default');
@@ -424,10 +378,6 @@ function ComposerPlayground(args: PlaygroundArgs) {
         disabled={disabled}
         isWorking={isWorking}
         canSubmit={canSubmit}
-        agentOptions={showAgentSelector ? MOCK_AGENTS : null}
-        selectedAgent={selectedAgent}
-        onAgentChange={setSelectedAgent}
-        agentLocked={agentLocked}
         modelOptions={showModelSelector ? MOCK_MODELS : null}
         selectedModel={selectedModel}
         onModelChange={setSelectedModel}
@@ -437,7 +387,6 @@ function ComposerPlayground(args: PlaygroundArgs) {
         notice={notice}
         mentionProvider={mockMentionProvider}
         queryCommands={queryCommands}
-        onCommand={(item) => console.log('command:', item.id)}
         permissionModeOptions={showPermissionModeSelector ? MOCK_PERMISSION_MODES : null}
         selectedPermissionMode={selectedPermissionMode}
         onPermissionModeChange={setSelectedPermissionMode}
@@ -487,14 +436,6 @@ const meta: Meta<PlaygroundArgs> = {
       control: 'boolean',
       description: 'Session ready — when false, Send/Enter is blocked but typing is allowed.',
     },
-    showAgentSelector: {
-      control: 'boolean',
-      description: 'Render the agent selector in the toolbar.',
-    },
-    agentLocked: {
-      control: 'boolean',
-      description: 'When true (prompt has been sent), the agent button is disabled.',
-    },
     showModelSelector: {
       control: 'boolean',
       description: 'Render the model selector in the toolbar.',
@@ -536,8 +477,6 @@ const meta: Meta<PlaygroundArgs> = {
     disabled: false,
     isWorking: false,
     canSubmit: true,
-    showAgentSelector: true,
-    agentLocked: false,
     showModelSelector: true,
     showAttachButton: true,
     showNotice: false,

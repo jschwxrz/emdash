@@ -1,8 +1,10 @@
 import { hostRef, LOCAL_HOST_REF } from '@emdash/core/primitives/host/api';
 import { openFixture } from '@tooling/utils/db';
+import { makeRuntimes, unreachableRuntimes } from '@tooling/utils/workspace-removal-runtimes';
 import { eq } from 'drizzle-orm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createConversationRegistry } from '@core/features/conversations/api/node/registry';
+import { TaskService } from '@core/features/tasks/api/node/task-service';
 import {
   createWorkspaceRegistry,
   workspaceRegistryTable as workspaces,
@@ -15,10 +17,9 @@ import { deleteTask, WORKTREE_NOT_REMOVED, type TaskDeletionDependencies } from 
 
 /**
  * Task deletion as a plain function (operation-log retirement spec §3, §7): the
- * desktop-local stages complete immediately in one transaction, the host-artifact half
- * rides the workspace removal verbs (reachable → verb, unreachable → durable tombstone,
- * ADR 0006), and nothing submits to the operations kernel — the dependency surface has
- * no submitter at all. Ported from the retired delete-task-definition tests.
+ * desktop-local stages complete immediately in one transaction, and the host-artifact
+ * half rides the workspace removal verbs (reachable → verb; unreachable → the workspace
+ * row stays unchanged, no tombstone, for an explicit retry).
  */
 describe('deleteTask', () => {
   let fixture: Awaited<ReturnType<typeof openFixture>>;
@@ -97,35 +98,6 @@ describe('deleteTask', () => {
     registry.annotate(id, { taskId: 'task-1', projectId: 'project-1' });
   }
 
-  function makeRuntimes() {
-    const registry = {
-      deleteWorktree: vi.fn(async (_input: { workspaceId: string; deleteBranch: boolean }) => ({
-        success: true as const,
-        data: undefined,
-      })),
-      deleteWorkspace: vi.fn(async (_input: { workspaceId: string }) => ({
-        success: true as const,
-        data: undefined,
-      })),
-    };
-    const runtimes = {
-      client: vi.fn(async () => ({
-        success: true as const,
-        data: { workspaceRegistry: registry },
-      })),
-    };
-    return { registry, runtimes };
-  }
-
-  function unreachableRuntimes() {
-    return {
-      client: vi.fn(async () => ({
-        success: false as const,
-        error: { type: 'host-unreachable' as const, message: 'ssh down' },
-      })),
-    };
-  }
-
   function makeDependencies(runtimes: TaskDeletionDependencies['runtimes']) {
     const sessionCleanup = {
       resolve: vi.fn(async () => ({
@@ -154,7 +126,6 @@ describe('deleteTask', () => {
     };
     return {
       dependencies,
-      sessionCleanup,
       mementos,
       telemetry,
       evictFileSearchRoot,
@@ -207,6 +178,25 @@ describe('deleteTask', () => {
     }
   );
 
+  it('evicts the file-search root when snapshot sync purges the row during editor cleanup', async () => {
+    await seedTask();
+    const { runtimes } = makeRuntimes();
+    const { dependencies, evictFileSearchRoot, forgetEditorBuffers } = makeDependencies(runtimes);
+    let purged = 0;
+    forgetEditorBuffers.mockImplementationOnce(() => {
+      purged = createWorkspaceRegistry(fixture.db).purge(['workspace-1']);
+    });
+
+    const result = await deleteTask(dependencies, { taskId: 'task-1' });
+
+    expect(result.success).toBe(true);
+    expect(purged).toBe(1);
+    expect(evictFileSearchRoot).toHaveBeenCalledExactlyOnceWith(
+      hostFileRefFromNativePath('/repo/.worktrees/example', undefined).path,
+      LOCAL_HOST_REF
+    );
+  });
+
   it.each([
     ['local', undefined, LOCAL_HOST_REF],
     ['ssh', 'ssh-1', hostRef('remote', 'ssh-1')],
@@ -248,6 +238,7 @@ describe('deleteTask', () => {
     expect(registry.deleteWorktree).toHaveBeenCalledWith({
       workspaceId: 'workspace-1',
       deleteBranch: true,
+      branch: 'example',
     });
   });
 
@@ -277,11 +268,13 @@ describe('deleteTask', () => {
       success: false,
       error: { type: 'remove-failed', message: 'Directory not empty' },
     } as never);
-    const { dependencies, telemetry, forgetEditorBuffers } = makeDependencies(runtimes);
+    const { dependencies, telemetry, forgetEditorBuffers, evictFileSearchRoot } =
+      makeDependencies(runtimes);
 
     const result = await deleteTask(dependencies, { taskId: 'task-1', deleteBranch: true });
 
     expect(forgetEditorBuffers).not.toHaveBeenCalled();
+    expect(evictFileSearchRoot).not.toHaveBeenCalled();
     expect(result.success).toBe(false);
     if (result.success) return;
     expect(result.error.type).toBe(WORKTREE_NOT_REMOVED);
@@ -290,6 +283,64 @@ describe('deleteTask', () => {
     expect(telemetry.capture).toHaveBeenCalledWith('task_deleted', expect.anything());
     // The workspace row stays live, so the removal can be retried from the workspaces view.
     expect(createWorkspaceRegistry(fixture.db).getLive('workspace-1')).toBeDefined();
+  });
+
+  it('thrown worktree removal returns WORKTREE_NOT_REMOVED', async () => {
+    await seedTask();
+    const { registry, runtimes } = makeRuntimes();
+    registry.deleteWorktree.mockRejectedValueOnce(new Error('connection lost'));
+    const { dependencies, mementos } = makeDependencies(runtimes);
+
+    const result = await deleteTask(dependencies, { taskId: 'task-1' });
+
+    expect(result).toMatchObject({ success: false, error: { type: WORKTREE_NOT_REMOVED } });
+    if (!result.success) expect(result.error.message).toContain('connection lost');
+    expect(await fixture.db.select().from(tasks).where(eq(tasks.id, 'task-1'))).toHaveLength(0);
+    expect(mementos.deleteBySubject).toHaveBeenCalled();
+    // The workspace row stays live, so the removal can be retried from the workspaces view.
+    expect(createWorkspaceRegistry(fixture.db).getLive('workspace-1')).toBeDefined();
+  });
+
+  it('memento cleanup failure still reports deletion', async () => {
+    await seedTask();
+    const { runtimes } = makeRuntimes();
+    const { dependencies, mementos } = makeDependencies(runtimes);
+    mementos.deleteBySubject.mockResolvedValueOnce({
+      success: false,
+      error: { message: 'store locked' },
+    } as never);
+
+    const result = await deleteTask(dependencies, { taskId: 'task-1' });
+
+    expect(result).toEqual({ success: true, data: { worktreeRemoved: true } });
+    expect(await fixture.db.select().from(tasks).where(eq(tasks.id, 'task-1'))).toHaveLength(0);
+  });
+
+  it('file-search eviction failure still reports deletion and clears saved task state', async () => {
+    await seedTask();
+    const { runtimes } = makeRuntimes();
+    const { dependencies, mementos, evictFileSearchRoot } = makeDependencies(runtimes);
+    evictFileSearchRoot.mockRejectedValueOnce(new Error('file search gone'));
+
+    const result = await deleteTask(dependencies, { taskId: 'task-1' });
+
+    expect(result).toEqual({ success: true, data: { worktreeRemoved: true } });
+    expect(mementos.deleteBySubject).toHaveBeenCalled();
+  });
+
+  it('fires task:deleted when worktree removal throws', async () => {
+    await seedTask();
+    const { registry, runtimes } = makeRuntimes();
+    registry.deleteWorktree.mockRejectedValueOnce(new Error('connection lost'));
+    const { dependencies } = makeDependencies(runtimes);
+    const service = new TaskService({ db: fixture.db, deletion: dependencies } as never);
+    const deleted = vi.fn();
+    service.on('task:deleted', deleted);
+
+    const result = await service.deleteTasks('project-1', ['task-1']);
+
+    expect(result.worktreeErrors).toEqual([expect.stringContaining('connection lost')]);
+    expect(deleted).toHaveBeenCalledExactlyOnceWith('task-1', 'project-1');
   });
 
   it('cascades accepted conversation deletion as conversation-registry tombstones', async () => {
@@ -389,18 +440,6 @@ describe('deleteTask', () => {
     expect(registry.deleteWorktree).not.toHaveBeenCalled();
     expect(registry.deleteWorkspace).not.toHaveBeenCalled();
     expect(createWorkspaceRegistry(fixture.db).getLive('workspace-1')).toBeDefined();
-  });
-
-  it('kills sessions best-effort: a cleanup failure never blocks the deletion', async () => {
-    await seedTask();
-    const { runtimes } = makeRuntimes();
-    const { dependencies, sessionCleanup } = makeDependencies(runtimes);
-    sessionCleanup.resolve.mockRejectedValueOnce(new Error('runtime gone'));
-
-    const result = await deleteTask(dependencies, { taskId: 'task-1' });
-
-    expect(result.success).toBe(true);
-    expect(await fixture.db.select().from(tasks).where(eq(tasks.id, 'task-1'))).toHaveLength(0);
   });
 
   it('returns task-not-found for an unknown id without touching anything', async () => {

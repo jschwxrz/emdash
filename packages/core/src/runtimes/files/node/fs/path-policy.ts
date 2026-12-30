@@ -9,6 +9,8 @@ import {
 import type { FsError } from '#runtimes/files/api';
 import { toFsError } from '#runtimes/files/node/api/errors';
 
+const DRIVE_PREFIX = /^[A-Za-z]:/u;
+
 export type ResolvedEntryPath = {
   path: PortableRelativePath;
   absolutePath: string;
@@ -16,16 +18,11 @@ export type ResolvedEntryPath = {
 
 export type ResolvedFollowedPath = ResolvedEntryPath & {
   realPath: string;
-  outsideRoot: boolean;
 };
 
-export type ResolvedExistingEntryPath = ResolvedEntryPath & {
-  realParentPath: string;
-};
+export type ResolvedExistingEntryPath = ResolvedEntryPath;
 
-export type ResolvedDestinationPath = ResolvedEntryPath & {
-  canonicalParent: string;
-};
+export type ResolvedDestinationPath = ResolvedEntryPath;
 
 export class RootPathPolicy {
   constructor(readonly rootPath: string) {}
@@ -33,7 +30,8 @@ export class RootPathPolicy {
   resolveEntry(entryPath: string): Result<ResolvedEntryPath, FsError> {
     const normalized = normalizeRelativePath(entryPath);
     if (!normalized.success) return normalized;
-    const absolutePath = path.resolve(this.rootPath, ...normalized.data.split('/').filter(Boolean));
+    // Resolved as one path: Windows would read a later `C:name` segment of its own as a drive.
+    const absolutePath = path.resolve(this.rootPath, normalized.data);
     if (!containsPath(this.rootPath, absolutePath)) {
       return err(invalidPath(entryPath, 'Path resolves outside the workspace root'));
     }
@@ -49,7 +47,6 @@ export class RootPathPolicy {
       return ok({
         ...entry.data,
         realPath: canonical,
-        outsideRoot: !containsPath(this.rootPath, canonical),
       });
     } catch (error) {
       return err(toFsError(error, entry.data.path));
@@ -72,7 +69,7 @@ export class RootPathPolicy {
           invalidPath(entry.data.path, 'Entry parent resolves outside the workspace root')
         );
       }
-      return ok({ ...entry.data, realParentPath });
+      return ok(entry.data);
     } catch (error) {
       return err(toFsError(error, entry.data.path));
     }
@@ -93,7 +90,7 @@ export class RootPathPolicy {
         if (!containsPath(this.rootPath, canonicalParent)) {
           return err(invalidPath(entry.data.path, 'Destination parent resolves outside the root'));
         }
-        return ok({ ...entry.data, canonicalParent });
+        return ok(entry.data);
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
           return err(toFsError(error, entry.data.path));
@@ -119,11 +116,15 @@ export class RootPathPolicy {
 }
 
 export function normalizeRelativePath(input: string): Result<PortableRelativePath, FsError> {
-  if (/^[A-Za-z]:/u.test(input)) {
+  if (DRIVE_PREFIX.test(input)) {
     return err(invalidPath(input, 'Path must be relative to the workspace root'));
   }
-  const parsed = parsePortableRelativePath(input, { unicodeNormalization: 'preserve' });
+  const parsed = parsePortableRelativePath(input);
   if (!parsed.success) return err(invalidPath(input, parsed.error.message));
+  // Resolving `./` or `a/../` can move a drive prefix to the front.
+  if (DRIVE_PREFIX.test(parsed.data)) {
+    return err(invalidPath(input, 'Path must be relative to the workspace root'));
+  }
   if (path.sep === '\\' && parsed.data.includes('\\')) {
     return err(invalidPath(input, 'A Windows path segment cannot contain a backslash'));
   }

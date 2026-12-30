@@ -1,12 +1,6 @@
 /**
  * createClipboard — Solid primitive for copy-to-clipboard interactions.
  *
- * Returns { copied, copy } where:
- *   copied — a reactive accessor; true for `resetMs` ms after a successful copy.
- *   copy   — async function that writes text to the clipboard and sets copied.
- *
- * The reset timer is cleaned up on component disposal via onCleanup.
- *
  * @example
  * const { copied, copy } = createClipboard();
  * <button onClick={() => copy(text)}>
@@ -18,27 +12,33 @@ import { createSignal, onCleanup } from 'solid-js';
 
 export type ClipboardState = {
   copied: () => boolean;
+  failed: () => boolean;
   copy: (text: string) => void;
 };
 
 export function createClipboard(resetMs = 1500): ClipboardState {
-  const [copied, setCopied] = createSignal(false);
+  const [result, setResult] = createSignal<'copied' | 'failed' | null>(null);
   let resetTimer: ReturnType<typeof setTimeout> | undefined;
 
+  const show = (next: 'copied' | 'failed'): void => {
+    setResult(next);
+    if (resetTimer !== undefined) clearTimeout(resetTimer);
+    resetTimer = setTimeout(() => {
+      setResult(null);
+      resetTimer = undefined;
+    }, resetMs);
+  };
+
   const copy = (text: string): void => {
-    void navigator.clipboard.writeText(text).then(() => {
-      setCopied(true);
-      if (resetTimer !== undefined) clearTimeout(resetTimer);
-      resetTimer = setTimeout(() => {
-        setCopied(false);
-        resetTimer = undefined;
-      }, resetMs);
-    });
+    navigator.clipboard.writeText(text).then(
+      () => show('copied'),
+      () => show('failed')
+    );
   };
 
   onCleanup(() => {
     if (resetTimer !== undefined) clearTimeout(resetTimer);
   });
 
-  return { copied, copy };
+  return { copied: () => result() === 'copied', failed: () => result() === 'failed', copy };
 }

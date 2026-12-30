@@ -2,7 +2,7 @@ import { layout, measureNaturalWidth, prepare, prepareWithSegments } from '@chen
 import { ROW_H } from '@components/engine/row-metrics';
 import { CollapseHeader } from '@components/primitives/CollapseHeader';
 import { CollapsibleCard } from '@components/primitives/CollapsibleCard';
-import { IconTerminal } from '@components/primitives/icons';
+import { IconTerminal } from '@components/primitives/icons/IconTerminal';
 import type { MeasureCtx, RenderCtx } from '@core/define';
 import { defineUnit } from '@core/units';
 import { Show, createMemo } from 'solid-js';

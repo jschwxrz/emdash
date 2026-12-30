@@ -10,9 +10,9 @@ import {
   AgentPluginHost,
   createPluginRegistry,
   type CLIAgentPluginProvider,
-  type IHooksBehavior,
   type IPlugins,
 } from '#services/agent-plugins/api/plugins';
+import type { IHooksBehavior } from '#services/agent-plugins/api/plugins/capabilities/hooks';
 import { configRoots, envConfigRoot } from '#services/agent-plugins/api/plugins/helpers';
 import { AgentHookInstaller } from './hook-installer';
 
@@ -131,10 +131,7 @@ describe('AgentHookInstaller', () => {
         await fs.write(pluginPath, 'installed');
         return [pluginPath];
       },
-      uninstallPlugin: async (fs) => fs.delete(pluginPath),
       isPluginInstalled: async (fs) => fs.exists(pluginPath),
-      getPluginVersion: async () => '1',
-      getPluginPath: async () => pluginPath,
     };
     const installer = createInstaller(homeDir, { OPENCODE_CONFIG_DIR: configRoot }, [
       pluginProvider('plugin-agent', behavior),
@@ -147,12 +144,87 @@ describe('AgentHookInstaller', () => {
       'installed'
     );
   });
+
+  it('follows symlinked global hook config files when installation writes', async () => {
+    const homeDir = await makeTempDir();
+    const configRoot = path.join(homeDir, 'global-config');
+    const outsideRoot = path.join(homeDir, 'outside');
+    await nodeFs.mkdir(configRoot);
+    await nodeFs.mkdir(outsideRoot);
+    const configPath = path.join(configRoot, 'hooks.json');
+    const targetPath = path.join(outsideRoot, 'hooks.json');
+    await nodeFs.writeFile(targetPath, 'before');
+    await nodeFs.symlink(targetPath, configPath);
+    let installed = false;
+    const behavior = hookBehavior({
+      resolveConfigRoots: () => [configRoot],
+      getHooksInstalled: async () => installed,
+      writeHooks: async (fs) => {
+        await fs.write('hooks.json', 'installed');
+        installed = true;
+        return ['hooks.json'];
+      },
+    });
+    const installer = createInstaller(homeDir, {}, [hookProvider('global-hooks', behavior)]);
+
+    await expect(
+      installer.ensureHooksInstalled({ providerId: 'global-hooks', workspacePath: '/workspace' })
+    ).resolves.toBe(true);
+
+    expect(installed).toBe(true);
+    await expect(nodeFs.readFile(targetPath, 'utf8')).resolves.toBe('installed');
+    expect((await nodeFs.lstat(configPath)).isSymbolicLink()).toBe(true);
+  });
+
+  it('does not follow symlinked workspace hook files when installation writes', async () => {
+    const homeDir = await makeTempDir();
+    const workspaceRoot = path.join(homeDir, 'workspace');
+    const outsideRoot = path.join(homeDir, 'outside');
+    await nodeFs.mkdir(workspaceRoot);
+    await nodeFs.mkdir(outsideRoot);
+    await nodeFs.writeFile(path.join(outsideRoot, 'hooks.json'), 'outside');
+    await nodeFs.symlink(
+      path.join(outsideRoot, 'hooks.json'),
+      path.join(workspaceRoot, 'hooks.json')
+    );
+    let installed = false;
+    const writeHooks = vi.fn(async (fs) => {
+      await fs.write('hooks.json', 'installed');
+      installed = true;
+      return ['hooks.json'];
+    });
+    const behavior = hookBehavior({
+      resolveConfigRoots: () => [workspaceRoot],
+      getHooksInstalled: async () => installed,
+      writeHooks,
+    });
+    const installer = createInstaller(homeDir, {}, [
+      hookProvider('workspace-hooks', behavior, 'workspace'),
+    ]);
+
+    await expect(
+      installer.ensureHooksInstalled({
+        providerId: 'workspace-hooks',
+        workspacePath: workspaceRoot,
+      })
+    ).resolves.toBe(true);
+
+    expect(writeHooks).toHaveBeenCalledOnce();
+    await expect(nodeFs.readFile(path.join(outsideRoot, 'hooks.json'), 'utf8')).resolves.toBe(
+      'outside'
+    );
+    await expect(nodeFs.readFile(path.join(workspaceRoot, 'hooks.json'), 'utf8')).resolves.toBe(
+      'installed'
+    );
+    expect((await nodeFs.lstat(path.join(workspaceRoot, 'hooks.json'))).isSymbolicLink()).toBe(
+      false
+    );
+  });
 });
 
 function hookBehavior(overrides: Partial<IHooksBehavior>): IHooksBehavior {
   return {
     resolveConfigRoots: () => ['/tmp/test-hooks'],
-    readHooks: async () => [],
     writeHooks: async () => [],
     deleteHooks: async () => {},
     getHooksInstalled: async (fs) => fs.exists('hooks.json'),
@@ -160,11 +232,15 @@ function hookBehavior(overrides: Partial<IHooksBehavior>): IHooksBehavior {
   };
 }
 
-function hookProvider(id: string, behavior: IHooksBehavior): CLIAgentPluginProvider {
+function hookProvider(
+  id: string,
+  behavior: IHooksBehavior,
+  scope: 'global' | 'workspace' = 'global'
+): CLIAgentPluginProvider {
   return {
     metadata: { id, name: id, description: id, websiteUrl: 'https://example.com' },
     capabilities: {
-      hooks: { kind: 'config', scope: 'global', supportedEvents: ['start'] },
+      hooks: { kind: 'config', scope, supportedEvents: ['start'] },
       prompt: { kind: 'argv' },
       hostDependency: { id, binaryNames: [id] },
     },
@@ -229,7 +305,6 @@ function fakeDependencies(): HostDependencyResolver {
 
 function fakeExec(): IExecutionContext {
   return {
-    supportsLocalSpawn: false,
     exec: async () => ({ stdout: '', stderr: '' }),
     execStreaming: async () => ({ exitCode: 0 }),
     dispose() {},

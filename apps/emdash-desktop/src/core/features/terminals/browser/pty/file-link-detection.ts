@@ -1,8 +1,12 @@
 import type { ILink } from '@xterm/xterm';
+import { columnMapForLine, lineFillsWidth } from './terminal-cell-columns';
 
-// Lookbehind on `:` keeps URLs (`https://...`) with WebLinksAddon.
-const FILE_PATH_PATTERN =
-  '(?<![\\w\\-./@:])(~/|/|\\.{1,2}/)?(?:[\\w\\-.@]+/)+[\\w\\-.@]+\\.[a-zA-Z][a-zA-Z0-9]{0,9}\\b';
+// Route folders such as `[id]`, `[[...slug]]` and `(auth)` are part of a path.
+const PATH_NAME = '(?:[\\w\\-.@]|\\[{1,2}[\\w\\-.@]+\\]{1,2}|\\([\\w\\-.@]+\\))+';
+// Lookbehind on `:` keeps URLs (`https://...`) with WebLinksAddon. The lookahead keeps a log tag
+// such as `[vite]` out of the path after it.
+const FILE_PATH_PATTERN = `(?<![\\w\\-./@:])(?:~/|/|\\.{1,2}/|(?=[\\w\\-.@]))(?:${PATH_NAME}/)+${PATH_NAME}\\.[a-zA-Z][a-zA-Z0-9]{0,9}\\b`;
+const ROUTE_FOLDER_PATTERN = /(?<=\/)(?:\[{1,2}[\w\-.@]+\]{1,2}|\([\w\-.@]+\))/g;
 const URL_PROTOCOL_PATTERN = /[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
 const MAX_WRAPPED_LINE_LENGTH = 4096;
 
@@ -21,10 +25,12 @@ export type FileLinkMatch = {
   isExternal: boolean;
 };
 
-type LogicalLine = {
+/** Rows of the buffer read as one text. */
+export type LogicalLine = {
   startBufferIndex: number;
   lineTexts: string[];
-  lineStartColumns: number[];
+  /** Per row, the 1-based cell column of an offset in that row's `lineTexts` entry. */
+  columnForOffsetOnLine: Array<(offset: number) => number>;
   text: string;
 };
 
@@ -76,7 +82,7 @@ function getWrappedLogicalLine(buffer: BufferLike, bufferIndex: number): Logical
   }
 
   const lineTexts: string[] = [];
-  const lineStartColumns: number[] = [];
+  const columnForOffsetOnLine: Array<(offset: number) => number> = [];
   let currentIndex = startBufferIndex;
   let totalLength = 0;
   while (true) {
@@ -85,7 +91,7 @@ function getWrappedLogicalLine(buffer: BufferLike, bufferIndex: number): Logical
 
     const text = currentLine.translateToString(true);
     lineTexts.push(text);
-    lineStartColumns.push(0);
+    columnForOffsetOnLine.push(columnMapForLine(currentLine));
     totalLength += text.length;
     if (totalLength > MAX_WRAPPED_LINE_LENGTH) return null;
 
@@ -97,7 +103,7 @@ function getWrappedLogicalLine(buffer: BufferLike, bufferIndex: number): Logical
   return expandHardLineBreakPathContinuations(buffer, {
     startBufferIndex,
     lineTexts,
-    lineStartColumns,
+    columnForOffsetOnLine,
     text: lineTexts.join(''),
   });
 }
@@ -112,11 +118,14 @@ function expandHardLineBreakPathContinuations(
   const previousLine = previousBufferLine?.isWrapped
     ? undefined
     : previousBufferLine?.translateToString(true);
+  // A program that breaks a path at the terminal's edge fills the row. A shorter row, such as one
+  // of a list of paths, ends where its own text ends.
   if (
     firstLine !== undefined &&
+    previousBufferLine !== undefined &&
     previousLine !== undefined &&
-    endsWithPathContinuation(previousLine) &&
-    startsWithPathContinuation(firstLine)
+    lineFillsWidth(previousBufferLine) &&
+    continuesPath(previousLine, firstLine)
   ) {
     expanded = {
       startBufferIndex: expanded.startBufferIndex - 1,
@@ -125,10 +134,10 @@ function expandHardLineBreakPathContinuations(
         trimPathContinuationStart(firstLine),
         ...expanded.lineTexts.slice(1),
       ],
-      lineStartColumns: [
-        0,
-        countLeadingWhitespace(firstLine),
-        ...expanded.lineStartColumns.slice(1),
+      columnForOffsetOnLine: [
+        columnMapForLine(previousBufferLine),
+        skipOffsets(expanded.columnForOffsetOnLine[0], countLeadingWhitespace(firstLine)),
+        ...expanded.columnForOffsetOnLine.slice(1),
       ],
       text: '',
     };
@@ -136,22 +145,48 @@ function expandHardLineBreakPathContinuations(
   }
 
   const lastLineIndex = expanded.startBufferIndex + expanded.lineTexts.length - 1;
-  const nextLine = buffer.getLine(lastLineIndex + 1)?.translateToString(true);
+  const lastBufferLine = buffer.getLine(lastLineIndex);
+  const nextBufferLine = buffer.getLine(lastLineIndex + 1);
+  const nextLine = nextBufferLine?.translateToString(true);
   if (
+    lastBufferLine !== undefined &&
+    nextBufferLine !== undefined &&
     nextLine !== undefined &&
-    endsWithPathContinuation(expanded.text) &&
-    startsWithPathContinuation(nextLine)
+    lineFillsWidth(lastBufferLine) &&
+    continuesPath(expanded.text, nextLine)
   ) {
     const trimmedNextLine = trimPathContinuationStart(nextLine);
     expanded = {
       startBufferIndex: expanded.startBufferIndex,
       lineTexts: [...expanded.lineTexts, trimmedNextLine],
-      lineStartColumns: [...expanded.lineStartColumns, countLeadingWhitespace(nextLine)],
+      columnForOffsetOnLine: [
+        ...expanded.columnForOffsetOnLine,
+        skipOffsets(columnMapForLine(nextBufferLine), countLeadingWhitespace(nextLine)),
+      ],
       text: expanded.text + trimmedNextLine,
     };
   }
 
   return expanded.text.length > MAX_WRAPPED_LINE_LENGTH ? logicalLine : expanded;
+}
+
+function skipOffsets(
+  columnForOffset: ((offset: number) => number) | undefined,
+  skipped: number
+): (offset: number) => number {
+  return (offset) => columnForOffset?.(offset + skipped) ?? offset + skipped + 1;
+}
+
+function continuesPath(previous: string, next: string): boolean {
+  // Read a route folder as a plain name, also when the break is inside it.
+  const joined = (previous + trimPathContinuationStart(next)).replace(
+    ROUTE_FOLDER_PATTERN,
+    (folder) => '_'.repeat(folder.length)
+  );
+  return (
+    endsWithPathContinuation(joined.slice(0, previous.length)) &&
+    startsWithPathContinuation(joined.slice(previous.length))
+  );
 }
 
 function endsWithPathContinuation(text: string): boolean {
@@ -160,8 +195,7 @@ function endsWithPathContinuation(text: string): boolean {
 }
 
 function startsWithPathContinuation(text: string): boolean {
-  const trimmed = trimPathContinuationStart(text);
-  return /^[\w.\-@]+(?:\/|[\w.\-@]*\.[a-zA-Z][a-zA-Z0-9]{0,9}\b)/.test(trimmed);
+  return /^[\w.\-@]+(?:\/|[\w.\-@]*\.[a-zA-Z][a-zA-Z0-9]{0,9}\b)/.test(text);
 }
 
 function trimPathContinuationStart(text: string): string {
@@ -177,7 +211,7 @@ function trailingToken(text: string): string {
   return match?.[0] ?? '';
 }
 
-function mapOffsetRangeToBufferRange(
+export function mapOffsetRangeToBufferRange(
   logicalLine: LogicalLine,
   startOffset: number,
   endOffset: number
@@ -201,15 +235,15 @@ function mapOffsetRangeToVisibleBufferRanges(
     const segmentStartOffset = Math.max(startOffset, lineStartOffset);
     const segmentEndOffset = Math.min(endOffset, lineEndOffset);
     if (segmentStartOffset < segmentEndOffset) {
-      const xOffset = logicalLine.lineStartColumns[lineIndex] ?? 0;
+      const columnFor = skipOffsets(logicalLine.columnForOffsetOnLine[lineIndex], 0);
       const y = logicalLine.startBufferIndex + lineIndex + 1;
       ranges.push({
         start: {
-          x: xOffset + segmentStartOffset - lineStartOffset + 1,
+          x: columnFor(segmentStartOffset - lineStartOffset),
           y,
         },
         end: {
-          x: xOffset + segmentEndOffset - lineStartOffset,
+          x: columnFor(segmentEndOffset - lineStartOffset - 1),
           y,
         },
       });
@@ -236,7 +270,7 @@ function mapOffsetToBufferPosition(
     const lineLength = logicalLine.lineTexts[lineIndex]?.length ?? 0;
     if (remaining < lineLength) {
       return {
-        x: (logicalLine.lineStartColumns[lineIndex] ?? 0) + remaining + 1,
+        x: logicalLine.columnForOffsetOnLine[lineIndex]?.(remaining) ?? remaining + 1,
         y: logicalLine.startBufferIndex + lineIndex + 1,
       };
     }

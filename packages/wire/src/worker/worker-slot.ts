@@ -1,10 +1,15 @@
 import { createEmitter, type Unsubscribe } from '@emdash/shared';
 import { type Run, type Scope } from '@emdash/shared/concurrency';
 import type { Logger } from '@emdash/shared/logger';
-import { retrySchedule, runWithTimeout, systemClock, type Clock } from '@emdash/shared/scheduling';
+import {
+  monotonicClock,
+  retrySchedule,
+  runWithTimeout,
+  type Clock,
+} from '@emdash/shared/scheduling';
 import type { ContractClient } from '../api/client';
-import { connect, type Connection } from '../api/connect';
-import type { Contract, ContractDefinitions } from '../api/define';
+import { connect } from '../api/connect';
+import type { ContractDefinitions } from '../api/define';
 import { client as createClient } from '../rpc/client';
 import { WorkerLink } from './link';
 import { forwardWorkerLogs } from './logging';
@@ -21,6 +26,7 @@ import type {
 
 const DEFAULT_READY_TIMEOUT_MS = 10_000;
 const DEFAULT_SHUTDOWN_GRACE_MS = 1_000;
+const DEFAULT_STABLE_RESET_MS = 60_000;
 
 export const DEFAULT_WORKER_SUPERVISION: WorkerSupervision = {
   restart: 'on-failure',
@@ -33,15 +39,19 @@ export type WorkerSlotOptions<Defs extends ContractDefinitions> = {
   processSpawner: WorkerProcessSpawner;
   clock?: Clock;
   logger: Logger;
-  defaultSupervision?: WorkerSupervision;
   defaultReadyTimeoutMs?: number;
-  defaultShutdownGraceMs?: number;
 };
 
 type CurrentGeneration = {
   generation: number;
   process: WorkerProcess;
   exit: Promise<ProcessExit>;
+};
+
+/** Retries used by one supervisor, and when its current generation became ready. */
+type RetryBudget = {
+  attempt: number;
+  readyAt: number | undefined;
 };
 
 class WorkerExitedBeforeReady extends Error {
@@ -66,10 +76,9 @@ class WorkerSpawnFailed extends WorkerExitedBeforeReady {
 }
 
 export class WorkerSlot<Defs extends ContractDefinitions> implements WireWorker<Defs> {
-  private readonly link = new WorkerLink();
+  private link = new WorkerLink();
   private readonly stateEmitter = createEmitter<WireWorkerState>();
-  private readonly connection: Connection;
-  private readonly stableClient: ContractClient<Defs>;
+  private stableClient: ContractClient<Defs>;
   private readonly clock: Clock;
   private readonly supervision: WorkerSupervision;
   private stateValue: WireWorkerState = { kind: 'idle' };
@@ -82,23 +91,14 @@ export class WorkerSlot<Defs extends ContractDefinitions> implements WireWorker<
   private disposed = false;
 
   constructor(private readonly options: WorkerSlotOptions<Defs>) {
-    this.clock = options.clock ?? systemClock;
-    this.supervision =
-      options.definition.supervision ?? options.defaultSupervision ?? DEFAULT_WORKER_SUPERVISION;
-    this.connection = connect(this.link, {
-      instrumentation: options.definition.instrumentation,
-      clock: this.clock,
-    });
-    this.stableClient = createClient(options.definition.contract, this.connection);
+    this.clock = options.clock ?? monotonicClock;
+    this.supervision = options.definition.supervision ?? DEFAULT_WORKER_SUPERVISION;
+    this.stableClient = this.connectClient();
     options.scope.add(() => this.dispose());
   }
 
   get name(): string {
     return this.options.definition.name;
-  }
-
-  get contract(): Contract<Defs> {
-    return this.options.definition.contract;
   }
 
   get state(): WireWorkerState {
@@ -119,16 +119,24 @@ export class WorkerSlot<Defs extends ContractDefinitions> implements WireWorker<
       });
       void this.transition(async () => {
         if (!this.supervisor || this.supervisor.signal.aborted) {
-          this.supervisor = this.options.scope.run(
+          // The client of a failed worker stays failed: start over with a new one.
+          if (this.link.failed && !this.disposed) {
+            this.link = new WorkerLink();
+            this.stableClient = this.connectClient();
+          }
+          const supervisor = this.options.scope.run(
             'supervise',
-            async (signal) => {
-              try {
-                await this.supervise(signal);
-              } finally {
-                this.supervisor = undefined;
-              }
-            },
+            async (signal) => await this.supervise(signal),
             { onFailure: 'report' }
+          );
+          this.supervisor = supervisor;
+          void supervisor.exit.then(
+            () => {
+              if (this.supervisor === supervisor) this.supervisor = undefined;
+            },
+            () => {
+              if (this.supervisor === supervisor) this.supervisor = undefined;
+            }
           );
         }
       });
@@ -150,11 +158,6 @@ export class WorkerSlot<Defs extends ContractDefinitions> implements WireWorker<
     });
   }
 
-  async restart(_reason?: unknown): Promise<void> {
-    await this.stop();
-    await this.ready();
-  }
-
   onStateChanged(cb: (state: WireWorkerState) => void): Unsubscribe {
     return this.stateEmitter.subscribe(cb);
   }
@@ -167,49 +170,80 @@ export class WorkerSlot<Defs extends ContractDefinitions> implements WireWorker<
     this.setState({ kind: 'disposed' });
   }
 
+  private connectClient(): ContractClient<Defs> {
+    return createClient(
+      this.options.definition.contract,
+      connect(this.link, { clock: this.clock })
+    );
+  }
+
   private async supervise(signal: AbortSignal): Promise<void> {
-    let attempt = 0;
+    const budget: RetryBudget = { attempt: 0, readyAt: undefined };
     for (;;) {
       if (signal.aborted || this.disposed) return;
       const generation = ++this.generation;
+      budget.readyAt = undefined;
       try {
-        const exit = await this.runGeneration(generation, attempt, signal);
+        const exit = await this.runGeneration(generation, budget, signal);
         if (signal.aborted || this.disposed) return;
-        const delay = this.retryDelay(exit, attempt);
+        const delay = this.retryDelay(exit, budget.attempt);
         if (delay === undefined) {
-          this.setState({ kind: 'failed', attempts: attempt + 1, lastExit: exit });
-          this.rejectReadyWaiters(new WorkerExitedBeforeReady(exit));
+          const error = new Error(
+            `Worker '${this.name}' exited (code ${exit.code}, signal ${exit.signal ?? null})`
+          );
+          this.fail({ kind: 'failed', attempts: budget.attempt + 1, lastExit: exit }, error);
           return;
         }
-        this.setState({ kind: 'restarting', generation, attempt, lastExit: exit });
+        this.setState({
+          kind: 'restarting',
+          generation,
+          attempt: budget.attempt,
+          lastExit: exit,
+        });
         await this.clock.sleep(delay, { signal, unref: true });
-        attempt += 1;
+        budget.attempt += 1;
       } catch (error) {
         if (signal.aborted || this.disposed) return;
         if (error instanceof WorkerExitedBeforeReady) {
-          const delay = this.retryDelay(error.exit, attempt);
+          const delay = this.retryDelay(error.exit, budget.attempt);
           if (delay === undefined) {
-            this.setState({ kind: 'failed', attempts: attempt + 1, lastExit: error.exit });
-            this.rejectReadyWaiters(error);
+            this.fail(
+              { kind: 'failed', attempts: budget.attempt + 1, lastExit: error.exit },
+              error
+            );
             return;
           }
-          this.setState({ kind: 'restarting', generation, attempt, lastExit: error.exit });
+          this.setState({
+            kind: 'restarting',
+            generation,
+            attempt: budget.attempt,
+            lastExit: error.exit,
+          });
           await this.clock.sleep(delay, { signal, unref: true });
-          attempt += 1;
+          budget.attempt += 1;
           continue;
         }
-        this.setState({ kind: 'failed', attempts: attempt + 1, error });
-        this.rejectReadyWaiters(error);
+        this.fail({ kind: 'failed', attempts: budget.attempt + 1, error }, error);
         return;
       }
     }
   }
 
+  /** Supervision gave up: everything waiting on this worker fails now, with the cause. */
+  private fail(state: Extract<WireWorkerState, { kind: 'failed' }>, error: unknown): void {
+    // Cleared here, not when the run settles, so a ready() from an observer starts over.
+    this.supervisor = undefined;
+    this.link.fail(error);
+    this.rejectReadyWaiters(error);
+    this.setState(state);
+  }
+
   private async runGeneration(
     generation: number,
-    attempt: number,
+    budget: RetryBudget,
     signal: AbortSignal
   ): Promise<ProcessExit> {
+    const { attempt } = budget;
     const generationScope = this.options.scope.child(`generation:${generation}`);
     let process: WorkerProcess | undefined;
     let exit: Promise<ProcessExit> | undefined;
@@ -229,7 +263,9 @@ export class WorkerSlot<Defs extends ContractDefinitions> implements WireWorker<
         });
         throw new WorkerSpawnFailed(error);
       }
-      exit = this.waitForExit(generation, process);
+      exit = this.waitForExit(generation, process, budget);
+      // Stopped while spawning: a replacement generation may already own the link.
+      signal.throwIfAborted();
       this.current = { generation, process, exit };
       this.link.attach(generation, process);
       generationScope.add(
@@ -249,6 +285,7 @@ export class WorkerSlot<Defs extends ContractDefinitions> implements WireWorker<
         }),
       ]).finally(() => readyWait.abort());
 
+      budget.readyAt = this.clock.now();
       this.link.markReady(generation);
       this.setState({ kind: 'ready', generation, attempt, pid: process.pid });
       this.resolveReadyWaiters();
@@ -270,7 +307,8 @@ export class WorkerSlot<Defs extends ContractDefinitions> implements WireWorker<
       }
       throw error;
     } finally {
-      if (signal.aborted && process && !stopped) await this.stopProcess(process, generation, exit);
+      if (signal.aborted && process && exit && !stopped)
+        await this.stopProcess(process, generation, exit);
       if (this.current?.generation === generation) this.current = undefined;
       await generationScope.dispose();
     }
@@ -310,11 +348,21 @@ export class WorkerSlot<Defs extends ContractDefinitions> implements WireWorker<
     });
   }
 
-  private waitForExit(generation: number, process: WorkerProcess): Promise<ProcessExit> {
+  private waitForExit(
+    generation: number,
+    process: WorkerProcess,
+    budget: RetryBudget
+  ): Promise<ProcessExit> {
     return new Promise((resolve) => {
       const unsubscribe = process.onExit((exit) => {
         unsubscribe();
-        const level = this.shouldRestart(exit, this.retryAttempt())
+        if (
+          budget.readyAt !== undefined &&
+          this.clock.now() - budget.readyAt >= this.stableResetMs()
+        ) {
+          budget.attempt = 0;
+        }
+        const level = this.shouldRestart(exit, budget.attempt)
           ? 'warn'
           : exit.code
             ? 'error'
@@ -332,37 +380,31 @@ export class WorkerSlot<Defs extends ContractDefinitions> implements WireWorker<
   private async stopCurrentGeneration(): Promise<void> {
     const current = this.current;
     if (!current) return;
-    const process = current.process;
-    const exit = current.exit.catch(() => undefined);
-    await this.stopProcess(process, current.generation, exit);
+    await this.stopProcess(current.process, current.generation, current.exit);
   }
 
   private async stopProcess(
     process: WorkerProcess,
     generation: number,
-    exit: Promise<ProcessExit | undefined> = this.current?.exit.catch(() => undefined) ??
-      Promise.resolve(undefined)
+    exit: Promise<ProcessExit>
   ): Promise<void> {
     try {
       process.send(WORKER_SHUTDOWN_SIGNAL);
     } catch {}
 
     const grace = new AbortController();
-    await Promise.race([
-      exit,
+    const exited = await Promise.race([
+      exit.then(() => true),
       this.clock
         .sleep(this.shutdownGraceMs(), { unref: true, signal: grace.signal })
-        .catch(() => undefined),
+        .then(() => false)
+        .catch(() => false),
     ]);
     grace.abort();
 
-    if (this.current?.generation === generation) await process.kill();
+    // Even when a newer generation is current: nothing else would ever kill this one.
+    if (!exited) await process.kill();
     this.link.detach(generation);
-  }
-
-  private retryAttempt(): number {
-    const state = this.stateValue;
-    return 'attempt' in state ? state.attempt : 0;
   }
 
   private retryDelay(exit: ProcessExit, attempt: number): number | undefined {
@@ -377,12 +419,13 @@ export class WorkerSlot<Defs extends ContractDefinitions> implements WireWorker<
     return this.supervision.schedule.delayFor(attempt) !== undefined;
   }
 
+  private stableResetMs(): number {
+    if (this.supervision.restart !== 'on-failure') return DEFAULT_STABLE_RESET_MS;
+    return this.supervision.stableResetMs ?? DEFAULT_STABLE_RESET_MS;
+  }
+
   private shutdownGraceMs(): number {
-    return (
-      this.options.definition.shutdownGraceMs ??
-      this.options.defaultShutdownGraceMs ??
-      DEFAULT_SHUTDOWN_GRACE_MS
-    );
+    return this.options.definition.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS;
   }
 
   private setState(state: WireWorkerState): void {
@@ -427,7 +470,6 @@ function waitForAbort(signal: AbortSignal): Promise<unknown> {
 
 type Deferred<T> = {
   readonly promise: Promise<T>;
-  readonly settled: boolean;
   resolve(value: T): void;
   reject(error: unknown): void;
 };
@@ -435,25 +477,9 @@ type Deferred<T> = {
 function createDeferred<T>(): Deferred<T> {
   let resolve: (value: T) => void = () => {};
   let reject: (error: unknown) => void = () => {};
-  let settled = false;
   const promise = new Promise<T>((promiseResolve, promiseReject) => {
-    resolve = (value) => {
-      if (settled) return;
-      settled = true;
-      promiseResolve(value);
-    };
-    reject = (error) => {
-      if (settled) return;
-      settled = true;
-      promiseReject(error);
-    };
+    resolve = promiseResolve;
+    reject = promiseReject;
   });
-  return {
-    promise,
-    get settled() {
-      return settled;
-    },
-    resolve,
-    reject,
-  };
+  return { promise, resolve, reject };
 }

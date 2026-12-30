@@ -27,7 +27,6 @@ describe('machineFormSchema', () => {
     const result = machineFormSchema.safeParse({
       ...baseValues,
       authType: field === 'privateKeyPath' ? 'key' : baseValues.authType,
-      privateKeyPath: field === 'privateKeyPath' ? value : baseValues.privateKeyPath,
       [field]: value,
     });
 
@@ -35,6 +34,13 @@ describe('machineFormSchema', () => {
     expect(result.error?.issues).toEqual(
       expect.arrayContaining([expect.objectContaining({ path: [field], message })])
     );
+  });
+
+  it('rejects a cleared port with a readable message', () => {
+    const result = machineFormSchema.safeParse({ ...baseValues, port: undefined });
+    expect(result.error?.issues).toEqual([
+      expect.objectContaining({ path: ['port'], message: 'Port is required' }),
+    ]);
   });
 
   it('allows spaces inside fields that can contain composite values', () => {

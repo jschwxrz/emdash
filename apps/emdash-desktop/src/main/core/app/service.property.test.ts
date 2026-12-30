@@ -22,8 +22,8 @@ import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 //    - f98cd86ac0 (#1064): open-in commands ran without `cwd` set to the target directory.
 //
 // 2. openExternal: for every URL string, Electron's shell.openExternal is reached exactly when
-//    the URL parses and its scheme is http or https; every other scheme (file:, javascript:,
-//    custom app schemes, ...) is refused.
+//    the URL parses and its scheme is http, https, or mailto; every other scheme (file:,
+//    javascript:, custom app schemes, ...) is refused.
 //    - 4d557372c7 (#1028): app:openExternal accepted any URL: unparseable ones and any protocol,
 //      including file://.
 //
@@ -49,7 +49,7 @@ vi.mock('node:os', async (importOriginal) => {
 });
 
 vi.mock('electron', () => ({
-  app: { getAppPath: vi.fn(() => ''), getVersion: vi.fn(() => '1.0.0'), quit: vi.fn() },
+  app: { getVersion: vi.fn(() => '1.0.0'), quit: vi.fn() },
   clipboard: { writeText: vi.fn() },
   dialog: { showOpenDialog: vi.fn() },
   shell: { openExternal: mocks.openExternal, openPath: vi.fn(), showItemInFolder: vi.fn() },
@@ -210,7 +210,8 @@ describe('AppService.openExternal', () => {
       fc.asyncProperty(url, async ({ scheme: generatedScheme, value }) => {
         mocks.openExternal.mockClear();
         const allowed =
-          URL.canParse(value) && ['http', 'https'].includes(generatedScheme.toLowerCase());
+          URL.canParse(value) &&
+          ['http', 'https', 'mailto'].includes(generatedScheme.toLowerCase());
         const outcome = await appService.openExternal(value).then(
           () => 'opened',
           () => 'refused'

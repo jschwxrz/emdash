@@ -8,6 +8,13 @@ import { decodeTmuxIdentity, encodeTmuxIdentity, TMUX_IDENTITY_OPTION } from './
 
 const TMUX_HISTORY_LIMIT = 100_000;
 const TMUX_LIST_FORMAT = `#{session_name}\t#{session_activity}\t#{${TMUX_IDENTITY_OPTION}}`;
+/**
+ * Makes tmux print UTF-8 whatever the locale. Without it, a tmux client whose locale is not
+ * UTF-8 (`LANG=C` or no locale at all, as on many SSH hosts and containers) replaces every
+ * tab and every non-ASCII character it prints with `_`. tmux rewrites only what it prints,
+ * never its arguments, so a command needs the flag only when its output is read.
+ */
+const TMUX_UTF8_FLAG = '-u';
 const TMUX_ENV_KEYS = new Set([
   'TERM',
   'COLORTERM',
@@ -46,11 +53,19 @@ export function buildTmuxShellLine(
   sessionName: string,
   command: Pick<Command, 'command' | 'args'>,
   env: Record<string, string>,
-  identity?: string
+  identity?: string,
+  cwd?: string
 ): TmuxLaunch {
   const exactTarget = quoteArg(`=${sessionName}`, 'posix');
   const exactOptionTarget = quoteArg(`=${sessionName}:`, 'posix');
   const quotedName = quoteArg(sessionName, 'posix');
+  const quotedCwd = cwd === undefined ? null : quoteArg(cwd, 'posix');
+  const cwdSetup =
+    cwd === undefined
+      ? 'EMDASH_TMUX_CWD=$(pwd 2>/dev/null || true)'
+      : cwd.startsWith('/')
+        ? `EMDASH_TMUX_CWD=${quotedCwd}`
+        : `EMDASH_TMUX_CWD=$(cd -- ${quotedCwd} && pwd)`;
   const taskEnv = Object.entries(env).filter(([key]) => !key.startsWith(TMUX_TRANSFER_PREFIX));
   const transfer = chunkTmuxTransfer(
     taskEnv
@@ -70,11 +85,12 @@ export function buildTmuxShellLine(
     'while IFS= read -r EMDASH_TMUX_ENV_LINE; do eval "$EMDASH_TMUX_ENV_LINE"; done <&3 2>/dev/null; ' +
     'exec 3<&-; [ "${EMDASH_TMUX_ENV_END-}" = 1 ] || exit 1; ' +
     'unset EMDASH_TMUX_ENV_NL EMDASH_TMUX_ENV_LINE EMDASH_TMUX_ENV_END; ' +
+    `[ -z "$1" ] || cd -- "$1" || exit 1; ` +
     `exec ${formatCommandLine(command, 'posix')}`;
   const paneCommand = [
     'exec 3<"$1" && exec /usr/bin/env -i',
     ...terminalEnv,
-    `/bin/sh -c ${quoteArg(restoreEnv, 'posix')}`,
+    `/bin/sh -c ${quoteArg(restoreEnv, 'posix')} sh "$2"`,
   ].join(' ');
   const readTransfer =
     `EMDASH_TMUX_ENV=${chunkKeys.map((key) => `\${${key}}`).join('')}; ` +
@@ -87,7 +103,7 @@ export function buildTmuxShellLine(
     'case ${TMPDIR-} in /*) EMDASH_TMUX_ENV_DIR=$TMPDIR ;; *) EMDASH_TMUX_ENV_DIR=/tmp ;; esac; ' +
     'EMDASH_TMUX_ENV_DIR=$(mktemp -d "$EMDASH_TMUX_ENV_DIR/emdash-tmux.XXXXXXXX") && ' +
     'mkfifo -m 600 "$EMDASH_TMUX_ENV_DIR/env" && ' +
-    `tmux -u new-session -d -s ${quotedName} /bin/sh -c ${quoteArg(paneCommand, 'posix')} sh "$EMDASH_TMUX_ENV_DIR/env" && ` +
+    `if [ -n "\${EMDASH_TMUX_CWD-}" ]; then tmux -u new-session -d -s ${quotedName} -c "$EMDASH_TMUX_CWD" /bin/sh -c ${quoteArg(paneCommand, 'posix')} sh "$EMDASH_TMUX_ENV_DIR/env" "$EMDASH_TMUX_CWD"; else tmux -u new-session -d -s ${quotedName} /bin/sh -c ${quoteArg(paneCommand, 'posix')} sh "$EMDASH_TMUX_ENV_DIR/env" ""; fi && ` +
     `printf '%s' "$EMDASH_TMUX_ENV" >"$EMDASH_TMUX_ENV_DIR/env"`;
   const setIdentity = identity
     ? `tmux set-option -t ${exactOptionTarget} ${TMUX_IDENTITY_OPTION} ${quoteArg(encodeTmuxIdentity(identity), 'posix')} 2>/dev/null || true`
@@ -101,7 +117,7 @@ export function buildTmuxShellLine(
     .join(' && ');
   const attach = `tmux -u attach-session -t ${exactTarget}`;
   return {
-    shellLine: `/bin/sh -c ${quoteArg(`${readTransfer}; ${ensureSession} && ${configure} && ${attach}`, 'posix')}`,
+    shellLine: `/bin/sh -c ${quoteArg(`${cwdSetup} && cd / && ${readTransfer} && ${ensureSession} && unset EMDASH_TMUX_CWD && ${configure} && ${attach}`, 'posix')}`,
     env: Object.fromEntries([...taskEnv, ...transfer]),
   };
 }
@@ -133,14 +149,18 @@ export class TmuxCommandTimeoutError extends Error {
   }
 }
 
-async function execTmuxBounded(ctx: IExecutionContext, args: string[]) {
+async function execTmuxBounded(
+  ctx: IExecutionContext,
+  args: string[],
+  globalFlags: readonly string[] = []
+) {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timedOut = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(new TmuxCommandTimeoutError(args)), TMUX_COMMAND_TIMEOUT_MS);
   });
   try {
     return await Promise.race([
-      ctx.exec('tmux', args, { timeout: TMUX_COMMAND_TIMEOUT_MS }),
+      ctx.exec('tmux', [...globalFlags, ...args], { timeout: TMUX_COMMAND_TIMEOUT_MS }),
       timedOut,
     ]);
   } finally {
@@ -152,7 +172,12 @@ export async function listTmuxSessions(
   ctx: IExecutionContext
 ): Promise<TmuxSessionInventoryEntry[]> {
   try {
-    const result = await execTmuxBounded(ctx, ['list-sessions', '-F', TMUX_LIST_FORMAT]);
+    // The tab-separated format and Unicode session names must reach the parser unchanged.
+    const result = await execTmuxBounded(
+      ctx,
+      ['list-sessions', '-F', TMUX_LIST_FORMAT],
+      [TMUX_UTF8_FLAG]
+    );
     return parseTmuxSessionInventory(result.stdout);
   } catch (error) {
     if (isExpectedTmuxListFailure(error)) return [];

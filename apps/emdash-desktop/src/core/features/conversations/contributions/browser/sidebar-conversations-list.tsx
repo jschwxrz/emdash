@@ -1,5 +1,5 @@
 import { AgentStatus, ListPopoverCard } from '@emdash/ui/react/components';
-import { createListView, defineSelection, ListView } from '@emdash/ui/react/patterns';
+import { createListView, ListView } from '@emdash/ui/react/patterns';
 import {
   Button,
   ContextMenu,
@@ -71,7 +71,7 @@ function createConversationListView(conversations: ConversationManagerStore) {
           (left, right) => lastInteractionTimestamp(right) - lastInteractionTimestamp(left)
         ),
     },
-    selection: defineSelection({ kind: 'multi' }),
+    selection: { kind: 'multi' },
   });
 }
 

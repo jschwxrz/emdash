@@ -4,7 +4,6 @@ import { systemClock, type Clock } from '@emdash/shared/scheduling';
 import { createEventStreamHost, type EventStreamHost } from '@emdash/wire/live';
 import type { StoreHandle } from '#primitives/sqlite-store/api';
 import { automationsContract } from '../api/contract';
-import type { AutomationId } from '../api/deployment';
 import type {
   CancelRunError,
   DeployError,
@@ -47,7 +46,6 @@ export type AutomationsRuntimeOptions = {
   clock?: Clock;
   logger?: Logger;
   tickIntervalMs?: number;
-  maxConcurrentRuns?: number;
 };
 
 export class AutomationsRuntime {
@@ -56,27 +54,16 @@ export class AutomationsRuntime {
   private readonly transitions: AutomationRunTransitions;
   private readonly scheduler: AutomationScheduler;
   private readonly clock: Clock;
-  private readonly activeAutomationIds = new Set<AutomationId>();
-  private allRunEventsActive = false;
   readonly runEventsHost: EventStreamHost<typeof automationsContract.runEvents>;
 
   constructor(options: AutomationsRuntimeOptions) {
     this.clock = options.clock ?? systemClock;
     const logger = options.logger ?? noopLogger;
 
-    this.deploymentStore = new AutomationDeploymentStore(options.handle);
-    this.runStore = new AutomationRunStore(options.handle);
+    this.deploymentStore = new AutomationDeploymentStore(options.handle, logger);
+    this.runStore = new AutomationRunStore(options.handle, logger);
 
-    this.runEventsHost = createEventStreamHost(automationsContract.runEvents, {
-      onActive: (key) => {
-        if (key.automationId) this.activeAutomationIds.add(key.automationId);
-        else this.allRunEventsActive = true;
-      },
-      onIdle: (key) => {
-        if (key.automationId) this.activeAutomationIds.delete(key.automationId);
-        else this.allRunEventsActive = false;
-      },
-    });
+    this.runEventsHost = createEventStreamHost(automationsContract.runEvents);
 
     const onRunChanged: OnRunChanged = (run) => {
       this.emitRunEvent(run);
@@ -101,7 +88,6 @@ export class AutomationsRuntime {
       clock: this.clock,
       logger,
       tickIntervalMs: options.tickIntervalMs,
-      maxConcurrentRuns: options.maxConcurrentRuns,
       onRunChanged,
     });
   }
@@ -127,8 +113,8 @@ export class AutomationsRuntime {
 
   async remove(input: RemoveInput): Promise<Result<void, RemoveError>> {
     const { automationId } = input;
-    const existing = this.deploymentStore.getDeployment(automationId);
-    if (!existing) {
+    // A deployment that can no longer be read must still be removable.
+    if (!this.deploymentStore.hasDeployment(automationId)) {
       return err({
         type: 'automation-not-found',
         automationId,
@@ -145,6 +131,7 @@ export class AutomationsRuntime {
       if (run.automationId !== automationId) continue;
       this.scheduler.cancelRun(run.id);
     }
+    this.scheduler.abortAutomation(automationId);
     this.runStore.deleteRunsForAutomation(automationId);
     this.deploymentStore.removeDeployment(automationId);
     return ok(undefined);
@@ -157,7 +144,9 @@ export class AutomationsRuntime {
       return err({
         type: 'automation-not-found',
         automationId,
-        message: `Automation ${automationId} not found`,
+        message: this.deploymentStore.hasDeployment(automationId)
+          ? `Automation ${automationId} has damaged settings; save it again to repair it`
+          : `Automation ${automationId} not found`,
       });
     }
     if (!deployment.enabled) {
@@ -181,13 +170,7 @@ export class AutomationsRuntime {
         message: `Run ${runId} not found`,
       });
     }
-    if (!this.scheduler.cancelRun(runId)) {
-      return err({
-        type: 'run-not-found',
-        runId,
-        message: `Run ${runId} not found`,
-      });
-    }
+    this.scheduler.cancelRun(runId);
     return ok(undefined);
   }
 
@@ -232,9 +215,7 @@ export class AutomationsRuntime {
   }
 
   private emitRunEvent(run: AutomationRun): void {
-    if (this.allRunEventsActive) this.runEventsHost.emit({}, { run });
-    if (this.activeAutomationIds.has(run.automationId)) {
-      this.runEventsHost.emit({ automationId: run.automationId }, { run });
-    }
+    this.runEventsHost.emit({}, { run });
+    this.runEventsHost.emit({ automationId: run.automationId }, { run });
   }
 }

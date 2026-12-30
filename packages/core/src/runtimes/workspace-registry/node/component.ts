@@ -86,9 +86,10 @@ export const workspaceRegistryComponent = defineWireComponent({
       },
       { scope }
     );
-    // Sweeps sessions under vanished paths (moved from the retired workspace-host).
+    // Sweeps sessions under vanished paths.
     const sessionGc = new WorkspaceSessionGc({
       clients: sessionClients,
+      killSessions,
       intervalMs: 60_000,
       scope,
       onError: (error) => logger.warn('workspace session GC failed', { error }),
@@ -106,6 +107,7 @@ export const workspaceRegistryComponent = defineWireComponent({
       execute: (request) => runtime.scanner.executeScanRequest(request),
       listTargets: () => runtime.scanTargets(),
       isActive: (id) => runtime.isWorkspaceActive(id),
+      onConfigFileChange: (id) => void runtime.rereadConfigFile(id),
       watchIgnore: config.watchIgnore,
       logger,
     });

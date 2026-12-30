@@ -1,4 +1,5 @@
 import { ok, type Result, type SerializedError } from '@emdash/shared';
+import type { CallMeta } from '@emdash/wire/rpc';
 import type {
   AcpCancelTurnError,
   AcpChangeQueuePromptOrderError,
@@ -12,6 +13,7 @@ import type {
   AcpSetOptionError,
   AcpSessionStartMode,
   AcpStartInputWire,
+  InitialLaunch,
   AcpTerminateError,
   HistoryPage,
   PromptInput,
@@ -22,18 +24,20 @@ import type { AcpSetOptionResult, ExpectedIdle } from '#runtimes/acp/api/schemas
 import type { AcpRuntime } from '#runtimes/acp/node/runtime/runtime';
 import { isAcpWakeFailure, type AcpWakeFailure } from '#runtimes/acp/node/runtime/session-manager';
 
-export type SessionDescriptorInput = AcpStartInputWire;
-
 export function createAcpProcedures(runtime: AcpRuntime) {
   return {
-    attach(input: SessionDescriptorInput): ReturnType<AcpRuntime['attachSession']> {
+    attach(input: AcpStartInputWire): ReturnType<AcpRuntime['attachSession']> {
       return runtime.attachSession(input);
     },
     startSession(
-      input: SessionDescriptorInput & { mode: AcpSessionStartMode }
+      input: AcpStartInputWire & { mode: AcpSessionStartMode; launch?: InitialLaunch },
+      meta?: CallMeta
     ): ReturnType<AcpRuntime['startSession']> {
-      const { mode, ...descriptor } = input;
-      return runtime.startSession(descriptor, mode);
+      const { mode, launch, ...descriptor } = input;
+      return runtime.startSession(descriptor, mode, launch, meta?.signal);
+    },
+    commitLaunch(input: { conversationId: string; promptId: string; expectedIdle: ExpectedIdle }) {
+      return runtime.manager.commitLaunch(input);
     },
     terminate(input: { conversationId: string }): Promise<Result<void, AcpTerminateError>> {
       return runtime.terminateSession(input.conversationId);
@@ -127,8 +131,6 @@ export function createAcpProcedures(runtime: AcpRuntime) {
     },
   };
 }
-
-export type AcpProcedures = ReturnType<typeof createAcpProcedures>;
 
 function wakeFailureCause(failure: AcpWakeFailure): SerializedError {
   if ('cause' in failure.error && failure.error.cause) return failure.error.cause;

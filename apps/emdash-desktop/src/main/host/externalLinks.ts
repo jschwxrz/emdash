@@ -1,14 +1,10 @@
 import { shell, type BrowserWindow } from 'electron';
-import { desktopHostEvents } from '@core/features/workbench/node';
+import { desktopHostEvents } from '@core/features/workbench/node/event-host';
 import { isInternalAppUrl } from '@main/host/external-link-policy';
 import { getMainWindow } from '@main/host/window';
 import { log } from '@main/lib/logger';
 
-/**
- * Ensure any external HTTP(S) links open in the user's default browser
- * rather than inside the Electron window. Keeps app navigation scoped
- * to our renderer while preserving expected link behavior.
- */
+/** Asks the renderer how to open the link; opens it directly only when no main window exists. */
 function requestExternalLinkOpen(url: string) {
   const mainWindow = getMainWindow();
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -31,16 +27,21 @@ export function registerExternalLinkHandlers(win: BrowserWindow, rendererUrl: st
 
   // Handle window.open and target="_blank"
   wc.setWindowOpenHandler(({ url }) => {
-    if (!isInternalAppUrl(url, rendererUrl) && /^https?:\/\//i.test(url)) {
+    if (!isInternalAppUrl(url, rendererUrl) && /^(?:https?:\/\/|mailto:)/i.test(url)) {
       requestExternalLinkOpen(url);
-      return { action: 'deny' };
     }
-    return { action: 'allow' };
+    // Emdash owns the only browser window. Renderer links use the event fallback above,
+    // so a bare Electron window can never be opened by untrusted content.
+    return { action: 'deny' };
   });
 
   // Intercept navigations that would leave the app
   wc.on('will-navigate', (event, url) => {
-    if (!isInternalAppUrl(url, rendererUrl) && /^https?:\/\//i.test(url)) {
+    if (/^file:/i.test(url)) {
+      event.preventDefault();
+      return;
+    }
+    if (!isInternalAppUrl(url, rendererUrl) && /^(?:https?:\/\/|mailto:)/i.test(url)) {
       event.preventDefault();
       requestExternalLinkOpen(url);
     }

@@ -25,21 +25,16 @@ export function useCreateTaskState(
   initialLinkedType: LinkedType = null,
   initialWorkspaceId?: string
 ) {
-  const { autoGenerateName, createBranchAndWorktree, includeIssueContextByDefault } =
-    useTaskSettings();
+  const {
+    autoGenerateName,
+    createBranchAndWorktree,
+    includeIssueContextByDefault,
+    preserveNameCapitalization,
+  } = useTaskSettings();
 
-  const [linkedType, setLinkedTypeRaw] = useState<LinkedType>(initialPR ? 'pr' : initialLinkedType);
-  const [selectedIssue, setLinkedIssueRaw] = useState<LinkedIssue | null>(null);
-  const [linkedPR, setLinkedPRRaw] = useState<PullRequest | null>(initialPR ?? null);
-  const [prevProjectId, setPrevProjectId] = useState(projectId);
-
-  // Reset linked state when project changes.
-  if (projectId !== prevProjectId) {
-    setPrevProjectId(projectId);
-    setLinkedTypeRaw(null);
-    setLinkedIssueRaw(null);
-    setLinkedPRRaw(null);
-  }
+  const [linkedType, setLinkedType] = useState<LinkedType>(initialPR ? 'pr' : initialLinkedType);
+  const [selectedIssue, setLinkedIssue] = useState<LinkedIssue | null>(null);
+  const [linkedPR, setLinkedPR] = useState<PullRequest | null>(initialPR ?? null);
 
   const issueContext = useLinkedIssueContext(
     selectedIssue,
@@ -114,7 +109,7 @@ export function useCreateTaskState(
   const taskName = useTaskName({
     generatedName,
     isPending,
-    resetKey: projectId,
+    preserveCapitalization: preserveNameCapitalization,
   });
 
   const workspaceConfig = useWorkspaceConfig({
@@ -128,7 +123,6 @@ export function useCreateTaskState(
     taskName: taskName.effectiveTaskName,
     linkedIssue: linkedType === 'issue' ? linkedIssue : null,
     createBranchAndWorktreeDefault: createBranchAndWorktree,
-    resetKey: projectId,
     initial: initialWorkspaceId
       ? {
           mode: 'existing',
@@ -137,19 +131,6 @@ export function useCreateTaskState(
         }
       : undefined,
   });
-
-  // Switching linked type clears the selection for the previous type.
-  const setLinkedType = (type: LinkedType) => {
-    setLinkedTypeRaw(type);
-  };
-
-  const setLinkedIssue = (issue: LinkedIssue | null) => {
-    setLinkedIssueRaw(issue);
-  };
-
-  const setLinkedPR = (pr: PullRequest | null) => {
-    setLinkedPRRaw(pr);
-  };
 
   // Issue/PR selection is optional enrichment — not required for creation.
   const isValid =

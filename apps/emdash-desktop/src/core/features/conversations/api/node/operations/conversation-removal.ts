@@ -2,7 +2,9 @@ import type { HostRef } from '@emdash/core/primitives/host/api';
 import type { Result } from '@emdash/shared';
 import { createConversationRegistry } from '@core/features/conversations/api/node/registry';
 import type { ConversationDeletionTombstone } from '@core/primitives/conversations/api';
+import { makePtySessionId } from '@core/primitives/pty/api';
 import type { AppDb, DrizzleTx } from '@core/services/app-db/node/db';
+import type { ConversationRow } from '@core/services/app-db/node/schema';
 
 /**
  * Conversation removal for the reconcile sweep era (ADR 0006, operation-log
@@ -40,6 +42,7 @@ export type ConversationRemovalBroker = {
           terminate(input: { conversationId: string }): Promise<unknown>;
         };
         tuiAgents: { delete(input: { conversationId: string }): Promise<unknown> };
+        terminals: { killTmuxSessions(input: { sessionIdentities: string[] }): Promise<unknown> };
         conversations: {
           delete(input: {
             conversationId: string;
@@ -82,8 +85,7 @@ export function tombstoneConversationForRemoval(
 }
 
 /**
- * The idempotent conversation removal verb, ported from the retired
- * `host.deleteConversation` operation handler: kill any live session — never a
+ * The idempotent conversation removal verb: kill any live session — never a
  * separate desktop-ordered step — then delete the host conversation index row.
  * Safe to re-issue (the index delete no-ops on absent ids) and dangling-tolerant:
  * it needs no workspace row, so a conversation whose workspace is already gone
@@ -93,7 +95,8 @@ export function tombstoneConversationForRemoval(
 export async function executeConversationRemoval(
   runtimes: ConversationRemovalBroker,
   host: HostRef,
-  conversationId: string
+  conversationId: string,
+  tmuxSessionIdentity?: string
 ): Promise<ConversationRemovalOutcome> {
   const client = await runtimes.client(host);
   if (!client.success) return 'unreachable';
@@ -111,14 +114,35 @@ export async function executeConversationRemoval(
   } catch {
     // Swallowed by design; see comment above.
   }
-
-  const deleted = await client.data.conversations.delete({ conversationId });
-  if (!deleted.success) {
-    if (deleted.error.type === 'host-unreachable') return 'unreachable';
-    return { failed: deleteVerbFailure(deleted.error) };
+  if (tmuxSessionIdentity) {
+    // The TUI runtime ends the tmux session of an agent it has started or resumed in this run.
+    // One it does not know, because the agent's client had exited before a restart, say, is
+    // still running, and is ended by the identity stored on it.
+    try {
+      await client.data.terminals.killTmuxSessions({ sessionIdentities: [tmuxSessionIdentity] });
+    } catch {
+      // Swallowed by design; see comment above.
+    }
   }
 
+  const deleted = await client.data.conversations.delete({ conversationId });
+  if (!deleted.success) return { failed: deleteVerbFailure(deleted.error) };
+
   return 'ok';
+}
+
+/**
+ * The identity on the tmux session of a conversation's TUI agent: `<project>:<task>:<conversation>`,
+ * with the task the agent was started in. Only the current task is recorded, so this is the
+ * identity of a conversation that has stayed in its task. One that no longer belongs to a task
+ * has none that can be told from its row, and one linked into another task since its agent
+ * started is not matched: ending those takes the host looking the session up by conversation.
+ */
+export function conversationTmuxSessionIdentity(
+  row: Pick<ConversationRow, 'id' | 'projectId' | 'taskId'>
+): string | undefined {
+  if (row.projectId === null || row.taskId === null) return undefined;
+  return makePtySessionId(row.projectId, row.taskId, row.id);
 }
 
 /**

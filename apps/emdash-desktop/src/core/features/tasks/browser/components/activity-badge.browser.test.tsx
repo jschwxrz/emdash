@@ -36,6 +36,7 @@ describe('ActivityBadgeView', () => {
   let root: Root;
 
   beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'], now: NOW });
     host = document.createElement('div');
     document.body.appendChild(host);
     root = createRoot(host);
@@ -44,6 +45,7 @@ describe('ActivityBadgeView', () => {
   afterEach(async () => {
     await act(async () => root.unmount());
     host.remove();
+    vi.useRealTimers();
   });
 
   async function render(
@@ -61,7 +63,6 @@ describe('ActivityBadgeView', () => {
           onOpenScript={handlers.onOpenScript ?? (() => {})}
           onRetryPush={handlers.onRetryPush ?? (() => {})}
           onRetryScript={handlers.onRetryScript ?? (() => {})}
-          now={NOW}
         />
       );
     });
@@ -86,6 +87,16 @@ describe('ActivityBadgeView', () => {
     // fetch-refs is durable but never displayed; skipped steps are hidden too.
     await render([step('fetch-refs', 'pending'), step('copy-artifacts', 'skipped')]);
     expect(badge()).toBeNull();
+  });
+
+  it('shows a skipped script with its reason, without a retry', async () => {
+    await render([step('setup', 'skipped', { message: 'Needs approval' })]);
+    expect(badge()!.dataset.activityState).toBe('settled');
+    await openPopover();
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0]!.textContent).toContain('Needs approval');
+    expect(rows()[0]!.textContent).not.toContain('Running setup scripts');
+    expect(rows()[0]!.textContent).not.toContain('Retry');
   });
 
   it('shows a spinner while any step runs and error emphasis once one failed', async () => {

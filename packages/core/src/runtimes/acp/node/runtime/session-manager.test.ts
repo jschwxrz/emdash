@@ -494,7 +494,7 @@ describe('AcpRuntime session manager', () => {
     if (!live) throw new Error('expected stable live projection');
     await clock.advanceBy(1200);
     await rt.manager.sweepNow();
-    expect(peek(rt.sessionsListLiveModel().states.list)['conv-idle']).toMatchObject({
+    expect(peek(rt.manager.sessionsList.states.list)['conv-idle']).toMatchObject({
       suspended: true,
       lifecycle: 'closed',
     });
@@ -1000,7 +1000,7 @@ describe('AcpRuntime session manager', () => {
       error: { type: 'invalid_state' },
     });
     expect(peek(live.states.state)).toMatchObject({ suspended: true, canSubmit: true });
-    expect(peek(rt.sessionsListLiveModel().states.list)[input.conversationId]).toMatchObject({
+    expect(peek(rt.manager.sessionsList.states.list)[input.conversationId]).toMatchObject({
       suspended: true,
     });
   });
@@ -1068,6 +1068,27 @@ describe('AcpRuntime session manager', () => {
     expect(h.agent.newSession).toHaveBeenCalledTimes(1);
     await rt.terminateSession(input.conversationId);
   });
+  it('interrupts a delegated startup before the provider returns without sending the prompt', async () => {
+    const starting = deferred<{ sessionId: string }>();
+    const h = makeAcpHarness();
+    h.agent.newSession.mockImplementationOnce(async () => starting.promise);
+    const rt = new AcpRuntime(h.deps);
+    const input = makeStartInput({ conversationId: 'conv-stop-launch' });
+    const abort = new AbortController();
+    const launch = rt.startSession(
+      input,
+      'resume',
+      { promptId: '00000000-0000-4000-8000-000000000003', text: 'cancelled' },
+      abort.signal
+    );
+    await vi.waitFor(() => expect(h.agent.newSession).toHaveBeenCalledOnce());
+    abort.abort();
+    await expect(launch).resolves.toMatchObject({ success: false });
+    starting.resolve({ sessionId: 'late' });
+    await rt.dispose();
+    expect(h.agent.prompt).not.toHaveBeenCalled();
+  });
+
   it('kills a conversation while a new session is still starting', async () => {
     const starting = deferred<{
       sessionId: string;
@@ -1374,7 +1395,7 @@ describe('AcpRuntime session manager', () => {
     await rt.reconcile();
     expect(h.agent.loadSession).not.toHaveBeenCalled();
     expect(h.agent.newSession).not.toHaveBeenCalled();
-    expect(peek(rt.sessionsListLiveModel().states.list)).toHaveProperty('conv-reconcile');
+    expect(peek(rt.manager.sessionsList.states.list)).toHaveProperty('conv-reconcile');
     await expect(
       rt.sendPrompt('conv-reconcile', { text: 'must attach first' })
     ).resolves.toMatchObject({
@@ -1938,6 +1959,22 @@ describe('AcpRuntime session manager', () => {
       expect.objectContaining({ env: expect.objectContaining({ ENV_TEST: 'this-is-a-test' }) })
     );
   });
+  it.each<Record<string, string>>([{ LANG: 'C' }, { LC_ALL: 'C' }])(
+    'keeps %j from the session environment in ACP-created terminals',
+    async (env) => {
+      const h = makeAcpHarness();
+      const rt = new AcpRuntime(h.deps);
+      try {
+        await rt.startSession(makeStartInput({ env }), 'resume');
+        await h.client().createTerminal!({ sessionId: 'session-1', command: 'ls' });
+        expect(h.fakeHost.spawnTerminalFn).toHaveBeenCalledWith(
+          expect.objectContaining({ env: expect.objectContaining(env) })
+        );
+      } finally {
+        await rt.dispose();
+      }
+    }
+  );
   it('adapts provider terminal commands at the connection boundary', async () => {
     const agent = new FakeAcpAgent();
     const h = makeAcpHarness({
@@ -1971,7 +2008,7 @@ describe('AcpRuntime session manager', () => {
     await vi.waitFor(() => expect(rt.getSessionState('conv-close').lifecycle).toBe('closed'));
     expect(rt.sessionLiveModels('conv-close')).toBe(live);
     expect(peek(live.states.state)).toMatchObject({ suspended: true, canSubmit: true });
-    expect(peek(rt.sessionsListLiveModel().states.list)['conv-close']).toMatchObject({
+    expect(peek(rt.manager.sessionsList.states.list)['conv-close']).toMatchObject({
       suspended: true,
     });
   });
@@ -1992,7 +2029,7 @@ describe('AcpRuntime session manager', () => {
     });
     expect(peek(rt.sessionLiveModels('conv-a')!.states.state)).toMatchObject({ suspended: true });
     expect(peek(rt.sessionLiveModels('conv-b')!.states.state)).toMatchObject({ suspended: true });
-    expect(peek(rt.sessionsListLiveModel().states.list)).toMatchObject({
+    expect(peek(rt.manager.sessionsList.states.list)).toMatchObject({
       'conv-a': { suspended: true },
       'conv-b': { suspended: true },
     });
@@ -2383,7 +2420,7 @@ function leakContainers(rt: AcpRuntime): LeakCheckContainer[] {
     { name: 'liveModels', has: (key) => rt.sessionLiveModels(key) !== null },
     {
       name: 'sessionsList',
-      has: (key) => key in peek(rt.sessionsListLiveModel().states.list),
+      has: (key) => key in peek(rt.manager.sessionsList.states.list),
     },
   ];
 }

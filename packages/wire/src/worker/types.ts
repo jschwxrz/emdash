@@ -4,12 +4,11 @@ import type { Logger } from '@emdash/shared/logger';
 import type { Clock, RetrySchedule } from '@emdash/shared/scheduling';
 import type { ContractClient } from '../api/client';
 import type { Contract, ContractDefinitions } from '../api/define';
-import type { WireInstrumentation } from '../api/instrumentation';
 import type {
   ProvidedWireComponentRequirements,
   WireComponentDefinition,
   WireComponentRequirements,
-} from './component';
+} from './component/types';
 
 export const WORKER_NAME_ENV_VAR = 'EMDASH_WORKER_NAME';
 
@@ -47,6 +46,11 @@ export type WorkerSupervision =
   | {
       restart: 'on-failure';
       schedule: RetrySchedule;
+      /**
+       * A generation that stayed ready this long starts the schedule over when it fails.
+       * Shorter-lived generations keep using up the same schedule. Defaults to 60 s.
+       */
+      stableResetMs?: number;
     };
 
 export type WireWorkerState =
@@ -60,11 +64,9 @@ export type WireWorkerState =
 
 export interface WireWorker<Defs extends ContractDefinitions> {
   readonly name: string;
-  readonly contract: Contract<Defs>;
   readonly state: WireWorkerState;
   ready(): Promise<ContractClient<Defs>>;
   stop(): Promise<void>;
-  restart(reason?: unknown): Promise<void>;
   onStateChanged(cb: (state: WireWorkerState) => void): Unsubscribe;
 }
 
@@ -80,7 +82,6 @@ export type WireWorkerDefinition<Defs extends ContractDefinitions> = {
   supervision?: WorkerSupervision;
   readyTimeoutMs?: number;
   shutdownGraceMs?: number;
-  instrumentation?: WireInstrumentation;
 };
 
 export type WireComponentWorkerCreateOptions<
@@ -89,15 +90,12 @@ export type WireComponentWorkerCreateOptions<
 > = {
   name?: string;
   executable: string;
-  args?: readonly string[];
   env?: Record<string, string | undefined>;
-  cwd?: string;
   dependencies: ProvidedWireComponentRequirements<Requirements>;
   config: Config;
   supervision?: WorkerSupervision;
   readyTimeoutMs?: number;
   shutdownGraceMs?: number;
-  instrumentation?: WireInstrumentation;
 };
 
 export type WireWorkerHostOptions = {
@@ -107,13 +105,10 @@ export type WireWorkerHostOptions = {
   logger?: Logger;
   defaults?: {
     readyTimeoutMs?: number;
-    shutdownGraceMs?: number;
-    supervision?: WorkerSupervision;
   };
 };
 
 export interface WireWorkerHost {
-  readonly scope: Scope;
   create<
     Id extends string,
     Defs extends ContractDefinitions,

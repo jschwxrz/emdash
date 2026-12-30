@@ -11,7 +11,10 @@ const mocks = vi.hoisted(() => ({
   ),
   listAutomations: vi.fn(async (): Promise<Array<{ id: string; name: string }>> => []),
   deleteProject: vi.fn(async (_projectId: string) => undefined),
+  toastError: vi.fn(),
 }));
+
+vi.mock('@emdash/ui/react/primitives', () => ({ toast: { error: mocks.toastError } }));
 
 vi.mock('@core/manifests/browser/modal-api', () => ({
   useOpenModal: () => mocks.openConfirm,
@@ -61,11 +64,9 @@ describe('useConfirmDeleteProject', () => {
   });
 
   it('explains folder preservation and conditional Emdash worktree deletion when no automations exist', async () => {
-    const onDeleted = vi.fn();
     await confirmDeleteProject!({
       projectId: 'proj-1',
       projectLabel: 'My Repo',
-      onDeleted,
     });
 
     expect(mocks.openConfirm).toHaveBeenCalledWith({
@@ -75,7 +76,6 @@ describe('useConfirmDeleteProject', () => {
         '"My Repo" will be deleted from Emdash. The project folder stays on disk. Worktrees Emdash created for this project\'s tasks are deleted, including any uncommitted changes in them.',
     });
     expect(mocks.deleteProject).toHaveBeenCalledWith('proj-1');
-    expect(onDeleted).toHaveBeenCalledOnce();
   });
 
   it('renders the same summary alongside detached automations', async () => {
@@ -107,15 +107,37 @@ describe('useConfirmDeleteProject', () => {
 
   it('does not delete when the confirmation modal is cancelled', async () => {
     mocks.openConfirm.mockResolvedValue({ success: false });
-    const onDeleted = vi.fn();
 
     await confirmDeleteProject!({
       projectId: 'proj-1',
       projectLabel: 'My Repo',
-      onDeleted,
     });
 
     expect(mocks.deleteProject).not.toHaveBeenCalled();
-    expect(onDeleted).not.toHaveBeenCalled();
+  });
+
+  it('shows an error when deletion fails', async () => {
+    mocks.deleteProject.mockRejectedValueOnce(new Error('database is locked'));
+
+    await confirmDeleteProject!({ projectId: 'proj-1', projectLabel: 'My Repo' });
+
+    expect(mocks.toastError).toHaveBeenCalledExactlyOnceWith('Could not delete "My Repo"', {
+      description: 'database is locked',
+    });
+  });
+
+  it('warns when automations cannot be listed', async () => {
+    mocks.listAutomations.mockRejectedValueOnce(new Error('offline'));
+
+    await confirmDeleteProject!({ projectId: 'proj-1', projectLabel: 'My Repo' });
+
+    const preview = document.createElement('div');
+    const previewRoot = createRoot(preview);
+    await act(async () => {
+      previewRoot.render(<>{mocks.openConfirm.mock.calls[0]?.[0].description}</>);
+    });
+    expect(preview.textContent).toContain('The project folder stays on disk.');
+    expect(preview.textContent).toContain('could not check automations');
+    await act(async () => previewRoot.unmount());
   });
 });

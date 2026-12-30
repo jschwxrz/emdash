@@ -8,36 +8,19 @@ import { LAYOUT_SECRET, layoutCases } from './redact-layout-cases';
 const GITHUB_TOKEN = `ghp_${'a'.repeat(36)}`;
 
 describe('redactSecrets', () => {
-  it('redacts authorization headers', () => {
-    expect(redactSecrets('authorization: Bearer abc123')).toContain('[REDACTED]');
-  });
-
   it('redacts api_key= assignment', () => {
-    expect(redactSecrets('api_key=super-secret-key')).toContain('[REDACTED]');
-  });
-
-  it('redacts token field', () => {
-    expect(redactSecrets('token: ghp_123456')).toContain('[REDACTED]');
-  });
-
-  it('redacts GitHub tokens', () => {
-    expect(redactSecrets('ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')).toContain(
-      '[REDACTED_GITHUB_TOKEN]'
-    );
-  });
-
-  it('redacts OpenAI keys', () => {
-    expect(redactSecrets('sk-abcdefghijklmnopqrstuvwxyz123456')).toContain('[REDACTED_OPENAI_KEY]');
-  });
-
-  it('redacts PEM blocks', () => {
-    const pem = '-----BEGIN RSA PRIVATE KEY-----\nMIIEpA\n-----END RSA PRIVATE KEY-----';
-    expect(redactSecrets(pem)).toBe('[REDACTED_PEM_BLOCK]');
+    expect(redactSecrets('api_key=super-secret-key')).toBe('api_key=[REDACTED]');
   });
 
   it('redacts credentials in DSNs', () => {
     expect(redactSecrets('postgres://user:pass@host/db')).toBe(
       'postgres://[REDACTED_CREDENTIALS]@host/db'
+    );
+  });
+
+  it('redacts a password-only credential URL', () => {
+    expect(redactSecrets('redis://:pw@cache:6379')).toBe(
+      'redis://[REDACTED_CREDENTIALS]@cache:6379'
     );
   });
 
@@ -455,10 +438,6 @@ describe('percent-encoded credentials', () => {
 });
 
 describe('redactPii', () => {
-  it('redacts email addresses', () => {
-    expect(redactPii('person@example.com')).toContain('[REDACTED_EMAIL]');
-  });
-
   it('redacts /Users/ paths', () => {
     expect(redactPii('/Users/alice/projects')).toContain('[REDACTED_USER]');
   });
@@ -467,8 +446,38 @@ describe('redactPii', () => {
     expect(redactPii('/home/bob/work')).toContain('[REDACTED_USER]');
   });
 
-  it('redacts IPv4 addresses', () => {
-    expect(redactPii('192.168.1.25')).toContain('[REDACTED_IP]');
+  it('keeps diagnostic path tails and redacts host and AWS labels', () => {
+    const redacted = redactAll(
+      [
+        'win C:\\Users\\carol\\repo',
+        'remote git@github.com',
+        'AKIAABCDEFGHIJKLMNOP',
+        'mac /Users/alice/projects/emdash',
+        'linux /home/bob/work/repo',
+      ].join('\n')
+    );
+
+    expect(redacted).toContain('C:\\Users\\[REDACTED_USER]\\repo');
+    expect(redacted).toContain('git@[REDACTED_HOST]');
+    expect(redacted).toContain('[REDACTED_AWS_KEY]');
+    expect(redacted).toContain('/Users/[REDACTED_USER]/projects/emdash');
+    expect(redacted).toContain('/home/[REDACTED_USER]/work/repo');
+  });
+
+  it('masks a bare home directory in a serialized line without breaking JSON', () => {
+    const line = JSON.stringify({ p: '/home/alice', n: 1 });
+    const redacted = redactAll(line);
+    expect(redacted).not.toContain('alice');
+    expect(JSON.parse(redacted)).toEqual({ p: '/home/[REDACTED_USER]', n: 1 });
+  });
+
+  it('masks Windows user names in serialized lines', () => {
+    for (const user of ['bob', "O'Brien"]) {
+      const line = JSON.stringify({ p: `C:\\Users\\${user}\\x` });
+      const redacted = redactAll(line);
+      expect(redacted).not.toContain(user);
+      expect(JSON.parse(redacted)).toEqual({ p: 'C:\\Users\\[REDACTED_USER]\\x' });
+    }
   });
 });
 
@@ -501,6 +510,21 @@ describe('IP and MAC addresses', () => {
       'connect to h port 22 failed: IPv4 [REDACTED_IP] connection refused (ECONNREFUSED); IPv6 [REDACTED_IP] network unreachable (ENETUNREACH)',
     ],
     ['MAC address, as a MAC', 'ether aa:bb:cc:dd:ee:ff up', 'ether [REDACTED_MAC] up'],
+    ['MAC after a word and colon', 'mac:aa:bb:cc:dd:ee:ff', 'mac:[REDACTED_MAC]'],
+    ['MAC after node and colon', 'node:aa:bb:cc:dd:ee:ff', 'node:[REDACTED_MAC]'],
+    ['MAC after device and colon', 'device:aa:bb:cc:dd:ee:ff', 'device:[REDACTED_MAC]'],
+    ['MAC after interface and colon', 'interface:aa:bb:cc:dd:ee:ff', 'interface:[REDACTED_MAC]'],
+    ['MAC after source and colon', 'source:aa:bb:cc:dd:ee:ff', 'source:[REDACTED_MAC]'],
+    [
+      'MAC after an escaped newline and IPv4 after a control escape',
+      JSON.stringify({ mac: 'x\naa:bb:cc:dd:ee:ff', ip: '\u000b10.0.0.1' }),
+      '{"mac":"x\\n[REDACTED_MAC]","ip":"\\u000b[REDACTED_IP]"}',
+    ],
+    [
+      'IPv4 after an escaped form feed or backspace',
+      JSON.stringify({ a: '\f10.0.0.1', b: '\b10.0.0.2' }),
+      '{"a":"\\f[REDACTED_IP]","b":"\\b[REDACTED_IP]"}',
+    ],
     // Unbracketed ports, as Node's net.connect errors print them.
     [
       'full form with a port',

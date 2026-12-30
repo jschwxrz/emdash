@@ -17,7 +17,7 @@ import type { AccountKVSchema } from '@core/features/account/node/services/accou
 import { AccountCredentialStore } from '@core/features/account/node/services/credential-store';
 import { createEmdashAccountService } from '@core/features/account/node/services/emdash-account-service';
 import { ProviderTokenDispatcher } from '@core/features/account/node/services/provider-token-dispatcher';
-import { getPluginMetadata } from '@core/features/agents/api/node/plugin-registry';
+import { getPlugin } from '@core/features/agents/api/node/plugin-registry';
 import { AutomationsService } from '@core/features/automations/api/node/automations-service';
 import { buildAutomationDeployment } from '@core/features/automations/node/deployment-builder';
 import { getProviderSettingsService } from '@core/features/conversations/node/provider-settings-service';
@@ -36,7 +36,6 @@ import { bindGitCredentialChannels } from '@core/features/github/node/services/g
 import { GitCredentialServer } from '@core/features/github/node/services/git-credential-server';
 import { githubIdentityClient } from '@core/features/github/node/services/github-identity-client';
 import { LegacyGitHubTokenMigrationStore } from '@core/features/github/node/services/legacy-github-token-migration-store';
-import { clearOctokitCache } from '@core/features/github/node/services/octokit-cache';
 import { createGitHubRepositoryService } from '@core/features/github/node/services/repo-service';
 import { createIntegrationCredentialReader } from '@core/features/integrations/api/node/integration-credential-reader';
 import { createProjectIntegrationAccountResolver } from '@core/features/integrations/api/node/project-integration-account-resolver';
@@ -60,7 +59,7 @@ import { migrateGitHubJsonCredentials } from '@core/features/integrations/node/m
 import { LegacyIntegrationAccountsMigration } from '@core/features/integrations/node/migrations/legacy-integration-accounts';
 import { createIssueProviderRegistry } from '@core/features/issues/node/registry';
 import {
-  createPromptLibraryService,
+  PromptLibraryService,
   type PromptLibraryKV,
 } from '@core/features/library/node/prompt-library-service';
 import { LocalSettingsSync } from '@core/features/machines/node/local-settings-sync';
@@ -90,7 +89,6 @@ import { repositoryRouter } from '@core/features/repository/api/node/repository-
 import { createGitLabRepositoryService } from '@core/features/repository/node/gitlab-repository-service';
 import { createSearchService } from '@core/features/search/node/search-service';
 import { TaskService } from '@core/features/tasks/api/node/task-service';
-import type { TaskSessionCleanup } from '@core/features/tasks/api/node/task-session-cleanup';
 import { TaskSessionLaunchContextResolver } from '@core/features/tasks/api/node/task-session-launch-context';
 import { TaskSessionManager } from '@core/features/tasks/api/node/task-session-manager';
 import { installAutomationTelemetry } from '@core/features/telemetry/node/automation-telemetry';
@@ -147,12 +145,7 @@ import { GitRepositoryFetchService } from '@main/core/git/repository/fetch-servi
 import { GitRepositoryService } from '@main/core/git/repository/service';
 import { providerAccountRegistry } from '@main/core/provider-accounts/provider-account-registry-instance';
 import { ensureAbsoluteDir } from '@main/core/runtime/files-helpers';
-import {
-  killLifecycleAcpSessions,
-  killLifecycleTerminalSessions,
-  resolveLifecycleSessionTargets,
-  type SessionCleanupDependencies,
-} from '@main/core/runtime/operations/session-cleanup';
+import { createLifecycleSessionCleanup } from '@main/core/runtime/operations/session-cleanup';
 import { sweepSessionHygiene } from '@main/core/runtime/operations/session-hygiene';
 import { createDesktopSessionIntentStores } from '@main/core/runtime/session-intent-stores';
 import { executeOAuthFlow } from '@main/core/shared/oauth-flow';
@@ -194,7 +187,7 @@ export type ServicesBundle = {
   readonly hostAttachments: HostAttachmentRegistry;
   readonly notifications: ReturnType<typeof createNotificationService>;
   readonly previewServerAccess: PreviewServerAccessService;
-  readonly promptLibrary: ReturnType<typeof createPromptLibraryService>;
+  readonly promptLibrary: PromptLibraryService;
   readonly projectDeletion: ProjectDeletionDependencies;
   readonly projects: ProjectAttachmentManager;
   readonly projectSettings: ProjectSettingsService;
@@ -226,11 +219,9 @@ export async function bootServices(
   });
   const getMementosRuntimeClient = async () => clients.mementos;
   const getPullRequestsRuntimeClient = async () => clients.pullRequests;
-  const getTerminalsRuntimeClient = async () => clients.terminals;
-  const getTuiAgentsRuntimeClient = async () => clients.tuiAgents;
   previewServerService.attachSshRuntime({
-    getConnectionState: (connectionId) =>
-      infrastructure.ssh.manager.getConnectionState(connectionId),
+    isUserDisconnected: (connectionId) =>
+      peek(infrastructure.hosts.availability(connectionId)).kind === 'suspended',
     getSshProxy: async (connectionId) => {
       await infrastructure.ssh.ssh.ensureConnected(connectionId);
       const proxy = infrastructure.ssh.manager.getProxy(connectionId);
@@ -290,6 +281,10 @@ export async function bootServices(
       return stored.worktreeRoot;
     },
   });
+  // An edited machine may have another login, and so another home directory.
+  appScope.add(
+    infrastructure.hosts.onInvalidate((event) => workspacePlacement.handleHostInvalidation(event))
+  );
   const lifecycleParticipants = createWorkspaceLifecycleParticipants({
     acquireFileSearchRoot: fileSearchRuntime.acquireRoot,
     releaseFileSearchRoot: fileSearchRuntime.releaseRoot,
@@ -401,23 +396,7 @@ export async function bootServices(
       tuiConversationDependencies
     );
   const workspaceCreations = new WorkspaceCreations();
-  const sessionCleanupDependencies: SessionCleanupDependencies = {
-    getAcpRuntimeClient: async () => clients.acp,
-    getProjectTerminals: (projectId: string) => {
-      const attached = projectManager.requireAttached(projectId);
-      return attached.success ? attached.data.terminals : undefined;
-    },
-    getTerminalsRuntimeClient,
-    getTuiAgentsRuntimeClient,
-  };
-  const lifecycleSessions: TaskSessionCleanup = {
-    resolve: (database, scope, context) =>
-      resolveLifecycleSessionTargets(sessionCleanupDependencies, database, scope, context),
-    killAcp: (database, scope, targets) =>
-      killLifecycleAcpSessions(sessionCleanupDependencies, database, scope, targets),
-    killTerminals: (database, scope, context, targets) =>
-      killLifecycleTerminalSessions(sessionCleanupDependencies, database, scope, context, targets),
-  };
+  const lifecycleSessions = createLifecycleSessionCleanup(runtimes);
   // Legacy consumers still read raw SSH reachability. Task/workspace mutations use
   // ProjectAttachmentManager.requireAttached instead.
   const hostIsReachable = createHostReachabilityProbe(infrastructure.ssh.manager);
@@ -484,10 +463,10 @@ export async function bootServices(
   // Unmigrated string-typed consumers get the documented plaintext view over
   // the Secret-typed secrets store (see toPlaintextSecretStore).
   const plaintextSecrets = toPlaintextSecretStore(encryptedAppSecretsStore);
-  const promptLibraryService = createPromptLibraryService({
+  const promptLibraryService = new PromptLibraryService(
     db,
-    keyValueStore: new AppDbKeyValueStore<PromptLibraryKV>(db, 'prompt-library', log),
-  });
+    new AppDbKeyValueStore<PromptLibraryKV>(db, 'prompt-library', log)
+  );
   const notificationService = createNotificationService({
     db,
     settings: appSettingsService,
@@ -495,7 +474,7 @@ export async function bootServices(
     onAgentEvent: (handler) => agentStatusService.on('agent:event', handler),
     resolveProviderName: (providerId) => {
       try {
-        return getPluginMetadata(providerId).name;
+        return getPlugin(providerId).metadata.name;
       } catch {
         return providerId;
       }
@@ -560,7 +539,6 @@ export async function bootServices(
     prepare: (providerId) => legacyIntegrationAccounts.run(providerId),
     onAccountsChanged: onIntegrationAccountsChanged,
     onRemoved: (account) => {
-      if (account.providerId === 'github') clearOctokitCache(account.meta?.host, account.accountId);
       telemetryService.capture('integration_disconnected', { provider: account.providerId });
     },
   });
@@ -787,12 +765,13 @@ export async function bootServices(
   setBrowserCorsRelaxationSettings(await appSettingsService.get('browser'));
   await step('services:prompt-library-init', () => promptLibraryService.initialize());
   // Plain project deletion (spec §3): the cascade reuses the task session cleanup and
-  // the workspace removal verbs; nothing submits to the operations kernel.
+  // the workspace removal verbs.
   const projectDeletion: ProjectDeletionDependencies = {
     db,
     runtimes,
     automations: automationsService,
     getMementosRuntimeClient,
+    hosts: desktopRuntimes.hostAvailability,
     logger: log,
     projects: projectManager,
     pullRequests: pullRequestsRegistration,

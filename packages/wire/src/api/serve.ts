@@ -1,6 +1,6 @@
 import { toSerializedError, type Unsubscribe } from '@emdash/shared';
 import { getCurrentLogger, runWithLogger, type Logger } from '@emdash/shared/logger';
-import { systemClock, type Clock, type TimerHandle } from '@emdash/shared/scheduling';
+import { monotonicClock, type Clock, type TimerHandle } from '@emdash/shared/scheduling';
 import {
   createBlobConsumer,
   createBlobProducer,
@@ -22,6 +22,7 @@ import {
   isWireError,
   serializeWireError,
   WireError,
+  type WireFileMeta,
   type WireMessage,
   type WireTransport,
 } from './protocol';
@@ -47,9 +48,6 @@ export type ServeOptions = {
  */
 const TOO_LARGE_RECHECK_MIN_INTERVAL_MS = 1_000;
 const TOO_LARGE_RECHECK_MAX_INTERVAL_MS = 15_000;
-
-/** The system scheduler with a monotonic `now()`, for measuring and spacing rechecks. */
-const monotonicClock: Clock = { ...systemClock, now: () => performanceNow() };
 
 /**
  * The resync after a dropped log backlog gets this much of the log's retained tail. Enough to
@@ -163,8 +161,7 @@ export function serve(
     });
     try {
       if (!scheduler || lane === undefined) {
-        const attempt = tryPost(message);
-        if (!attempt.ok) throw attempt.error;
+        postOrThrow(message);
       } else scheduler.sendDroppable(lane, message, gap);
     } catch (error) {
       // As post(): a frame that cannot be written is dropped; the follower resyncs on the gap.
@@ -305,7 +302,7 @@ export function serve(
   ): void {
     const abort = new AbortController();
     calls.set(id, abort);
-    const start = performanceNow();
+    const start = monotonicClock.now();
     let result: Promise<unknown>;
     try {
       result = Promise.resolve(work(abort.signal));
@@ -339,14 +336,14 @@ export function serve(
               blobProducers.delete(downloadChannel);
             }
             onEnd?.({
-              durationMs: performanceNow() - start,
+              durationMs: monotonicClock.now() - start,
               ok: false,
               errorCode: serializationError.code,
               errorMessage: serializationError.message,
             });
           } else {
             onEnd?.({
-              durationMs: performanceNow() - start,
+              durationMs: monotonicClock.now() - start,
               ok: true,
               value,
             });
@@ -362,7 +359,7 @@ export function serve(
               }
             : serializeWireError(error);
           onEnd?.({
-            durationMs: performanceNow() - start,
+            durationMs: monotonicClock.now() - start,
             ok: false,
             errorCode: serialized.code,
             errorMessage: serialized.message,
@@ -381,7 +378,7 @@ export function serve(
     id: string,
     path: string,
     input: unknown,
-    upload?: { channel: string; meta: Record<string, unknown> }
+    upload?: { channel: string; meta: WireFileMeta }
   ): void {
     instrumentation?.callStart?.({ callId: id, path, input, side: 'server' });
     const logger = options.logger ?? getCurrentLogger();
@@ -398,9 +395,7 @@ export function serve(
             controller.call(path, input, {
               ...(options.exposePeer ? { peer: transport } : {}),
               signal,
-              uploadFile: uploadConsumer
-                ? createWireFile(upload?.meta as never, uploadConsumer)
-                : undefined,
+              uploadFile: upload && uploadConsumer && createWireFile(upload.meta, uploadConsumer),
             })
           );
         } finally {
@@ -425,15 +420,14 @@ export function serve(
   }
 
   function replySnapshot(id: string, topic: string): void {
-    const start = performanceNow();
+    const start = monotonicClock.now();
     const lane = logLane(topic);
     let heldAtSnapshot = 0;
     if (lane) resultLanes.set(id, lane);
     replyRequest(
       id,
       `snapshot '${topic}'`,
-      async (signal) => {
-        if (signal.aborted) throw new WireError('CANCELLED', 'Wire snapshot cancelled');
+      async () => {
         try {
           const lease = requireLiveLease(controller, topic);
           try {
@@ -452,7 +446,7 @@ export function serve(
             instrumentation?.snapshot?.({
               requestId: id,
               topic,
-              durationMs: performanceNow() - start,
+              durationMs: monotonicClock.now() - start,
               ok: true,
             });
             return snapshot;
@@ -463,7 +457,7 @@ export function serve(
           instrumentation?.snapshot?.({
             requestId: id,
             topic,
-            durationMs: performanceNow() - start,
+            durationMs: monotonicClock.now() - start,
             ok: false,
             errorCode: error instanceof WireError ? error.code : 'HANDLER_ERROR',
           });
@@ -545,7 +539,6 @@ export function serve(
           if (lane) resultLanes.set(message.id, lane);
         }
         replyRequest(message.id, `attach '${message.topic}'`, async (signal) => {
-          if (signal.aborted) throw new WireError('CANCELLED', 'Wire attach cancelled');
           const existing = attached.get(message.topic);
           const isLiveAttachment = (attachment: ServerAttachment): boolean =>
             !attachment.disposed &&
@@ -584,13 +577,7 @@ export function serve(
           attachment.ready = (async () => {
             try {
               const source = await lease.ready();
-              if (
-                attachment.disposed ||
-                signal.aborted ||
-                attached.get(message.topic) !== attachment
-              ) {
-                return;
-              }
+              if (!isLiveAttachment(attachment)) return;
 
               const lane = logLane(message.topic);
               const unsubscribe = await source.subscribe(
@@ -652,11 +639,7 @@ export function serve(
                   },
                 }
               );
-              if (
-                attachment.disposed ||
-                signal.aborted ||
-                attached.get(message.topic) !== attachment
-              ) {
+              if (!isLiveAttachment(attachment)) {
                 unsubscribe();
                 return;
               }
@@ -683,10 +666,7 @@ export function serve(
       case 'detach':
         {
           const attachment = attached.get(message.topic);
-          if (
-            attachment &&
-            (message.attachId === undefined || message.attachId === attachment.attachId)
-          ) {
+          if (attachment && message.attachId === attachment.attachId) {
             attached.delete(message.topic);
             disposeAttachment(attachment);
             instrumentation?.topicDetach?.({
@@ -701,7 +681,18 @@ export function serve(
         calls.get(message.id)?.abort();
         break;
       case 'blob-pull':
-        blobProducers.get(message.channel)?.grant(message.credit);
+        {
+          const producer = blobProducers.get(message.channel);
+          if (producer) {
+            producer.grant(message.credit);
+          } else {
+            post({
+              kind: 'blob-error',
+              channel: message.channel,
+              error: { code: 'DISCONNECTED', message: 'Unknown blob channel' },
+            });
+          }
+        }
         break;
       case 'blob-chunk':
         blobConsumers.get(message.channel)?.push(message.seq, message.data);
@@ -752,10 +743,6 @@ export function serve(
     abortAll();
     closeAllBlobChannels();
   };
-}
-
-function performanceNow(): number {
-  return typeof performance !== 'undefined' ? performance.now() : Date.now();
 }
 
 function createChannelId(): string {

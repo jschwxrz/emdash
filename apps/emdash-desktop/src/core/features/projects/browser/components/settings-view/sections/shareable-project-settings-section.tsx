@@ -1,5 +1,4 @@
-import { Button, Field, Input, Separator, Switch, Textarea } from '@emdash/ui/react/primitives';
-import { Fragment } from 'react';
+import { Button, Field, Separator, Switch, Textarea } from '@emdash/ui/react/primitives';
 import { openExternal } from '@core/primitives/desktop-host/browser/host-client';
 import { EnvironmentVariableInputs } from '@core/primitives/environment-variables/browser/environment-variable-inputs';
 import type {
@@ -23,11 +22,13 @@ import {
   type ShareableFieldDescriptor,
 } from '../shareable-project-settings-fields';
 import { ShareableSettingTitle } from '../shareable-setting-title';
+import { TeamConfigApproval, type TeamConfigApprovalActions } from '../team-config-approval';
 
 type ShareableSettingsSectionProps = {
   lifecycleForm: LifecycleFormState;
   fileHandlingForm: FileHandlingFormState;
   environmentForm: EnvironmentFormState;
+  environmentError: string | null;
   updateLifecycle: FormUpdate<LifecycleFormState>;
   updateFileHandling: FormUpdate<FileHandlingFormState>;
   updateEnvironment: FormUpdate<EnvironmentFormState>;
@@ -40,7 +41,7 @@ type ShareableSettingsSectionProps = {
   lifecycle: ProjectLifecycleDomainSnapshot;
   fileHandling: ProjectFileHandlingDomainSnapshot;
   hostActionReason: string | null;
-};
+} & TeamConfigApprovalActions;
 
 function titleCase(value: string): string {
   return value.charAt(0).toUpperCase() + value.slice(1);
@@ -77,20 +78,12 @@ function ShareableField({
         </Field.Description>
       ) : null}
       {beforeInput}
-      {descriptor.multiline ? (
-        <Textarea
-          rows={descriptor.id === 'preservePatterns' ? 5 : 3}
-          placeholder={descriptor.placeholder}
-          value={value}
-          onChange={(e) => onChange(e.target.value)}
-        />
-      ) : (
-        <Input
-          placeholder={descriptor.placeholder}
-          value={value}
-          onChange={(e) => onChange(e.target.value)}
-        />
-      )}
+      <Textarea
+        rows={descriptor.id === 'preservePatterns' ? 5 : 3}
+        placeholder={descriptor.placeholder}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+      />
     </Field.Root>
   );
 }
@@ -104,10 +97,7 @@ function AutoRunToggle({
 }: {
   label: string;
   value: boolean | undefined;
-  resolved: {
-    value: boolean;
-    from: ProjectLifecycleDomainSnapshot['resolved']['autoRunSetup']['from'];
-  };
+  resolved: boolean;
   onCheckedChange: (checked: boolean) => void;
   onReset: () => void;
 }) {
@@ -121,7 +111,7 @@ function AutoRunToggle({
           </Button>
         ) : null}
         <Switch
-          checked={effectiveAutoRunToggleValue(value, resolved.value)}
+          checked={effectiveAutoRunToggleValue(value, resolved)}
           onCheckedChange={onCheckedChange}
         />
       </div>
@@ -131,9 +121,11 @@ function AutoRunToggle({
 
 function ProjectEnvironmentVariables({
   form,
+  error,
   update,
 }: {
   form: EnvironmentFormState;
+  error: string | null;
   update: FormUpdate<EnvironmentFormState>;
 }) {
   return (
@@ -148,6 +140,7 @@ function ProjectEnvironmentVariables({
         entries={form.variables}
         onChange={(variables) => update('variables', variables)}
       />
+      {error ? <Field.Error match>{error}</Field.Error> : null}
     </Field.Root>
   );
 }
@@ -156,6 +149,7 @@ export function ShareableSettingsSection({
   lifecycleForm,
   fileHandlingForm,
   environmentForm,
+  environmentError,
   updateLifecycle,
   updateFileHandling,
   updateEnvironment,
@@ -166,6 +160,8 @@ export function ShareableSettingsSection({
   lifecycle,
   fileHandling,
   hostActionReason,
+  approveTeamConfig,
+  revokeTeamConfigApproval,
 }: ShareableSettingsSectionProps) {
   const topLevelFields = SHAREABLE_FIELD_DESCRIPTORS.filter((descriptor) => !descriptor.group);
   const lifecycleFields = SHAREABLE_FIELD_DESCRIPTORS.filter(
@@ -204,21 +200,23 @@ export function ShareableSettingsSection({
         </p>
       ) : null}
 
-      <ProjectEnvironmentVariables form={environmentForm} update={updateEnvironment} />
+      <ProjectEnvironmentVariables
+        form={environmentForm}
+        error={environmentError}
+        update={updateEnvironment}
+      />
 
       <Separator />
 
-      {topLevelFields.map((descriptor, index) => (
-        <Fragment key={descriptor.id}>
-          {index > 0 ? <Separator /> : null}
-          <ShareableField
-            descriptor={descriptor}
-            value={valueFor(descriptor)}
-            isPersonal={hasPersonalValue(descriptor)}
-            onChange={(value) => updateField(descriptor, value)}
-            getOverrideSources={getOverrideSources}
-          />
-        </Fragment>
+      {topLevelFields.map((descriptor) => (
+        <ShareableField
+          key={descriptor.id}
+          descriptor={descriptor}
+          value={valueFor(descriptor)}
+          isPersonal={hasPersonalValue(descriptor)}
+          onChange={(value) => updateField(descriptor, value)}
+          getOverrideSources={getOverrideSources}
+        />
       ))}
 
       <Separator />
@@ -235,19 +233,26 @@ export function ShareableSettingsSection({
               type="button"
               variant="link"
               size="sm"
-              className="group text-muted-foreground inline-flex h-auto cursor-pointer items-center gap-1 px-0 text-sm font-normal hover:text-foreground hover:no-underline focus-visible:ring-0 focus-visible:outline-none"
+              className="group inline-flex h-auto cursor-pointer items-center gap-1 px-0 text-sm font-normal text-muted-foreground hover:text-foreground hover:no-underline focus-visible:ring-0 focus-visible:outline-none"
               onClick={() => openExternal('https://www.emdash.sh/docs/project-config')}
             >
               <span className="font-sans text-xs transition-colors group-hover:text-foreground">
                 docs
               </span>
-              <span className="text-muted-foreground text-sm transition-colors group-hover:text-foreground">
+              <span className="text-sm text-muted-foreground transition-colors group-hover:text-foreground">
                 ↗
               </span>
             </Button>
             <span> for the full project config reference.</span>
           </Field.Description>
         </Field.Root>
+
+        <TeamConfigApproval
+          teamConfig={lifecycle.teamConfig}
+          teamConfigBlock={lifecycle.teamConfigBlock}
+          approveTeamConfig={approveTeamConfig}
+          revokeTeamConfigApproval={revokeTeamConfigApproval}
+        />
 
         {lifecycleFields.map((descriptor) => (
           <ShareableField
@@ -262,7 +267,7 @@ export function ShareableSettingsSection({
                 <AutoRunToggle
                   label="Auto-run on task creation"
                   value={lifecycleForm.autoRunSetupScriptOnTaskCreation}
-                  resolved={lifecycle.resolved.autoRunSetup}
+                  resolved={lifecycle.resolved.autoRunSetup.value}
                   onCheckedChange={(checked) =>
                     updateLifecycle('autoRunSetupScriptOnTaskCreation', checked)
                   }
@@ -272,7 +277,7 @@ export function ShareableSettingsSection({
                 <AutoRunToggle
                   label="Auto-run on task creation"
                   value={lifecycleForm.autoRunRunScriptOnTaskCreation}
-                  resolved={lifecycle.resolved.autoRunRun}
+                  resolved={lifecycle.resolved.autoRunRun.value}
                   onCheckedChange={(checked) =>
                     updateLifecycle('autoRunRunScriptOnTaskCreation', checked)
                   }

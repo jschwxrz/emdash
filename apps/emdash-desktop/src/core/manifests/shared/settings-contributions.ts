@@ -1,8 +1,5 @@
 import { defaultAgentSettingsContribution } from '@core/features/agents/contributions/settings';
-import {
-  browserPreviewSettingsContribution,
-  browserSettingsContribution,
-} from '@core/features/browser/contributions/settings';
+import { browserSettingsContribution } from '@core/features/browser/contributions/settings';
 import { preferredConversationTypeSettingsContribution } from '@core/features/conversations/contributions/settings';
 import { filesSettingsContribution } from '@core/features/editor/contributions/settings';
 import { emdashMcpSettingsContribution } from '@core/features/orchestration/contributions/settings';
@@ -43,7 +40,6 @@ export const appSettingsSchemaContributions = {
   openIn: openInSettingsContribution,
   interface: interfaceSettingsContribution,
   terminal: terminalSettingsContribution,
-  browserPreview: browserPreviewSettingsContribution,
   browser: browserSettingsContribution,
   emdashMcp: emdashMcpSettingsContribution,
   changesViewMode: changesViewModeSettingsContribution,
@@ -52,5 +48,3 @@ export const appSettingsSchemaContributions = {
 
 export type AppSettings = SettingsValues<typeof appSettingsSchemaContributions>;
 export type AppSettingsKey = keyof AppSettings;
-
-export const AppSettingsKeys = Object.keys(appSettingsSchemaContributions) as AppSettingsKey[];

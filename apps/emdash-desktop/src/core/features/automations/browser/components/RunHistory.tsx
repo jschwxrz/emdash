@@ -82,7 +82,6 @@ export function RunHistory({ automation }: RunHistoryProps) {
             {runs.data.map((run) => (
               <AutomationRunRow
                 key={run.id}
-                runId={run.id}
                 automationId={automation.id}
                 projectId={automation.projectId ?? null}
                 run={run}
@@ -101,6 +100,17 @@ export function RunHistory({ automation }: RunHistoryProps) {
               </div>
             )}
           </>
+        ) : runs.error ? (
+          <EmptyState
+            label="Could not load runs."
+            description={runs.error.message}
+            action={
+              <Button variant="secondary" size="sm" onClick={() => void runs.refresh()}>
+                Retry
+              </Button>
+            }
+            className="h-full bg-transparent"
+          />
         ) : (
           <EmptyState label="No runs yet." className="h-full bg-transparent" />
         )}

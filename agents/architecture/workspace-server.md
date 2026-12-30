@@ -155,13 +155,19 @@ The wire contract is versioned with a single [semver](https://semver.org) string
 [`packages/core/src/workspace-server/versions/index.ts`](../../packages/core/src/workspace-server/versions/index.ts):
 
 ```ts
-export const PROTOCOL_VERSION = '13.7.0';
+export const PROTOCOL_VERSION = '13.8.0';
 ```
 
-Protocol 13.7 preserves optional desktop prompt IDs in the initial ACP queue and
-disables Git checkout hooks when creating untrusted worktrees. Older peers can
-still use ordinary worktrees. The desktop requires 13.7 for restricted agent
-branch creation and retains 13.6 support for fork pull requests.
+The desktop checks optional `server.capabilities` on each physical connection.
+`preparedAcpLaunch` enables an assignment during ACP startup and a single release
+through `acp.commitLaunch`. Without it, the desktop configures and sends separately.
+A reconnect to a host without the capability invalidates any pending release.
+`restrictedWorktrees` enables agent-created branches with Git hooks disabled.
+The standard 13.6 fork pull request path remains available independently.
+
+Early 13.7 servers shipped initial prompt IDs without team command approvals.
+For peers through 13.7, the desktop checks the host's project config for approval
+support before invoking lifecycle scripts.
 
 ### What each component means
 
@@ -336,6 +342,24 @@ Minors in protocol 13, and what each introduced:
   `workspaceRegistry.createWorktree` input also accepts an optional `untrusted` marker. Against a
   13.5 server, a 13.6 client fails closed for `untrusted: true` and strips `untrusted: false`
   before dispatching.
+- **13.7** adds `workspaceRegistry.approveTeamConfig` and `revokeTeamConfigApproval`, and an optional
+  `teamConfig` on the project config state (see
+  [Team Command Approval](./settings.md#team-command-approval)). A 13.7 server skips unapproved
+  `.emdash.json` commands for every client, so a 13.6 desktop simply does not run them. Older servers
+  run them without asking. Against one, the desktop reads the project config before `activateWorkspace`,
+  `runScript`, `deactivateWorkspace`, `deleteWorkspace` and `deleteWorktree`, refuses the call if it
+  would run team commands, and replaces a team `shellSetup` with the host default for new sessions.
+  The refusal is a thrown `CONTRACT_MISMATCH`: callers that return a `Result` map it to a typed error
+  (`isContractMismatch`), and the deletion sweep records it as a terminal stop until the user retries.
+  Projects without team commands are unaffected. Two limits remain on servers below 13.7: the file can
+  change between that read and the call, and automations scheduled on the server activate workspaces
+  without the desktop. Updating the server closes both.
+  Terminal and TUI starts still accept a `shellSetup` from the client; the desktop passes the value the
+  same host's registry already gated.
+- **13.8** adds optional `branch` to `workspaceRegistry.deleteWorktree`: the branch the desktop
+  created the worktree with, for records that do not store it. A 13.8 server deletes only the branch
+  the worktree was created with. Older servers delete whichever is checked out, so against them the
+  desktop removes the worktree and keeps every branch.
 
 A server below 13.3 ignores the optional environment fields and cannot serve the two 13.3
 procedures; against it the Settings → MCP list fails to load. The first release with protocol 13

@@ -1,5 +1,4 @@
 import { action, computed, makeObservable, observable, reaction, runInAction } from 'mobx';
-import type { Snapshottable } from '@core/primitives/workbench-shell/browser/tabs/snapshottable';
 import {
   addTabId,
   removeTabId,
@@ -69,9 +68,7 @@ class TabEntryImpl<S = unknown> implements TabEntry<S> {
  *
  * Domain resource managers (not the engine) are responsible for ref-counting.
  */
-export class PaneStore<R extends TabRegistry = TabRegistry>
-  implements Snapshottable<TabManagerSnapshot>, TabHost
-{
+export class PaneStore<R extends TabRegistry = TabRegistry> implements TabHost {
   /** All open tab entries keyed by tabId. O(1) lookup; finer-grained MobX reactivity. */
   readonly entries = observable.map<string, TabEntryImpl>();
   /** Domain resources keyed by tabId. Parallel to entries. */
@@ -98,10 +95,10 @@ export class PaneStore<R extends TabRegistry = TabRegistry>
     | null;
   private readonly _paneForTab: (id: string) => PaneStore<R> | undefined;
   /**
-   * Returns true when a single-mount tab with this kind + resourceKey is open.
+   * Returns the pane where a single-mount tab with this kind + resourceKey is open.
    * Injected by PaneLayoutStore to scan every pane; defaults to this pane only.
    */
-  private readonly _isSingleMountOpen: (kind: string, key: string) => boolean;
+  private readonly _paneForSingleMount: (kind: string, key: string) => PaneStore<R> | undefined;
   private readonly _closedTabHistory: Array<{
     desc: TabDescriptor;
     index: number;
@@ -111,6 +108,8 @@ export class PaneStore<R extends TabRegistry = TabRegistry>
   private _contentFocuser: (() => void) | null = null;
   /** Disposes the per-pane onActivate effect reaction. */
   private readonly _onActivateDisposer: () => void;
+  /** Set by dispose(). From then on no resource is created here, and none is disposed again. */
+  private _disposed = false;
 
   get ctx(): TabViewContext {
     return this._ctx;
@@ -122,7 +121,7 @@ export class PaneStore<R extends TabRegistry = TabRegistry>
     opts?: {
       layoutOpener?: (kind: string, args: Record<string, unknown>, config?: TabOpenOptions) => void;
       paneForTab?: (id: string) => PaneStore<R> | undefined;
-      isSingleMountOpen?: (kind: string, key: string) => boolean;
+      paneForSingleMount?: (kind: string, key: string) => PaneStore<R> | undefined;
       isViewActive?: () => boolean;
     }
   ) {
@@ -130,8 +129,9 @@ export class PaneStore<R extends TabRegistry = TabRegistry>
     this._ctx = ctx;
     this._layoutOpener = opts?.layoutOpener ?? null;
     this._paneForTab = opts?.paneForTab ?? (() => this);
-    this._isSingleMountOpen =
-      opts?.isSingleMountOpen ?? ((kind, key) => !!this.findSingleMountEntry(kind, key));
+    this._paneForSingleMount =
+      opts?.paneForSingleMount ??
+      ((kind, key) => (this.findSingleMountEntry(kind, key) ? this : undefined));
     this._isViewActive = opts?.isViewActive ?? (() => false);
 
     makeObservable(this, {
@@ -192,21 +192,6 @@ export class PaneStore<R extends TabRegistry = TabRegistry>
 
   get activeEntry(): TabEntry | undefined {
     return this.entries.get(this.resolvedActiveTabId ?? '');
-  }
-
-  /** All entries of the given kind, in tab-order. */
-  entriesOfKind<E extends TabEntry>(kind: string): E[] {
-    const result: E[] = [];
-    for (const id of this.tabOrder) {
-      const entry = this.entries.get(id);
-      if (entry?.kind === kind) result.push(entry as unknown as E);
-    }
-    return result;
-  }
-
-  activeEntryOfKind<E extends TabEntry>(kind: string): E | undefined {
-    const entry = this.activeEntry;
-    return entry?.kind === kind ? (entry as unknown as E) : undefined;
   }
 
   /** All resources of the given kind, in tab-order. */
@@ -309,35 +294,36 @@ export class PaneStore<R extends TabRegistry = TabRegistry>
   }
 
   /**
-   * Open a tab in THIS pane. Skips single-mount cardinality (that is enforced by
-   * the layout store before routing here). Handles preview retarget within the pane.
+   * Open a tab in THIS pane. Cross-pane single-mount cardinality is enforced by the
+   * layout store before routing here; this handles the in-pane single-mount match and
+   * preview retarget.
    *
    * `initialState` is the already-computed state from the layout store.
-   * `isPreview` comes from the caller's `preview` flag.
-   * `overrideState` applies when the layout found a single-mount match in this pane.
+   * `isPreview` comes from the caller's `preview` flag. Returns the id of the opened or
+   * focused tab.
    */
   openWithState(
     kind: string,
     initialState: unknown,
-    opts?: { isPreview?: boolean; overrideState?: boolean }
-  ): void {
+    opts?: { isPreview?: boolean }
+  ): string | undefined {
+    if (this._disposed) return undefined;
     const isPreview = opts?.isPreview ?? false;
 
     if (!this.registry.has(kind)) {
       console.warn(`[PaneStore] Unknown tab kind: ${kind}`);
-      return;
+      return undefined;
     }
     const def = this.registry.get(kind);
 
-    // Single-mount dedup: if already open in THIS pane, focus (and optionally update state).
+    // Single-mount dedup: if already open in THIS pane, focus it.
     if ((def.mount ?? 'multi') === 'single') {
       const key = def.resourceKey(initialState as never);
       const existing = this.findSingleMountEntry(kind, key);
       if (existing) {
         if (!isPreview) existing.isPreview = false;
-        if (opts?.overrideState) existing.state = initialState;
         this.setActiveTab(existing.tabId);
-        return;
+        return existing.tabId;
       }
     }
 
@@ -347,7 +333,7 @@ export class PaneStore<R extends TabRegistry = TabRegistry>
       if (previewEntry) {
         this.retargetEntry(previewEntry.tabId, { state: initialState, isPreview: true });
         this.setActiveTab(previewEntry.tabId);
-        return;
+        return previewEntry.tabId;
       }
     }
 
@@ -355,6 +341,7 @@ export class PaneStore<R extends TabRegistry = TabRegistry>
     const tabId = crypto.randomUUID();
     const entry = new TabEntryImpl(kind, tabId, isPreview, initialState);
     this._attachEntryAndInitialize(entry, { activate: true });
+    return tabId;
   }
 
   /**
@@ -373,15 +360,12 @@ export class PaneStore<R extends TabRegistry = TabRegistry>
         ? def.onBeforeOpen(args as never, this._ctx)
         : (args as unknown);
       if (state === null) return;
-      this.openWithState(kind, state, {
-        isPreview: !!config?.preview,
-        overrideState: !!config?.overrideState,
-      });
+      this.openWithState(kind, state, { isPreview: !!config?.preview });
     }
   }
 
   /**
-   * Typed open for direct PaneStore consumers (e.g. PaneLayoutStore routing into a pane).
+   * Typed open for direct PaneStore consumers.
    */
   open<K extends KindOf<R>>(kind: K, args: OpenArgsOf<R, K>, config?: TabOpenOptions): void {
     this.openKind(kind as string, args, config);
@@ -439,8 +423,7 @@ export class PaneStore<R extends TabRegistry = TabRegistry>
     if (!entry || !this.registry.has(entry.kind)) return;
     const def = this.registry.get(entry.kind);
     const resource = this._resources.get(tabId);
-    if (!resource || !def.commands?.rename) return;
-    def.commands.rename.exec(resource, name);
+    if (resource) def.rename?.(resource, name);
   }
 
   canRenameActiveTab(): boolean {
@@ -448,7 +431,7 @@ export class PaneStore<R extends TabRegistry = TabRegistry>
     if (!id) return false;
     const entry = this.entries.get(id);
     if (!entry || !this.registry.has(entry.kind)) return false;
-    return Boolean(this.registry.get(entry.kind).commands?.rename);
+    return Boolean(this.registry.get(entry.kind).rename);
   }
 
   /** Signals inline rename of the active tab when its kind supports it. */
@@ -503,6 +486,7 @@ export class PaneStore<R extends TabRegistry = TabRegistry>
   }
 
   restoreSnapshot(snapshot: Partial<TabManagerSnapshot>): void {
+    if (this._disposed) return;
     if (snapshot.tabs) {
       // Dispose all current entries.
       for (const id of [...this.tabOrder]) {
@@ -524,6 +508,8 @@ export class PaneStore<R extends TabRegistry = TabRegistry>
   }
 
   dispose(): void {
+    if (this._disposed) return;
+    this._disposed = true;
     this._onActivateDisposer();
     for (const id of [...this.tabOrder]) {
       this._disposeEntry(id);
@@ -549,20 +535,25 @@ export class PaneStore<R extends TabRegistry = TabRegistry>
   /**
    * Adopts a detached entry+resource from another pane WITHOUT calling initialize.
    * Used by moveTab — the resource continues with no lifecycle transition.
+   * With `replacePreview`, an adopted preview takes the place of this pane's preview of its kind.
    */
   adoptEntry(
     entry: TabEntryImpl,
     resource: TabResource,
-    opts?: { insertBeforeTabId?: string; activate?: boolean }
+    opts?: { insertBeforeTabId?: string; activate?: boolean; replacePreview?: boolean }
   ): void {
+    const replaced =
+      opts?.replacePreview && entry.isPreview ? this._previewEntryOfKind(entry.kind) : undefined;
+    const insertBeforeTabId = replaced?.tabId ?? opts?.insertBeforeTabId;
     this.entries.set(entry.tabId, entry);
     this._resources.set(entry.tabId, resource);
-    const insertIdx = opts?.insertBeforeTabId ? this.tabOrder.indexOf(opts.insertBeforeTabId) : -1;
+    const insertIdx = insertBeforeTabId ? this.tabOrder.indexOf(insertBeforeTabId) : -1;
     if (insertIdx === -1) {
       this.tabOrder.push(entry.tabId);
     } else {
       this.tabOrder.splice(insertIdx, 0, entry.tabId);
     }
+    if (replaced) this._removeTab(replaced.tabId, { recordHistory: false });
     if (opts?.activate ?? false) this.activeTabId = entry.tabId;
   }
 
@@ -574,6 +565,7 @@ export class PaneStore<R extends TabRegistry = TabRegistry>
    *   3. Initialize the new resource.
    */
   retargetEntry(tabId: string, update: { state: unknown; isPreview?: boolean }): void {
+    if (this._disposed) return;
     const oldEntry = this.entries.get(tabId);
     if (!oldEntry) return;
 
@@ -604,6 +596,7 @@ export class PaneStore<R extends TabRegistry = TabRegistry>
    * reopen never creates a second tab for the same resource.
    */
   reopenClosedTab(): void {
+    if (this._disposed) return;
     for (let record = this._closedTabHistory.pop(); record; record = this._closedTabHistory.pop()) {
       const { desc, index } = record;
       if (!this.registry.has(desc.kind)) continue;
@@ -611,7 +604,7 @@ export class PaneStore<R extends TabRegistry = TabRegistry>
       const def = this.registry.get(kind);
       if (
         (def.mount ?? 'multi') === 'single' &&
-        this._isSingleMountOpen(kind, def.resourceKey(state as never))
+        this._paneForSingleMount(kind, def.resourceKey(state as never))
       ) {
         continue;
       }
@@ -627,10 +620,6 @@ export class PaneStore<R extends TabRegistry = TabRegistry>
   }
 
   private _attachEntryAndInitialize(entry: TabEntryImpl, opts?: { activate?: boolean }): void {
-    if (!this.registry.has(entry.kind)) {
-      console.warn(`[PaneStore] No provider for kind: ${entry.kind}`);
-      return;
-    }
     const def = this.registry.get(entry.kind);
     const resource = def.initialize(entry as never, this._buildHandle(entry), this._ctx);
     this.entries.set(entry.tabId, entry);
@@ -639,19 +628,25 @@ export class PaneStore<R extends TabRegistry = TabRegistry>
     if (opts?.activate) this.activeTabId = entry.tabId;
   }
 
-  private _removeTab(id: string, options?: { userInitiated?: boolean; keptTabId?: string }): void {
+  private _removeTab(
+    id: string,
+    options?: { userInitiated?: boolean; keptTabId?: string; recordHistory?: boolean }
+  ): void {
     const entry = this.entries.get(id);
     if (!entry) return;
     const resource = this._resources.get(id);
 
     // Record for reopen history before removing.
     const index = this.tabOrder.indexOf(id);
-    this._closedTabHistory.push({ desc: descriptorOf(entry), index });
-    if (this._closedTabHistory.length > PaneStore._MAX_CLOSED_HISTORY) {
-      this._closedTabHistory.shift();
+    if (options?.recordHistory !== false) {
+      this._closedTabHistory.push({ desc: descriptorOf(entry), index });
+      if (this._closedTabHistory.length > PaneStore._MAX_CLOSED_HISTORY) {
+        this._closedTabHistory.shift();
+      }
     }
 
-    this._disposeEntry(id);
+    // A close confirmed after dispose() must not release the resource a second time.
+    if (!this._disposed) this._disposeEntry(id);
     this.entries.delete(id);
     this._resources.delete(id);
     removeTabId(this, id);
@@ -678,10 +673,13 @@ export class PaneStore<R extends TabRegistry = TabRegistry>
       pin: action(() => {
         entry.isPreview = false;
       }),
-      close: (opts?: { force?: boolean }): Promise<boolean> => {
+      close: (opts?: { force?: boolean; recordHistory?: boolean }): Promise<boolean> => {
         // A split or drag transfers the resource, not its handle. Resolve the owner
         // again on removal: the tab can also move while an async veto is pending.
-        const remove = () => this._paneForTab(entry.tabId)?._removeTab(entry.tabId);
+        const remove = () =>
+          this._paneForTab(entry.tabId)?._removeTab(entry.tabId, {
+            recordHistory: opts?.recordHistory,
+          });
         if (opts?.force) {
           runInAction(remove);
           return Promise.resolve(true);
@@ -705,13 +703,22 @@ export class PaneStore<R extends TabRegistry = TabRegistry>
         runInAction(remove);
         return Promise.resolve(true);
       },
-      open: (
-        kind: string,
-        args: Record<string, unknown>,
-        config?: { target?: unknown; preview?: boolean; overrideState?: boolean }
-      ) => {
-        this.openKind(kind, args, config as TabOpenOptions | undefined);
-      },
+      updateState: action((state: unknown) => {
+        const pane = this._paneForTab(entry.tabId);
+        if (pane?.entries.get(entry.tabId) !== entry) return;
+        const key = pane.registry.get(entry.kind).resourceKey(state as never);
+        const otherPane = this._paneForSingleMount(entry.kind, key);
+        const other = otherPane?.findSingleMountEntry(entry.kind, key);
+        if (!otherPane || !other || other === entry) {
+          entry.state = state;
+          return;
+        }
+        const wasActive = pane.resolvedActiveTabId === entry.tabId;
+        if (!entry.isPreview) other.isPreview = false;
+        pane._removeTab(entry.tabId);
+        if (wasActive) otherPane.setActiveTab(other.tabId);
+      }),
+      open: (kind, args, config) => this.openKind(kind, args, config),
     };
   }
 }

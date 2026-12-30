@@ -5,6 +5,8 @@ import {
   applyPersonalProjectConfigPatch,
   collectProjectConfigSources,
   resolveProjectConfig,
+  teamConfigDigest,
+  withheldTeamScripts,
 } from './project-config';
 
 function record(
@@ -34,75 +36,31 @@ function record(
 }
 
 describe('project lifecycle config resolver', () => {
-  it('collects team sources root-first by working directory and ignores duplicate paths', () => {
-    const records = [
-      record('wt-z', '/project/z'),
-      record('duplicate', '/project/a'),
-      record('repo', '/project', { kind: 'repository', parentId: null }),
-      record('wt-a', '/project/a'),
-    ];
+  it('collects team sources from the project root', () => {
+    const repository = record('repo', '/project', { kind: 'repository', parentId: null });
     const configs = new Map([
       [
         'repo',
         {
-          config: { preservePatterns: ['root/**'], scripts: { setup: 'root setup' } },
-          parseError: false,
-        },
-      ],
-      [
-        'wt-a',
-        {
-          config: { preservePatterns: [], scripts: { run: 'a run' }, shellSetup: 'a shell' },
-          parseError: false,
-        },
-      ],
-      [
-        'duplicate',
-        {
-          config: { scripts: { run: 'duplicate run' } },
-          parseError: false,
-        },
-      ],
-      [
-        'wt-z',
-        {
-          config: { scripts: { teardown: 'z teardown' } },
+          config: {
+            preservePatterns: ['root/**'],
+            scripts: { setup: 'root setup', run: 'root run', teardown: 'root teardown' },
+            shellSetup: 'root shell',
+          },
           parseError: false,
         },
       ],
     ]);
 
-    expect(collectProjectConfigSources(records, configs)).toEqual({
+    expect(collectProjectConfigSources(repository, configs)).toEqual({
       preservePatterns: [
-        {
-          workspaceId: 'repo',
-          path: '/project/.emdash.json',
-          value: ['root/**'],
-        },
+        { workspaceId: 'repo', path: '/project/.emdash.json', value: ['root/**'] },
       ],
       prepare: [],
-      setup: [
-        {
-          workspaceId: 'repo',
-          path: '/project/.emdash.json',
-          value: 'root setup',
-        },
-      ],
-      run: [
-        {
-          workspaceId: 'duplicate',
-          path: '/project/a/.emdash.json',
-          value: 'duplicate run',
-        },
-      ],
-      teardown: [
-        {
-          workspaceId: 'wt-z',
-          path: '/project/z/.emdash.json',
-          value: 'z teardown',
-        },
-      ],
-      shellSetup: [],
+      setup: [{ workspaceId: 'repo', path: '/project/.emdash.json', value: 'root setup' }],
+      run: [{ workspaceId: 'repo', path: '/project/.emdash.json', value: 'root run' }],
+      teardown: [{ workspaceId: 'repo', path: '/project/.emdash.json', value: 'root teardown' }],
+      shellSetup: [{ workspaceId: 'repo', path: '/project/.emdash.json', value: 'root shell' }],
     });
   });
 
@@ -133,11 +91,14 @@ describe('project lifecycle config resolver', () => {
   });
 
   it('resolves each field personal > team > host default > built-in with provenance', () => {
+    const commands = { setup: 'team setup', run: 'team run', shellSetup: 'team shell' };
+    const digest = teamConfigDigest(commands) ?? undefined;
     const resolved = resolveProjectConfig({
       personalConfig: {
         env: { CLAUDE_CONFIG_DIR: '/tmp/claude-project' },
         scripts: { setup: 'personal setup' },
         autoRunSetup: false,
+        approvedTeamConfigDigest: digest,
       },
       workspaceConfig: {
         scripts: { setup: 'team setup', run: 'team run' },
@@ -159,6 +120,89 @@ describe('project lifecycle config resolver', () => {
         autoRunSetup: { value: false, from: 'personal' },
         autoRunRun: { value: false, from: 'built-in' },
       },
+      teamConfig: { status: 'approved', digest, commands },
+    });
+  });
+
+  describe('team config approval', () => {
+    const team = {
+      preservePatterns: ['.env.sample'],
+      scripts: { prepare: 'p', setup: 's', run: 'r', teardown: 't' },
+      shellSetup: 'source team',
+    };
+    const digest = teamConfigDigest({ ...team.scripts, shellSetup: team.shellSetup })!;
+    const resolve = (
+      workspaceConfig: Parameters<typeof resolveProjectConfig>[0]['workspaceConfig'],
+      personalConfig: Parameters<typeof resolveProjectConfig>[0]['personalConfig'] = {},
+      untrusted = false
+    ) =>
+      resolveProjectConfig({
+        personalConfig,
+        workspaceConfig,
+        hostSettings: { shellSetup: 'source host' },
+        untrusted,
+      });
+
+    it('skips every team command while pending and keeps preserve patterns', () => {
+      const { resolved, teamConfig } = resolve(team);
+      for (const script of ['prepare', 'setup', 'run', 'teardown'] as const) {
+        expect(resolved[script]).toBeUndefined();
+      }
+      expect(resolved.shellSetup).toEqual({ value: 'source host', from: 'host-default' });
+      expect(resolved.preservePatterns).toEqual({ value: ['.env.sample'], from: 'team' });
+      expect(teamConfig).toEqual({
+        status: 'pending',
+        digest,
+        commands: { ...team.scripts, shellSetup: team.shellSetup },
+      });
+    });
+
+    it('keeps personal scripts while pending and reports only the withheld ones', () => {
+      const pending = resolve(team, { scripts: { setup: 'mine' } });
+      expect(pending.resolved.setup).toEqual({ value: 'mine', from: 'personal' });
+      expect(withheldTeamScripts(pending)).toEqual(['prepare', 'run', 'teardown']);
+
+      const approved = resolve(team, { approvedTeamConfigDigest: digest });
+      expect(withheldTeamScripts(approved)).toEqual([]);
+      expect(approved.resolved.shellSetup).toEqual({ value: 'source team', from: 'team' });
+    });
+
+    it('needs no approval when every command is blank', () => {
+      for (const config of [
+        {},
+        { preservePatterns: ['.env'] },
+        { scripts: {} },
+        { scripts: { prepare: '', setup: '  ', run: '\n\t', teardown: '' }, shellSetup: ' ' },
+      ]) {
+        const { resolved, teamConfig } = resolve(config);
+        expect(teamConfig).toEqual({ status: 'none', digest: null, commands: {} });
+        for (const script of ['prepare', 'setup', 'run', 'teardown'] as const) {
+          expect(resolved[script]?.value ?? '').toBe('');
+        }
+      }
+    });
+
+    it('identifies commands by field and exact text, not by file formatting', () => {
+      expect(teamConfigDigest({ setup: 'x' })).toMatch(/^[0-9a-f]{64}$/);
+      expect(resolve({ scripts: { setup: 'x', run: '' } }).teamConfig.digest).toBe(
+        resolve({ scripts: { setup: 'x' }, preservePatterns: ['a'] }).teamConfig.digest
+      );
+      const digests = [
+        { setup: 'x' },
+        { run: 'x' },
+        { shellSetup: 'x' },
+        { setup: 'x ' },
+        { setup: 'x', run: 'x' },
+      ].map(teamConfigDigest);
+      expect(new Set(digests).size).toBe(digests.length);
+    });
+
+    it('does not let approval loosen the restrictions on an untrusted worktree', () => {
+      const { resolved } = resolve(team, { approvedTeamConfigDigest: digest }, true);
+      for (const script of ['prepare', 'setup', 'run', 'teardown'] as const) {
+        expect(resolved[script]).toBeUndefined();
+      }
+      expect(resolved.shellSetup).toEqual({ value: 'source host', from: 'host-default' });
     });
   });
 

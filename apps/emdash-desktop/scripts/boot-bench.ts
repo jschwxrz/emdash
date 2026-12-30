@@ -7,7 +7,7 @@
  *   launch → window visible   (target ≤ 1.5 s)
  *   launch → usable workspace (target ≤ 5 s)
  *
- * Measurement conditions (see .scratch/boot-time/issues/03-choose-metric-and-target.md):
+ * Measurement conditions:
  * packaged build, isolated profile with 8 local projects, cold-app/warm-OS,
  * median of N runs. This script is the release-checklist boot check — run it
  * before releases and when touching boot code.
@@ -92,14 +92,8 @@ export function parseRunLog(text: string): RunResult {
           processStartEpochMs = lineEpochMs - entry.sinceProcessStartMs;
         }
       }
-      // 'window-visible' is the actual show() moment (window-first boot);
-      // 'window-ready-to-show' is kept as a fallback for older builds.
-      if (mark === 'window-visible') {
-        result.windowVisibleMs = entry.sinceProcessStartMs;
-      }
-      if (mark === 'window-ready-to-show' && result.windowVisibleMs === undefined) {
-        result.windowVisibleMs = entry.sinceProcessStartMs;
-      }
+      // 'window-visible' is the actual show() moment (window-first boot).
+      if (mark === 'window-visible') result.windowVisibleMs = entry.sinceProcessStartMs;
       continue;
     }
 

@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { permissionDecisionSchema } from '#runtimes/acp/api/models/permissions';
-import { promptInputSchema, queuedPromptSchema } from '#runtimes/acp/api/models/prompt';
+import { promptInputSchema } from '#runtimes/acp/api/models/prompt';
 import { transcriptTurnSchema } from '#runtimes/acp/api/models/turns';
 import { acpSetOptionErrorSchema } from './errors';
 import { providerOptionValueSchema, providerOptionValuesSchema } from './models/config';
@@ -35,6 +35,28 @@ export const expectedIdleSchema = z.object({
   fastMode: z.boolean().optional(),
   /** Unverified adapter permissions require a human decision for this prompt. */
   confirmUntil: z.number().int().positive().optional(),
+});
+// A launch carries the first prompt to the worker before startup. The
+// desktop releases it only after checking the actual activation and mode.
+export const initialLaunchSchema = expectedIdleSchema
+  .pick({
+    model: true,
+    effort: true,
+    fastMode: true,
+  })
+  .extend({ promptId: z.uuid(), text: z.string().trim().min(1).max(128_000) });
+export type InitialLaunch = z.infer<typeof initialLaunchSchema>;
+export const preparedLaunchSchema = z.object({
+  promptId: z.uuid(),
+  generation: z.string(),
+  mode: z.string(),
+  entries: providerOptionValuesSchema,
+});
+export type PreparedLaunch = z.infer<typeof preparedLaunchSchema>;
+export const commitLaunchSchema = z.object({
+  conversationId: z.string(),
+  promptId: z.uuid(),
+  expectedIdle: expectedIdleSchema,
 });
 export type ExpectedIdle = z.infer<typeof expectedIdleSchema>;
 export const sendPromptCommandSchema = z.object({
@@ -102,5 +124,3 @@ export const historyPageSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('unavailable') }),
 ]);
 export type HistoryPage = z.infer<typeof historyPageSchema>;
-
-export { queuedPromptSchema };

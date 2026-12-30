@@ -20,7 +20,7 @@ export type BrowserProfileSelection = string;
 
 export const BROWSER_PROFILE_PARTITION = `${BROWSER_PARTITION_PREFIX}-profile`;
 
-export type BrowserNavigationProtocol = 'about:' | 'file:' | 'http:' | 'https:';
+export type BrowserNavigationProtocol = 'about:' | 'http:' | 'https:';
 
 export type BrowserUrlNormalizeResult =
   | { ok: true; url: string; protocol: BrowserNavigationProtocol }
@@ -33,7 +33,6 @@ export type BrowserUrlRejectionReason =
   | 'unsupported-file-url';
 
 export type BrowserUrlNormalizeOptions = {
-  allowFileUrls?: boolean;
   allowSearchQueries?: boolean;
 };
 
@@ -83,20 +82,6 @@ export type BrowsingDataKind = 'all' | 'cookies' | 'siteData' | 'cache';
 export function isBrowsingDataKind(value: string): value is BrowsingDataKind {
   return value === 'all' || value === 'cookies' || value === 'siteData' || value === 'cache';
 }
-
-export type BrowserDiagnosticsLevel = 'info' | 'warning' | 'error';
-
-export type BrowserDiagnosticsEntry = {
-  id: string;
-  browserId: string;
-  level: BrowserDiagnosticsLevel;
-  source: 'console' | 'navigation' | 'network';
-  message: string;
-  url?: string;
-  line?: number;
-  column?: number;
-  timestamp: number;
-};
 
 export const BROWSER_DEFAULT_URL = 'about:blank';
 export const BROWSER_DEFAULT_SEARCH_URL = 'https://www.google.com/search';
@@ -183,10 +168,7 @@ export function normalizeBrowserUrl(
   }
 
   if (parsed.protocol === 'file:') {
-    if (!options.allowFileUrls) {
-      return { ok: false, reason: 'unsupported-file-url' };
-    }
-    return { ok: true, url: parsed.toString(), protocol: 'file:' };
+    return { ok: false, reason: 'unsupported-file-url' };
   }
 
   return { ok: false, reason: 'unsupported-protocol' };
@@ -312,7 +294,7 @@ function looksLikeNavigableHost(input: string): boolean {
   const hostLike = input.split(/[/?#]/, 1)[0].toLowerCase();
   if (hostLike.length === 0 || /\s/.test(hostLike)) return false;
   if (hostLike.startsWith('[') && hostLike.includes(']')) return true;
-  return hostLike.includes('.');
+  return hostLike.includes('.') || /^[a-z\d-]+:\d+$/i.test(hostLike);
 }
 
 function withDefaultScheme(input: string): string {
@@ -331,6 +313,7 @@ function explicitSchemePrefix(input: string): string | null {
   const prefix = input.slice(0, colonIndex);
   if (!/^[a-zA-Z][a-zA-Z\d+.-]*$/.test(prefix)) return null;
   if (prefix.includes('.')) return null;
+  if (/^\d+(?:[/?#]|$)/.test(input.slice(colonIndex + 1))) return null;
   return prefix;
 }
 

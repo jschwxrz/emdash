@@ -105,8 +105,8 @@ function deliveredResults(body: string) {
 export function conversationActivity(db: AppDb, conversationId: string) {
   const caller = conversationScope(db, conversationId, 'acp');
   if (!caller) return { rows: [], messages: [] };
-  // The receiving chat gets the sender identity only. Its transcript already
-  // has the prompt, so the activity model never needs to copy the assignment.
+  // Until the worker accepts the assignment, render the desktop's durable
+  // launch. Once accepted the transcript owns the text under the same ID.
   const messages: AgentMessage[] = db
     .select({
       promptId: watches.promptId,
@@ -114,6 +114,10 @@ export function conversationActivity(db: AppDb, conversationId: string) {
       providerId: watches.callerProvider,
       title: conversations.title,
       source: conversations.id,
+      pending: watches.pendingLaunch,
+      operationId: watches.id,
+      status: watches.status,
+      result: watches.result,
     })
     .from(watches)
     .innerJoin(
@@ -122,7 +126,11 @@ export function conversationActivity(db: AppDb, conversationId: string) {
         eq(roots.id, watches.rootId),
         sql`coalesce(${watches.targetProjectId},${roots.projectId}) = ${caller.projectId}`,
         eq(watches.targetHostRef, formatHostRef(caller.hostRef)),
-        eq(watches.targetWorkspaceId, caller.workspaceId)
+        eq(watches.targetTaskId, caller.taskId),
+        or(
+          eq(watches.targetWorkspaceId, caller.workspaceId),
+          and(isNull(watches.targetWorkspaceId), isNotNull(watches.pendingLaunch))
+        )
       )
     )
     .leftJoin(
@@ -137,8 +145,21 @@ export function conversationActivity(db: AppDb, conversationId: string) {
     )
     .where(eq(watches.targetId, conversationId))
     .all()
-    .map(({ title, source, ...entry }) => ({
+    .map(({ title, source, pending, operationId, status, result, ...entry }) => ({
       ...entry,
+      ...(['cancelled', 'superseded', 'unknown'].includes(status) && { withdrawn: true }),
+      ...(pending && {
+        launch: {
+          operationId,
+          text: pending.text,
+          model: pending.model,
+          effort: pending.effort,
+          fastMode: pending.fastMode,
+          ...(status === 'failed' && {
+            error: result || 'Launch failed before the prompt was sent.',
+          }),
+        },
+      }),
       title: title?.trim() || 'Conversation',
       available: source !== null,
     }));
@@ -150,6 +171,10 @@ export function conversationActivity(db: AppDb, conversationId: string) {
       clientRequestId: watches.clientRequestId,
       provider: watches.provider,
       title: conversations.title,
+      launchTitle: sql<
+        string | null
+      >`case when json_valid(${watches.pendingLaunch}) then json_extract(${watches.pendingLaunch}, '$.title') end`,
+      workspacePending: sql<number>`${watches.targetWorkspaceId} is null`,
       target: conversations.id,
       status: watches.status,
       createdAt: watches.createdAt,
@@ -278,7 +303,8 @@ export function conversationActivity(db: AppDb, conversationId: string) {
       callerPromptId: first?.callerPromptId ?? record.callerPromptId,
       clientRequestId: first?.clientRequestId ?? record.clientRequestId,
       provider: providers.get(record.provider) ?? record.provider,
-      title: title?.trim() || 'Conversation',
+      title: title?.trim() || source.launchTitle || 'Conversation',
+      ...(source.workspacePending === 1 && record.status === 'provisioning' && { preparing: true }),
       available: target !== null && source.workspaceId !== null,
       ...(source.workspaceId && source.taskId && source.projectId && source.taskName
         ? {

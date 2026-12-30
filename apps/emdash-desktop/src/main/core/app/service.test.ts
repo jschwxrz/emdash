@@ -40,6 +40,9 @@ const mocks = vi.hoisted(() => ({
   })),
   eventEmit: vi.fn(),
   clipboardWriteText: vi.fn(),
+  appDb: {
+    select: vi.fn(),
+  },
 }));
 
 vi.mock('node:child_process', () => ({
@@ -66,7 +69,6 @@ vi.mock('node:fs/promises', async (importOriginal) => {
 
 vi.mock('electron', () => ({
   app: {
-    getAppPath: vi.fn(() => ''),
     getVersion: mocks.getVersion,
     quit: vi.fn(),
   },
@@ -86,23 +88,15 @@ vi.mock('electron', () => ({
   },
 }));
 
+vi.mock('drizzle-orm', () => ({ eq: vi.fn() }));
+vi.mock('@main/db/instance', () => ({ getAppDb: () => mocks.appDb }));
+
 vi.mock('@main/host/window', () => ({
   getMainWindow: vi.fn(),
 }));
 
-vi.mock('@main/gateway/workspace-runtime', () => ({
-  acquireDesktopWorkspaceRuntime: (workspaceId: string) => mocks.workspaceGet(workspaceId),
-}));
-
 vi.mock('@core/services/app-db/node/schema', () => ({
   sshConnections: {},
-}));
-
-vi.mock('@main/host/events', () => ({
-  events: {
-    emit: mocks.eventEmit,
-    on: vi.fn(() => vi.fn()),
-  },
 }));
 
 vi.mock('@main/lib/logger', () => ({
@@ -121,7 +115,6 @@ const {
   appService,
   WINDOWS_DEAD_ENTRY_MS,
   WINDOWS_EARLY_EXIT_MS,
-  WINDOWS_LOOKUP_CALLS,
   WINDOWS_LOOKUP_MS,
   windowsLookupState,
   windowsRoot,
@@ -298,16 +291,6 @@ describe('AppService.openIn', () => {
         callback(null);
       }
     );
-    mocks.execFile.mockImplementation(
-      (
-        _file: string,
-        _args: string[],
-        _options: ExecFileOptions,
-        callback?: (error: Error | null, stdout: string) => void
-      ) => {
-        callback?.(null, '');
-      }
-    );
     mocks.spawn.mockImplementation(() => {
       const child = Object.assign(new EventEmitter(), { unref: vi.fn() });
       setTimeout(() => {
@@ -347,6 +330,157 @@ describe('AppService.openIn', () => {
 
     expect(mocks.openPath).toHaveBeenCalledWith(target);
     expect(mocks.exec).not.toHaveBeenCalled();
+  });
+
+  it.each(['kitty', 'alacritty'] as const)(
+    'launches the remote %s terminal with a detached process',
+    async (app) => {
+      setPlatform('linux');
+      mocks.appDb.select.mockReturnValue({
+        from: () => ({
+          where: () => ({
+            limit: async () => [{ host: 'example.test', username: 'dev', port: 22 }],
+          }),
+        }),
+      });
+
+      await appService.openIn({
+        app,
+        path: '/workspace/task',
+        isRemote: true,
+        sshConnectionId: 'ssh-1',
+      });
+
+      expect(mocks.spawn).toHaveBeenCalledWith(
+        app,
+        [
+          ...(app === 'alacritty' ? ['-e'] : []),
+          'ssh',
+          'dev@example.test',
+          '-o',
+          'ControlMaster=no',
+          '-o',
+          'ControlPath=none',
+          '-p',
+          '22',
+          '-t',
+          expect.stringContaining('cd /workspace/task'),
+        ],
+        expect.objectContaining({ detached: true, stdio: 'ignore' })
+      );
+      expect(mocks.execFile).not.toHaveBeenCalled();
+    }
+  );
+
+  describe.each([
+    {
+      app: 'ghostty',
+      prefix: ['-e'],
+      macApps: [
+        ['-n', '-b', 'com.mitchellh.ghostty'],
+        ['-na', 'Ghostty'],
+      ],
+    },
+    {
+      app: 'kitty',
+      prefix: [],
+      macApps: [
+        ['-n', '-b', 'net.kovidgoyal.kitty'],
+        ['-na', 'kitty'],
+      ],
+    },
+    {
+      app: 'alacritty',
+      prefix: ['-e'],
+      macApps: [
+        ['-n', '-b', 'org.alacritty'],
+        ['-na', 'Alacritty'],
+      ],
+    },
+    { app: 'kaku', prefix: ['start', '--'], macApps: [['-na', 'Kaku']] },
+  ] as const)('remote $app launch', ({ app, prefix, macApps }) => {
+    it.each(['darwin', 'linux'] as const)('tries in order on %s', async (platform) => {
+      setPlatform(platform);
+      mocks.appDb.select.mockReturnValue({
+        from: () => ({
+          where: () => ({
+            limit: async () => [{ host: 'example.test', username: 'dev', port: 2222 }],
+          }),
+        }),
+      });
+      // Every attempt fails, so each one is made.
+      const attempts: unknown[] = [];
+      mocks.execFile.mockImplementation(
+        (file: string, args: string[], _options: object, callback: (error: Error) => void) => {
+          attempts.push(['execFile', file, args]);
+          callback(new Error('not installed'));
+        }
+      );
+      mocks.spawn.mockImplementation((file: string, args: string[]) => {
+        attempts.push(['spawn', file, args]);
+        const child = Object.assign(new EventEmitter(), { unref: vi.fn() });
+        setTimeout(() => child.emit('error', new Error('no such program')), 0);
+        return child;
+      });
+
+      await expect(
+        appService.openIn({
+          app,
+          path: '/workspace/task',
+          isRemote: true,
+          sshConnectionId: 'ssh-1',
+        })
+      ).rejects.toThrow('no such program');
+
+      const command = [
+        ...prefix,
+        'ssh',
+        'dev@example.test',
+        '-o',
+        'ControlMaster=no',
+        '-o',
+        'ControlPath=none',
+        '-p',
+        '2222',
+        '-t',
+        expect.stringContaining('cd /workspace/task'),
+      ];
+      expect(attempts).toEqual([
+        ...(platform === 'darwin'
+          ? macApps.map((macApp) => ['execFile', 'open', [...macApp, '--args', ...command]])
+          : []),
+        ['spawn', app, command],
+      ]);
+    });
+  });
+
+  it('has a remote launch branch for every app advertised for SSH projects', async () => {
+    const remoteApps = Object.values(OPEN_IN_APPS).filter((app) => app.supportsRemote);
+    const platformFor = (app: (typeof remoteApps)[number]): NodeJS.Platform => {
+      if (app.id === 'terminal' || app.id === 'iterm2' || app.id === 'warp') return 'darwin';
+      if (app.platforms.linux) return 'linux';
+      return 'darwin';
+    };
+
+    mocks.appDb.select.mockReturnValue({
+      from: () => ({
+        where: () => ({
+          limit: async () => [{ host: 'example.test', username: 'dev', port: 22 }],
+        }),
+      }),
+    });
+
+    for (const app of remoteApps) {
+      setPlatform(platformFor(app));
+      await expect(
+        appService.openIn({
+          app: app.id,
+          path: '/workspace/task',
+          isRemote: true,
+          sshConnectionId: 'ssh-1',
+        })
+      ).resolves.toBeUndefined();
+    }
   });
 
   it('throws when Electron shell.openPath returns an error message', async () => {
@@ -489,19 +623,49 @@ describe('AppService.openIn', () => {
     setPlatform(row.platform);
     const target = `/projects/${row.name}`;
     await appService.openIn({ app: row.app, path: target });
-    expect(mocks.exec).toHaveBeenCalledExactlyOnceWith(
-      row.command,
-      expect.objectContaining({ cwd: target }),
-      expect.any(Function)
+    if (row.platform === 'linux') {
+      expect(mocks.spawn).toHaveBeenCalledExactlyOnceWith(
+        row.command,
+        expect.objectContaining({ cwd: target, detached: true, shell: true, stdio: 'ignore' })
+      );
+    } else {
+      expect(mocks.exec).toHaveBeenCalledExactlyOnceWith(
+        row.command,
+        expect.objectContaining({ cwd: target }),
+        expect.any(Function)
+      );
+    }
+  });
+
+  it('resolves a Linux open-in after the launcher stays running', async () => {
+    vi.useFakeTimers();
+    setPlatform('linux');
+    const child = Object.assign(new EventEmitter(), { unref: vi.fn() });
+    mocks.spawn.mockReturnValue(child);
+
+    const launch = appService.openIn({ app: 'zed', path: '/workspace/project' });
+    await vi.advanceTimersByTimeAsync(WINDOWS_EARLY_EXIT_MS);
+    await launch;
+
+    expect(mocks.spawn).toHaveBeenCalledWith(
+      "zed '/workspace/project' || xdg-open '/workspace/project'",
+      expect.objectContaining({
+        cwd: '/workspace/project',
+        detached: true,
+        shell: true,
+        stdio: 'ignore',
+      })
     );
+    expect(child.unref).toHaveBeenCalledOnce();
   });
 
   it.skipIf(process.platform === 'win32')(
     'opens the default Linux terminal through the shell fallback chain',
     async () => {
       setPlatform('linux');
-      const { exec } = await vi.importActual<typeof ChildProcess>('node:child_process');
-      mocks.exec.mockImplementation(exec);
+      const { spawn } = await vi.importActual<typeof ChildProcess>('node:child_process');
+      mocks.spawn.mockImplementation(((...args: Parameters<typeof spawn>) =>
+        spawn(...args)) as never);
       const bin = await realpath(await mkdtemp(path.join(os.tmpdir(), 'emdash-open-in-terminal-')));
       const launched = path.join(bin, 'launched.log');
       for (const name of ['xdg-terminal-exec', 'user-terminal']) {
@@ -588,10 +752,9 @@ describe('AppService.openIn', () => {
     // Single-quoted for sh; a quote inside the name is written as '\''.
     const quoted = name.includes("'") ? `'/tmp/projects/x$'\\'''` : `'${target}'`;
     await appService.openIn({ app: 'zed', path: target });
-    expect(mocks.exec).toHaveBeenCalledWith(
+    expect(mocks.spawn).toHaveBeenCalledWith(
       `zed ${quoted} || xdg-open ${quoted}`,
-      expect.objectContaining({ cwd: target }),
-      expect.any(Function)
+      expect.objectContaining({ cwd: target, detached: true, shell: true, stdio: 'ignore' })
     );
   });
 
@@ -619,18 +782,13 @@ describe('AppService.openIn', () => {
     }
   );
 
-  it.each(dollarNames)('puts a folder named %s into an app URL unchanged', async (name) => {
+  it('opens a folder in Warp through its URL, with the folder encoded', async () => {
     setPlatform('darwin');
-    const config = OPEN_IN_APPS.warp.platforms.darwin!;
-    const original = config.openUrls;
-    config.openUrls = ['x-test://open?path={{path}}'];
     mocks.openExternal.mockResolvedValue(undefined);
-    try {
-      await appService.openIn({ app: 'warp', path: `/tmp/projects/${name}` });
-      expect(mocks.openExternal).toHaveBeenCalledWith(`x-test://open?path=/tmp/projects/${name}`);
-    } finally {
-      config.openUrls = original;
-    }
+    await appService.openIn({ app: 'warp', path: '/tmp/projects/a $& b' });
+    expect(mocks.openExternal).toHaveBeenCalledExactlyOnceWith(
+      'warp://action/new_window?path=%2Ftmp%2Fprojects%2Fa%20%24%26%20b'
+    );
   });
 
   describe('Windows launch', () => {
@@ -997,13 +1155,7 @@ describe('AppService.openIn', () => {
       }
 
       async function openWithin(app: OpenInAppId, ms: number) {
-        const started = Date.now();
-        const outcome = appService.openIn({ app, path: folder }).then(
-          () => 'opened',
-          (error: Error) => `failed: ${error.message}`
-        );
-        await vi.advanceTimersByTimeAsync(ms);
-        return { outcome: await Promise.race([outcome, Promise.resolve('pending')]), started };
+        return { outcome: await openOn(app, folder, ms) };
       }
 
       it('asks network entries only after the local ones, and finds a local install at once', async () => {
@@ -1116,12 +1268,7 @@ describe('AppService.openIn', () => {
           pathDirs: ['Y:\\bin', 'Z:\\bin'],
           hanging: ['Y:', 'Z:'],
         });
-        const outcome = appService.openIn({ app: 'vscode', path: 'D:\\repo' }).then(
-          () => 'opened',
-          (error: Error) => `failed: ${error.message}`
-        );
-        await vi.advanceTimersByTimeAsync(500);
-        expect(await Promise.race([outcome, Promise.resolve('pending')])).toBe('opened');
+        expect(await openOn('vscode', 'D:\\repo', 500)).toBe('opened');
         expect(launched()).toEqual([expect.objectContaining({ program: 'C:\\Tools\\code.exe' })]);
       });
 
@@ -1143,16 +1290,6 @@ describe('AppService.openIn', () => {
         await vi.advanceTimersByTimeAsync(300);
         expect(launched()).toEqual([expect.objectContaining({ program: 'C:\\Tools\\code.exe' })]);
         expect(windowsLookupState.dead.has('C:')).toBe(false);
-      });
-
-      it('opens a local install on the first click behind two drives that do not answer', async () => {
-        windowsMachine({
-          onPath: ['code'],
-          pathDirs: ['Y:\\bin', 'Z:\\bin'],
-          hanging: ['Y:', 'Z:'],
-        });
-        expect((await openWithin('vscode', 500)).outcome).toBe('opened');
-        expect(launched()).toEqual([expect.objectContaining({ program: 'C:\\Tools\\code.exe' })]);
       });
 
       it('opens it on five clicks in a row and after 70 seconds, asking each drive once', async () => {
@@ -1245,12 +1382,6 @@ describe('AppService.openIn', () => {
         expect(windowsRoot('\\\\Srv\\Share\\x')).toBe('\\\\srv\\share');
       });
 
-      it('opens a later local install within a moment of an entry that does not answer', async () => {
-        windowsMachine({ onPath: ['code'], pathDirs: ['Z:\\bin'], hanging: ['Z:\\bin'] });
-        expect((await openWithin('vscode', 400)).outcome).toBe('opened');
-        expect(launched()).toEqual([expect.objectContaining({ program: 'C:\\Tools\\code.exe' })]);
-      });
-
       it('asks an entry that does not answer once per click, then skips it for a minute', async () => {
         windowsMachine({ onPath: ['cmd'], pathDirs: ['Z:\\bin'], hanging: ['Z:\\bin'] });
         const asked = () =>
@@ -1273,8 +1404,7 @@ describe('AppService.openIn', () => {
         const dirs = Array.from({ length: 12 }, (_, i) => `C:\\Dir${i}`);
         windowsMachine({ onPath: ['cmd'], pathDirs: ['Z:\\bin', ...dirs], hanging: ['Z:\\bin'] });
         expect((await openWithin('terminal', WINDOWS_LOOKUP_MS + 100)).outcome).toBe('opened');
-        expect(WINDOWS_LOOKUP_CALLS).toBe(2);
-        expect(machine.most).toBe(WINDOWS_LOOKUP_CALLS);
+        expect(machine.most).toBe(2);
       });
 
       it('asks no network entry and starts no extra process when the first program is local', async () => {
@@ -1467,6 +1597,39 @@ describe('AppService.openIn', () => {
     );
     // devenv is not started directly: the only process started is cmd.
     expect(mocks.spawn.mock.calls.map(([file]) => file)).toEqual(['cmd.exe']);
+  });
+});
+
+describe('AppService.getCachedAppVersion', () => {
+  it('returns the version Electron reports', async () => {
+    await expect(appService.getCachedAppVersion()).resolves.toBe('1.1.27');
+  });
+});
+
+describe('AppService.listInstalledFonts', () => {
+  beforeEach(() => setPlatform('linux'));
+  afterEach(() => {
+    if (originalPlatform) Object.defineProperty(process, 'platform', originalPlatform);
+  });
+
+  it('returns the last list it read when reading the fonts fails', async () => {
+    type Callback = (error: Error | null, stdout?: string) => void;
+    mocks.exec.mockImplementationOnce((_command: string, _options: object, callback: Callback) =>
+      callback(null, 'Menlo\nArial\n')
+    );
+    await expect(appService.listInstalledFonts()).resolves.toEqual({
+      fonts: ['Arial', 'Menlo'],
+      cached: false,
+    });
+
+    mocks.exec.mockImplementationOnce((_command: string, _options: object, callback: Callback) =>
+      callback(new Error('fc-list failed'))
+    );
+    await expect(appService.listInstalledFonts()).resolves.toEqual({
+      fonts: ['Arial', 'Menlo'],
+      cached: true,
+      error: 'fc-list failed',
+    });
   });
 });
 

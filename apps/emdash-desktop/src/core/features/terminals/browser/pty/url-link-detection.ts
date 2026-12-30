@@ -1,6 +1,12 @@
 import { normalizeTerminalHttpUrl } from '@emdash/core/services/preview-detection/api';
 import type { ILink } from '@xterm/xterm';
-import type { BufferLike, BufferLineLike } from './file-link-detection';
+import {
+  mapOffsetRangeToBufferRange,
+  type BufferLike,
+  type BufferLineLike,
+  type LogicalLine,
+} from './file-link-detection';
+import { columnMapForLine } from './terminal-cell-columns';
 
 const URL_PATTERN = /https?:\/\/[^\s"'<>`]+/gi;
 const URL_BREAK_PATTERN = /[\s"'<>`]/;
@@ -15,26 +21,12 @@ export type UrlLinkMatch = {
   text: string;
 };
 
-type CellLike = {
-  getChars(): string;
-  getWidth(): number;
-};
-
-type BufferLineWithCells = BufferLineLike & {
-  length: number;
-  getCell(index: number): CellLike | undefined;
-};
-
 type Row = {
   line: BufferLineLike;
   text: string;
 };
 
-type WrappedSpan = {
-  startBufferIndex: number;
-  lineTexts: string[];
-  columnForOffsetOnLine: Array<(offset: number) => number>;
-  text: string;
+type WrappedSpan = LogicalLine & {
   /** The scan stopped at the length cap while the soft-wrapped line continued. */
   truncatedStart: boolean;
   truncatedEnd: boolean;
@@ -127,62 +119,6 @@ function readRow(buffer: BufferLike, bufferIndex: number): Row | null {
   return line ? { line, text: line.translateToString(true) } : null;
 }
 
-function columnMapForLine(line: BufferLineLike): (offset: number) => number {
-  if (!hasCellAccess(line)) {
-    return (offset) => offset + 1;
-  }
-
-  const offsetColumns: number[] = [];
-  for (let cellIndex = 0; cellIndex < line.length; cellIndex += 1) {
-    const cell = line.getCell(cellIndex);
-    if (!cell || cell.getWidth() === 0) continue;
-    const chars = cell.getChars() || ' ';
-    const column = cellIndex + 1;
-    for (let i = 0; i < chars.length; i += 1) {
-      offsetColumns.push(column);
-    }
-  }
-  return (offset) => offsetColumns[offset] ?? offset + 1;
-}
-
-function hasCellAccess(line: BufferLineLike): line is BufferLineWithCells {
-  return (
-    'length' in line &&
-    'getCell' in line &&
-    typeof (line as BufferLineWithCells).length === 'number' &&
-    typeof (line as BufferLineWithCells).getCell === 'function'
-  );
-}
-
-function mapOffsetRangeToBufferRange(
-  span: WrappedSpan,
-  startOffset: number,
-  endOffset: number
-): ILink['range'] | null {
-  const start = mapOffsetToBufferPosition(span, startOffset);
-  const end = mapOffsetToBufferPosition(span, endOffset - 1);
-  if (!start || !end) return null;
-  return { start, end };
-}
-
 function rangeContainsBufferLine(range: ILink['range'], bufferLineNumber: number): boolean {
   return range.start.y <= bufferLineNumber && range.end.y >= bufferLineNumber;
-}
-
-function mapOffsetToBufferPosition(
-  span: WrappedSpan,
-  offset: number
-): ILink['range']['start'] | null {
-  let remaining = offset;
-  for (let lineIndex = 0; lineIndex < span.lineTexts.length; lineIndex += 1) {
-    const lineLength = span.lineTexts[lineIndex]?.length ?? 0;
-    if (remaining < lineLength) {
-      return {
-        x: span.columnForOffsetOnLine[lineIndex]?.(remaining) ?? remaining + 1,
-        y: span.startBufferIndex + lineIndex + 1,
-      };
-    }
-    remaining -= lineLength;
-  }
-  return null;
 }

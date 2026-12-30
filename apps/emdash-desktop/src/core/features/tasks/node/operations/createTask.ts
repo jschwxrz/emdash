@@ -40,7 +40,7 @@ import {
   findWorkspaceTombstoneConflict,
   type WorkspaceTombstoneConflict,
 } from '@core/features/workspaces/api/node/registry/workspace-tombstones';
-import type { ConversationConfig } from '@core/primitives/conversations/api';
+import { initialAcpConfig, type ConversationConfig } from '@core/primitives/conversations/api';
 import type { Conversation } from '@core/primitives/conversations/api';
 import type {
   CreateTaskError,
@@ -59,8 +59,6 @@ import type {
   WorkspaceInsert,
 } from '@core/services/app-db/node/schema';
 
-type ConvInsert = ConversationInsert;
-
 export interface PreparedCreateTask {
   params: CreateTaskParams;
   initialStatus: TaskLifecycleStatus;
@@ -68,7 +66,7 @@ export interface PreparedCreateTask {
   workspaceId: string;
   newWorkspaceValues: WorkspaceInsert | null;
   registryCreate?: RegistryWorktreeSpec;
-  convInsert: ConvInsert | undefined;
+  convInsert: ConversationInsert | undefined;
   hostConversationInput: CreateConversationInput | undefined;
 }
 
@@ -124,10 +122,9 @@ export async function prepareCreateTask(
   const branchName = gitPlan?.branch;
   // Tombstone-aware creation admission (ADR 0006, spec §4): a pending deletion
   // tombstone on the target workspace or its branch refuses creation — a data check
-  // against the mirror, the successor to the retired claim-conflict preflight.
-  // Recreating waits for sweep convergence or the user's untrack. The requested
-  // worktree path gets the symmetric check inside the allocator below, which refuses
-  // tombstone-pending paths instead of suffixing past them.
+  // against the mirror. Recreating waits for sweep convergence or the user's untrack.
+  // The requested worktree path gets the symmetric check inside the allocator below,
+  // which refuses tombstone-pending paths instead of suffixing past them.
   const isRemoteHost = project.host.type === 'remote';
   const tombstoneConflict = findWorkspaceTombstoneConflict(
     db,
@@ -137,7 +134,7 @@ export async function prepareCreateTask(
           kind: 'placement',
           location: isRemoteHost ? 'remote' : 'local',
           sshConnectionId: isRemoteHost ? project.host.id : null,
-          branch: branchName ?? undefined,
+          branch: branchName,
         }
   );
   if (tombstoneConflict) {
@@ -253,20 +250,16 @@ export async function prepareCreateTask(
     };
   }
 
-  let convInsert: ConvInsert | undefined;
+  let convInsert: ConversationInsert | undefined;
   let hostConversationInput: CreateConversationInput | undefined;
   if (params.taskConfig.initialConversation) {
     const ic = params.taskConfig.initialConversation;
     const conversationType = ic.type ?? 'pty';
-    const initialQueue = ic.initialQueue?.filter((prompt) => prompt.text.trim());
     const configObj: ConversationConfig =
       conversationType === 'acp'
         ? {
-            version: '1',
-            type: 'acp',
-            ...(ic.options && { options: ic.options }),
+            ...initialAcpConfig(ic),
             ...(ic.autoApprove !== undefined && { autoApprove: ic.autoApprove }),
-            ...(initialQueue?.length && { initialQueue }),
             ...(ic.model && { model: ic.model }),
           }
         : {
@@ -450,6 +443,9 @@ export async function createTask(
   const registry = createWorkspaceRegistry(db);
   const conversationRegistry = createConversationRegistry(db);
   try {
+    // Registration can outlive a cancelled launch. Compensate its host
+    // record before committing a task or kicking off checkout.
+    if (hostInput && orchestration) await orchestration.guard(prepared.data.host);
     db.transaction((tx) => {
       ({ taskRow, convRow } = commitCreateTask(
         prepared.data,

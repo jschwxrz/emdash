@@ -4,6 +4,7 @@ import {
   type HostRef,
   type SerializedHostRef,
 } from '@emdash/core/primitives/host/api';
+import { nativePathIdentityKey } from '@emdash/core/primitives/path/api';
 import { err, ok, type Result } from '@emdash/shared';
 import { and, eq, isNull } from 'drizzle-orm';
 import { tombstoneConversationForRemoval } from '@core/features/conversations/api/node/operations/conversation-removal';
@@ -19,7 +20,8 @@ import {
   workspaceRegistryTable as workspaces,
 } from '@core/features/workspaces/api/node/registry';
 import { tombstoneWorkspaceRow } from '@core/features/workspaces/api/node/registry/workspace-tombstones';
-import { workspacePathIdentityKey } from '@core/features/workspaces/api/workspace-path-identity';
+import { branchDeletion } from '@core/features/workspaces/api/node/workspace-branch';
+import { isContractMismatch } from '@core/primitives/wire/api/contract-mismatch';
 import type { MutationAck, MutationError } from '@core/primitives/wire/api/mutations';
 import type { AppDb, DrizzleTx } from '@core/services/app-db/node/db';
 import { appDbPokes } from '@core/services/app-db/node/pokes';
@@ -53,7 +55,7 @@ export type WorkspaceRemovalBroker = {
       {
         workspaceRegistry: {
           deleteWorktree(
-            input: { workspaceId: string; deleteBranch: boolean },
+            input: { workspaceId: string; deleteBranch: boolean; branch?: string },
             options?: { timeoutMs?: number }
           ): Promise<Result<void, DeleteVerbError>>;
           deleteWorkspace(input: { workspaceId: string }): Promise<Result<void, DeleteVerbError>>;
@@ -68,7 +70,6 @@ export type WorkspacePathRemovalInput = {
   projectId: string;
   workspaceId?: string;
   workspacePath: string;
-  branchName?: string;
 };
 
 export async function deleteWorkspaceThroughRegistry(
@@ -187,10 +188,19 @@ async function removeWorkspaceThroughRegistry(
       });
     }
     const verb = client.data.workspaceRegistry;
-    const removed =
-      params.workspace.kind === 'worktree'
-        ? await verb.deleteWorktree({ workspaceId, deleteBranch: params.deleteBranch ?? false })
-        : await verb.deleteWorkspace({ workspaceId });
+    let removed: Result<void, DeleteVerbError>;
+    try {
+      removed =
+        params.workspace.kind === 'worktree'
+          ? await verb.deleteWorktree({
+              workspaceId,
+              ...branchDeletion(params.workspace, params.deleteBranch ?? false),
+            })
+          : await verb.deleteWorkspace({ workspaceId });
+    } catch (error) {
+      if (!isContractMismatch(error)) throw error;
+      return err({ type: 'delete-failed', message: error.message });
+    }
     if (!removed.success) {
       if (removed.error.type === 'host-unreachable') {
         return err({
@@ -262,12 +272,12 @@ export async function removeProjectWorkspace(
     return 'untracked';
   }
   const tombstone = () => {
-    const written = tombstoneWorkspaceRow(db, {
+    tombstoneWorkspaceRow(db, {
       workspace,
       options: { deleteBranch: false, deleteConversations: false },
       createdAt,
     });
-    if (written.success) reconcileSweepTriggers.poke(host);
+    reconcileSweepTriggers.poke(host);
     return 'tombstoned' as const;
   };
   const client = await runtimes.client(host);
@@ -296,11 +306,18 @@ export async function removeProjectWorkspace(
  */
 export function tombstoneWorkspaceConversationDeletions(
   db: AppDb,
-  params: { workspacePath: string | undefined; host: HostRef; createdAt: number }
+  params: {
+    workspacePath: string | undefined;
+    host: HostRef;
+    createdAt: number;
+    /** Leave the conversations of tasks that still exist. */
+    unlinkedOnly?: boolean;
+  }
 ): number {
   const conversationIds = snapshotWorkspaceConversationIds(db, {
     workspacePath: params.workspacePath,
     hostRef: formatHostRef(params.host),
+    unlinkedOnly: params.unlinkedOnly ?? false,
   });
   if (conversationIds.length === 0) return 0;
   let written = 0;
@@ -334,17 +351,22 @@ function describeDeleteVerbError(error: DeleteVerbError): string {
  */
 function snapshotWorkspaceConversationIds(
   db: AppDb,
-  params: { workspacePath: string | undefined; hostRef: SerializedHostRef }
+  params: {
+    workspacePath: string | undefined;
+    hostRef: SerializedHostRef;
+    unlinkedOnly: boolean;
+  }
 ): string[] {
   if (!params.workspacePath) return [];
-  const pathKey = workspacePathIdentityKey(params.workspacePath);
+  const pathKey = nativePathIdentityKey(params.workspacePath);
   const rows = db.select().from(conversationRows).where(liveConversations()).all();
   return rows
     .filter((row) => {
       try {
         return (
           row.workspacePath !== null &&
-          workspacePathIdentityKey(row.workspacePath) === pathKey &&
+          !(params.unlinkedOnly && row.taskId !== null) &&
+          nativePathIdentityKey(row.workspacePath) === pathKey &&
           formatHostRef(hostRefFromParts(row.location, row.sshConnectionId)) === params.hostRef
         );
       } catch {
@@ -372,18 +394,16 @@ function untrackWorkspaceInline(
       requireUnused: input.requireUnused,
     });
     if (failure) return;
-    registry.untrack([input.workspaceId], new Date(input.createdAt).toISOString(), undefined, tx);
+    registry.untrack([input.workspaceId], new Date(input.createdAt).toISOString(), tx);
   });
   return failure ? err(failure) : ok({});
 }
 
-/** Project name + repository-workspace host identity, for removal routing. */
+/** Repository-workspace host identity, for removal routing. */
 function getProjectRemovalRow(db: AppDb, projectId: string, options: { liveOnly?: boolean } = {}) {
   return db
     .select({
       id: projects.id,
-      name: projects.name,
-      repositoryPath: workspaces.path,
       repositoryLocation: workspaces.location,
       repositorySshConnectionId: workspaces.sshConnectionId,
     })

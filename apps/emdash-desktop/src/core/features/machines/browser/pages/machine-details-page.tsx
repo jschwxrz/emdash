@@ -186,7 +186,7 @@ export const MachineDetailsPage = observer(function MachineDetailsPage({
   };
 
   const editConnectionSettings = () => {
-    void openMachineModal({ dismissControl: 'close', initialConfig: machine });
+    void openMachineModal({ initialConfig: machine });
   };
 
   const requestDelete = async () => {
@@ -216,7 +216,12 @@ export const MachineDetailsPage = observer(function MachineDetailsPage({
       await machinesStore.deleteConnection(machine.id);
       closeDetail();
     } catch (error) {
-      toast.error('Failed to delete SSH connection', { description: String(error) });
+      const deleted = !machinesStore.connections.some(({ id }) => id === machine.id);
+      if (deleted) closeDetail();
+      toast.error(
+        deleted ? 'SSH connection deleted, but cleanup failed' : 'Failed to delete SSH connection',
+        { description: error instanceof Error ? error.message : String(error) }
+      );
     } finally {
       setDeleting(false);
     }
@@ -305,7 +310,7 @@ export const MachineDetailsPage = observer(function MachineDetailsPage({
         {section === 'system' && (
           <>
             <SettingsCard>
-              <SeparatedList gap="1rem" direction="column">
+              <SeparatedList gap="1rem">
                 <MachineConnectionRow
                   machine={machine}
                   state={state}
@@ -338,7 +343,7 @@ export const MachineDetailsPage = observer(function MachineDetailsPage({
 
             {serverUsable ? (
               <>
-                <HostSettingsCard machineId={machine.id} />
+                <HostSettingsCard key={machine.id} machineId={machine.id} />
                 <MachineDependencyCards machineId={machine.id} machinesStore={machinesStore} />
               </>
             ) : (

@@ -32,7 +32,7 @@ describe('BoundExec', () => {
     const chunks: string[] = [];
 
     await createBoundExec({ file: process.execPath, cwd }).execStreaming(
-      ['-e', "console.log('one'); console.log('two');"],
+      ['-e', "console.log('one'); setInterval(() => {}, 10_000);"],
       (chunk) => {
         chunks.push(chunk);
         return false;
@@ -166,12 +166,12 @@ describe('BoundExec', () => {
       fileExists: (candidate) => candidate === provider,
     }).exec(['hello world']);
 
-    expect(result.stdout).toContain('/d /s /c');
+    expect(result.stdout).toContain('/e:ON /v:OFF /d /c');
     expect(result.stdout).toContain('provider.cmd');
     expect(result.stdout).toContain('hello world');
     expect(vi.mocked(spawn)).toHaveBeenLastCalledWith(
       cmdWrapper,
-      [expect.stringContaining('/d /s /c')],
+      [expect.stringContaining('/e:ON /v:OFF /d /c')],
       expect.objectContaining({ windowsHide: true, windowsVerbatimArguments: true })
     );
   });

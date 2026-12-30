@@ -74,6 +74,14 @@ type OptionalPathResult =
   | { success: true; path: string | undefined }
   | { success: false; error: string };
 
+/** `error` is shown to the user. */
+export type SubmitFeedbackResult =
+  | { success: true }
+  | { success: false; error: string; signInRequired: boolean };
+
+/** Longer than the 35s the main process waits for the server, so its result always arrives. */
+const SUBMIT_FEEDBACK_CALL_TIMEOUT_MS = 60_000;
+
 export const desktopHostDomain = 'host' as const;
 
 export const desktopHostContract = defineContract({
@@ -119,7 +127,6 @@ export const desktopHostContract = defineContract({
     input: z.array(
       z.object({
         commandId: z.string(),
-        title: z.string(),
         accelerator: z.string().nullable(),
       })
     ),
@@ -150,7 +157,7 @@ export const desktopHostContract = defineContract({
     output: z.boolean(),
   }),
   listInstalledFonts: procedure({
-    input: z.object({ refresh: z.boolean().optional() }),
+    input: z.void(),
     output: z.custom<{ success: boolean; fonts: string[]; cached: boolean; error?: string }>(),
   }),
   openSelectDirectoryDialog: procedure({
@@ -173,8 +180,6 @@ export const desktopHostContract = defineContract({
   toggleMaximizeWindow: procedure({ input: z.void(), output: z.custom<ActionResult>() }),
   closeWindow: procedure({ input: z.void(), output: z.custom<ActionResult>() }),
   isWindowMaximized: procedure({ input: z.void(), output: z.boolean() }),
-  getAppVersion: procedure({ input: z.void(), output: z.string() }),
-  getElectronVersion: procedure({ input: z.void(), output: z.string() }),
   getPlatform: procedure({ input: z.void(), output: z.custom<NodePlatform>() }),
   getPlatformDisplayName: procedure({ input: z.void(), output: z.string() }),
   getDiagnosticLogAttachment: procedure({
@@ -196,7 +201,8 @@ export const desktopHostContract = defineContract({
         })
       ),
     }),
-    output: z.custom<ActionResult>(),
+    output: z.custom<SubmitFeedbackResult>(),
+    callTimeoutMs: SUBMIT_FEEDBACK_CALL_TIMEOUT_MS,
   }),
   events: eventStream({ key: z.void(), event: z.custom<DesktopHostEvent>() }),
 });

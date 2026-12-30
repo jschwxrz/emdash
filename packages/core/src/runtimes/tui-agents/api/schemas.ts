@@ -42,35 +42,11 @@ export const tuiResumeOutcomeSchema = z.enum(['resumed', 'attached', 'fresh-fall
 
 export type TuiResumeOutcome = z.infer<typeof tuiResumeOutcomeSchema>;
 
-export const tuiOutputEventSchema = z.discriminatedUnion('kind', [
-  z.object({
-    kind: z.literal('chunk'),
-    data: z.string(),
-    /** Monotonic byte offset of the first byte of this chunk in the full output log. */
-    offset: z.number().int(),
-  }),
-  z.object({
-    kind: z.literal('reset'),
-    /** Full retained ring-buffer content, delivered when the requested offset is stale. */
-    data: z.string(),
-    offset: z.number().int(),
-  }),
-  z.object({
-    kind: z.literal('exit'),
-    exitCode: z.number().int().nullable(),
-    signal: z.union([z.number().int(), z.string()]).optional(),
-  }),
-]);
-
-export type TuiOutputEvent = z.infer<typeof tuiOutputEventSchema>;
-
 export const tuiSessionResumeStateSchema = z.object({
   requested: z.boolean(),
   outcome: z.enum(['pending', 'resumed', 'fresh-fallback']),
   reason: z.string().optional(),
 });
-
-export type TuiSessionResumeState = z.infer<typeof tuiSessionResumeStateSchema>;
 
 export const tuiSessionStateSchema = z.object({
   conversationId: z.string(),
@@ -79,6 +55,8 @@ export const tuiSessionStateSchema = z.object({
   /** Provider-native session id, published from the provider hook stream. */
   sessionId: z.string().nullable(),
   status: z.enum(['starting', 'running', 'exited']),
+  /** Whether the agent process is backed by a tmux session that may outlive its PTY. */
+  tmux: z.boolean().optional(),
   pid: z.number().int().optional(),
   cols: z.number().int(),
   rows: z.number().int(),
@@ -110,8 +88,6 @@ export const tuiAgentStateStatusSchema = z.enum([
   'error',
   'completed',
 ]);
-
-export type TuiAgentStateStatus = z.infer<typeof tuiAgentStateStatusSchema>;
 
 export const tuiNotificationTypeSchema = z.enum([
   'permission_prompt',
@@ -191,15 +167,6 @@ export const tuiInputErrorSchema = z.discriminatedUnion('type', [
   tuiNotFoundErrorSchema,
   runtimeUnavailableErrorSchema,
 ]);
-export const tuiAgentErrorSchema = z.discriminatedUnion('type', [
-  tuiUnknownProviderErrorSchema,
-  tuiNoCommandErrorSchema,
-  tuiNotFoundErrorSchema,
-  tuiSpawnFailedErrorSchema,
-  runtimeUnavailableErrorSchema,
-]);
-
-export type TuiAgentError = z.infer<typeof tuiAgentErrorSchema>;
 export type TuiStartError = z.infer<typeof tuiStartErrorSchema>;
 export type TuiResumeError = z.infer<typeof tuiResumeErrorSchema>;
 export type TuiSessionControlError = z.infer<typeof tuiSessionControlErrorSchema>;

@@ -1,6 +1,8 @@
 import { basename, dirname, join } from 'node:path';
 import { err, ok, type Result } from '@emdash/shared';
 import { createConcurrencyLimiter } from '@emdash/shared/concurrency';
+import type { Logger } from '@emdash/shared/logger';
+import { publishStructural } from '@emdash/wire/state';
 import {
   generateSkillMd,
   isSkillFolderName,
@@ -8,10 +10,11 @@ import {
   isValidSkillName,
   parseFrontmatter,
   type CatalogSkill,
+  type CreateSkillInput,
+  type SkillInstallPayload,
 } from '#primitives/skills/api';
 import type { AgentConfigSkillsError } from '#runtimes/agent-config/api';
 import type { AgentConfigSkillsModel } from '#runtimes/agent-config/node/state/live-models';
-import { publishLiveModelState } from '#runtimes/agent-config/node/state/live-models';
 import type { PluginFs } from '#services/agent-plugins/api/plugins';
 import type { AgentConfigRuntimeDeps } from './types';
 
@@ -28,17 +31,6 @@ const AGENT_SKILL_DIRS = [
 ] as const;
 type AgentDir = (typeof AGENT_SKILL_DIRS)[number];
 
-type SkillInstallPayload = {
-  id: string;
-  installId?: string;
-  skillMdContent: string;
-  source?: CatalogSkill['source'];
-  sourceRef?: string;
-  catalogSkillId?: string;
-  skillShPath?: string;
-  iconUrl?: string;
-};
-
 type SkillShInstallRecord = {
   sourceRef: string;
   catalogSkillId: string;
@@ -46,17 +38,13 @@ type SkillShInstallRecord = {
 };
 
 export class AgentSkillsManager {
-  private list: CatalogSkill[] = [];
   private refreshQueue: Promise<void> = Promise.resolve();
+  private skillShInstallsQueue: Promise<void> = Promise.resolve();
 
   constructor(
     private readonly deps: AgentConfigRuntimeDeps,
     private readonly model: AgentConfigSkillsModel
   ) {}
-
-  async initialize(): Promise<void> {
-    await this.refresh();
-  }
 
   async refresh(): Promise<CatalogSkill[]> {
     const run = this.refreshQueue.then(() => this.refreshNow());
@@ -68,7 +56,11 @@ export class AgentSkillsManager {
   }
 
   private async refreshNow(): Promise<CatalogSkill[]> {
-    const installed = await getInstalledSkills(this.deps.agentHost.fs, this.deps.agentHost.homeDir);
+    const installed = await getInstalledSkills(
+      this.deps.agentHost.fs,
+      this.deps.agentHost.homeDir,
+      this.deps.logger
+    );
     this.publish(installed);
     return installed;
   }
@@ -87,13 +79,14 @@ export class AgentSkillsManager {
         payload.catalogSkillId &&
         payload.skillShPath
       ) {
-        const installs = await readSkillShInstalls(this.deps.agentHost.fs);
-        installs[installId] = {
-          sourceRef: payload.sourceRef,
-          catalogSkillId: payload.catalogSkillId,
-          skillShPath: payload.skillShPath,
-        };
-        await writeSkillShInstalls(this.deps.agentHost.fs, installs);
+        await this.updateSkillShInstalls((installs) => {
+          installs[installId] = {
+            sourceRef: payload.sourceRef!,
+            catalogSkillId: payload.catalogSkillId!,
+            skillShPath: payload.skillShPath!,
+          };
+          return true;
+        });
       }
       return ok(await this.refresh());
     } catch (error) {
@@ -113,11 +106,11 @@ export class AgentSkillsManager {
       const unlinkFailed = realRoot
         ? await removeOrphanLinks(this.deps.agentHost.fs, realRoot, [name])
         : [];
-      const installs = await readSkillShInstalls(this.deps.agentHost.fs);
-      if (installs[name]) {
+      await this.updateSkillShInstalls((installs) => {
+        if (!(name in installs)) return false;
         delete installs[name];
-        await writeSkillShInstalls(this.deps.agentHost.fs, installs);
-      }
+        return true;
+      });
       const notice = unlinkFailed.length
         ? `Could not remove its link in ${unlinkFailed.join(' and ')}.`
         : undefined;
@@ -127,11 +120,9 @@ export class AgentSkillsManager {
     }
   }
 
-  async createSkill(input: {
-    name: string;
-    description: string;
-    content?: string;
-  }): Promise<Result<CatalogSkill[], AgentConfigSkillsError>> {
+  async createSkill(
+    input: CreateSkillInput
+  ): Promise<Result<CatalogSkill[], AgentConfigSkillsError>> {
     try {
       const dir = await writableSkillDirectory(this.deps.agentHost.fs, input.name);
       if (!dir.success) return dir;
@@ -150,9 +141,27 @@ export class AgentSkillsManager {
   }
 
   private publish(list: CatalogSkill[]): void {
-    const previous = this.list;
-    this.list = list;
-    publishLiveModelState(this.model.states.list, list, previous);
+    publishStructural(this.model.states.list, list);
+  }
+
+  private updateSkillShInstalls(
+    update: (installs: Record<string, SkillShInstallRecord>) => boolean
+  ): Promise<void> {
+    const run = this.skillShInstallsQueue.then(async () => {
+      const installs = await readSkillShInstalls(this.deps.agentHost.fs);
+      if (!installs) {
+        this.deps.logger.warn('AgentSkillsManager: ignoring damaged skills.sh provenance', {
+          path: SKILLSH_INSTALLS_PATH,
+        });
+        return;
+      }
+      if (update(installs)) await writeSkillShInstalls(this.deps.agentHost.fs, installs);
+    });
+    this.skillShInstallsQueue = run.then(
+      () => undefined,
+      () => undefined
+    );
+    return run;
   }
 }
 
@@ -371,9 +380,13 @@ function toIoError(error: unknown): AgentConfigSkillsError {
   return { type: 'io', message: error instanceof Error ? error.message : String(error) };
 }
 
-async function getInstalledSkills(fs: PluginFs, homeDir: string): Promise<CatalogSkill[]> {
+async function getInstalledSkills(
+  fs: PluginFs,
+  homeDir: string,
+  logger?: Logger
+): Promise<CatalogSkill[]> {
   const entries = await fs.list(SKILLS_ROOT);
-  const provenance = await readSkillShInstalls(fs);
+  const provenance = (await readSkillShInstalls(fs)) ?? {};
   // Listing also adds missing agent links, so skills installed earlier reach the agents too.
   const realRoot = await linkRoot(fs);
   const hasClaude = realRoot !== null && (await fs.exists('.claude').catch(() => false));
@@ -382,11 +395,16 @@ async function getInstalledSkills(fs: PluginFs, homeDir: string): Promise<Catalo
   const records = await Promise.all(
     entries.map(async (entry) => {
       if (!isSkillFolderName(entry)) return null;
-      const content = await SKILL_READ_LIMITER.run(NEVER_ABORTED, () =>
-        fs.read(`${SKILLS_ROOT}/${entry}/SKILL.md`)
-      );
-      if (!content) return null;
-      return { entry, content, parsed: parseFrontmatter(content), record: provenance[entry] };
+      try {
+        const content = await SKILL_READ_LIMITER.run(NEVER_ABORTED, () =>
+          fs.read(`${SKILLS_ROOT}/${entry}/SKILL.md`)
+        );
+        if (!content) return null;
+        return { entry, content, parsed: parseFrontmatter(content), record: provenance[entry] };
+      } catch (error) {
+        logger?.warn('AgentSkillsManager: failed to read skill', { entry, error: String(error) });
+        return null;
+      }
     })
   );
   for (const item of records) {
@@ -416,13 +434,18 @@ async function getInstalledSkills(fs: PluginFs, homeDir: string): Promise<Catalo
   return skills;
 }
 
-async function readSkillShInstalls(fs: PluginFs): Promise<Record<string, SkillShInstallRecord>> {
+async function readSkillShInstalls(
+  fs: PluginFs
+): Promise<Record<string, SkillShInstallRecord> | null> {
   const raw = await fs.read(SKILLSH_INSTALLS_PATH);
   if (!raw) return {};
   try {
-    return JSON.parse(raw) as Record<string, SkillShInstallRecord>;
+    const parsed: unknown = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, SkillShInstallRecord>)
+      : null;
   } catch {
-    return {};
+    return null;
   }
 }
 

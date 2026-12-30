@@ -1,4 +1,5 @@
 import { createScope, type Scope } from '@emdash/shared/concurrency';
+import { runWithTimeout, systemClock } from '@emdash/shared/scheduling';
 import type { ContractClient } from '@emdash/wire/rpc';
 import {
   observe,
@@ -51,16 +52,18 @@ type BoundMementoDef<TValue, TKind extends string> = MementoDef<
 >;
 type MementoUpdater<TValue> = TValue | ((current: TValue) => TValue);
 
-interface ModelLease {
-  readonly model: PersistentMementoModel;
-  readonly ready: Promise<void>;
-  release(): Promise<void>;
-}
+/** Waits before reading a stored value again after a failed load. */
+const LOAD_RETRY_DELAYS_MS = [100, 400, 1_500];
+/** Wire keeps retrying while the store is gone; nobody may wait for that. */
+const RELOAD_TIMEOUT_MS = 1_000;
 
 export interface MementoHandle<TValue> {
   readonly value: TValue;
+  /**
+   * Resolves once the stored value is loaded, or could not be: then the default is used, and
+   * saving is refused while a stored value nobody has seen would be replaced.
+   */
   readonly ready: Promise<void>;
-  readonly isPending: boolean;
   readonly hasStoredValue: boolean;
   read(): TValue;
   update(next: MementoUpdater<TValue>): void;
@@ -141,18 +144,6 @@ export class MementoClient {
     return result.data.deleted;
   }
 
-  async deleteOrphans(kind: string, validKeys: readonly string[]): Promise<number> {
-    this.assertActive();
-    const valid = new Set(validKeys);
-    await this.discardPendingWhere(
-      (handle) => handle.subject.kind === kind && !valid.has(handle.subject.key)
-    );
-    const result = await this.wire.deleteOrphans({ kind, validKeys: [...validKeys] });
-    if (!result.success) throw new Error(result.error.message);
-    this.transient.deleteOrphans(kind, valid);
-    return result.data.deleted;
-  }
-
   async flush(): Promise<void> {
     const results = await Promise.allSettled(
       [...this.persistentHandles].map(async (handle) => await handle.flush())
@@ -178,6 +169,14 @@ export class MementoClient {
       await this.flush();
     } catch (error) {
       flushError = error;
+      if (this.persistentHandles.size > 0) {
+        try {
+          await this.flush();
+          flushError = undefined;
+        } catch {
+          // Keep the original error after one retry for a newer dirty value.
+        }
+      }
     }
     await Promise.allSettled([...this.spaces].map(async (space) => await space.release()));
     this.spaces.clear();
@@ -185,18 +184,8 @@ export class MementoClient {
     if (flushError) throw flushError;
   }
 
-  acquirePersistentModel(key: MementoModelKey): ModelLease {
-    const model = new PersistentMementoModel(this.scope, this.remoteModel, key);
-    let released = false;
-    return {
-      model,
-      ready: model.ready,
-      release: async () => {
-        if (released) return;
-        released = true;
-        await model.dispose();
-      },
-    };
+  acquirePersistentModel(key: MementoModelKey): PersistentMementoModel {
+    return new PersistentMementoModel(this.scope, this.remoteModel, key);
   }
 
   createPersistentHandle<TValue>(
@@ -254,7 +243,7 @@ export class SubjectSpace<TKind extends string> {
   isHydrated = false;
 
   private readonly handles = new Map<string, MementoHandle<unknown>>();
-  private readonly prefetch: ModelLease[];
+  private readonly prefetch: PersistentMementoModel[];
   private released = false;
 
   constructor(
@@ -310,7 +299,7 @@ export class SubjectSpace<TKind extends string> {
     this.handles.clear();
     await Promise.all([
       ...handles.map(async (handle) => await handle.dispose()),
-      ...this.prefetch.map(async (lease) => await lease.release()),
+      ...this.prefetch.map(async (model) => await model.dispose()),
     ]);
   }
 }
@@ -327,32 +316,48 @@ class PersistentMementoModel {
   readonly ready: Promise<void>;
   value: MementoRow | null | undefined;
   private readonly scope: Scope;
-  private loading = true;
 
   constructor(parentScope: Scope, remoteModel: PersistentRemote, key: MementoModelKey) {
     this.scope = parentScope.child(`memento:${mementoKeyId(key)}`);
     this.member = remoteModel(key);
     this.view = optimistic(this.member.states.value);
-    makeObservable<this, 'loading'>(this, {
+    makeObservable(this, {
       value: observable.ref,
-      loading: observable,
-      isPending: computed,
     });
     observe(
       this.view,
       (snapshot) => {
         runInAction(() => {
           this.value = snapshot.value;
-          this.loading = snapshot.status === 'loading';
         });
       },
       { scope: this.scope }
     );
-    this.ready = whenReady(this.view, { scope: this.scope }).then(() => undefined);
+    this.ready = this.load();
   }
 
-  get isPending(): boolean {
-    return this.loading;
+  /** Whether the stored row, or its absence, has been read. */
+  get loaded(): boolean {
+    return snapshot(this.view).value !== undefined;
+  }
+
+  /** Reads the stored row again; it stays unloaded when that fails. */
+  async reload(): Promise<void> {
+    await runWithTimeout(() => this.member.states.value.refresh(), {
+      timeoutMs: RELOAD_TIMEOUT_MS,
+      signal: this.scope.signal,
+    }).catch(() => {});
+    if (!this.scope.disposed) this.syncFromView();
+  }
+
+  private async load(): Promise<void> {
+    await whenReady(this.view, { scope: this.scope });
+    for (const delayMs of LOAD_RETRY_DELAYS_MS) {
+      if (this.loaded || this.scope.disposed) return;
+      await systemClock.sleep(delayMs, { signal: this.scope.signal }).catch(() => {});
+      if (this.scope.disposed) return;
+      await this.reload();
+    }
   }
 
   /**
@@ -365,7 +370,6 @@ class PersistentMementoModel {
     const current = snapshot(this.view);
     runInAction(() => {
       this.value = current.value;
-      this.loading = current.status === 'loading';
     });
   }
 
@@ -376,7 +380,7 @@ class PersistentMementoModel {
 
 class PersistentMementoHandle<TValue> implements MementoHandle<TValue> {
   readonly ready: Promise<void>;
-  private readonly lease: ModelLease;
+  private readonly model: PersistentMementoModel;
   private readonly parser: ParsedMementoValue<TValue>;
   private readonly debounceMs: number;
   private readonly now: () => number;
@@ -385,6 +389,8 @@ class PersistentMementoHandle<TValue> implements MementoHandle<TValue> {
   private timer: ReturnType<typeof setTimeout> | undefined;
   private activeWrite: Promise<void> | undefined;
   private revision = 0;
+  /** The stored value was read before anyone built on `value`, so a save may replace it. */
+  private maySave = false;
   private disposed = false;
 
   constructor(
@@ -393,8 +399,10 @@ class PersistentMementoHandle<TValue> implements MementoHandle<TValue> {
     private readonly definition: MementoDef<TValue, SubjectDef<string, z.ZodType>>,
     options: { debounceMs: number; now: () => number; onError: (error: unknown) => void }
   ) {
-    this.lease = client.acquirePersistentModel(toModelKey(subject, definition.id));
-    this.ready = this.lease.ready;
+    this.model = client.acquirePersistentModel(toModelKey(subject, definition.id));
+    this.ready = this.model.ready.then(() => {
+      this.maySave = this.model.loaded;
+    });
     this.parser = new ParsedMementoValue(definition);
     this.debounceMs = options.debounceMs;
     this.now = options.now;
@@ -402,21 +410,16 @@ class PersistentMementoHandle<TValue> implements MementoHandle<TValue> {
     makeObservable<this, 'dirty'>(this, {
       dirty: observable.ref,
       value: computed,
-      isPending: computed,
       hasStoredValue: computed,
     });
   }
 
   get value(): TValue {
-    return this.dirty?.value ?? this.parser.parse(this.lease.model.value);
-  }
-
-  get isPending(): boolean {
-    return this.dirty !== undefined || this.lease.model.isPending;
+    return this.dirty?.value ?? this.parser.parse(this.model.value);
   }
 
   get hasStoredValue(): boolean {
-    return this.dirty !== undefined || this.lease.model.value != null;
+    return this.dirty !== undefined || this.model.value != null;
   }
 
   read(): TValue {
@@ -450,21 +453,31 @@ class PersistentMementoHandle<TValue> implements MementoHandle<TValue> {
       this.dirty = undefined;
       this.revision += 1;
     });
-    await this.activeWrite;
-    const invocation = await this.lease.model.member.mutations.reset(undefined);
+    await this.activeWrite?.catch(() => {});
+    const invocation = await this.model.member.mutations.reset(undefined);
     if (!invocation.result.success) throw new Error(invocation.result.error.message);
     await invocation.settled;
+    this.maySave = true;
   }
 
   async flush(): Promise<void> {
     this.cancelTimer();
-    if (this.activeWrite) await this.activeWrite;
-    if (!this.dirty) return;
-    this.activeWrite = this.flushDirty(this.dirty).finally(() => {
-      this.activeWrite = undefined;
-    });
-    await this.activeWrite;
-    if (this.dirty) await this.flush();
+    while (this.activeWrite || this.dirty) {
+      if (this.activeWrite) {
+        await this.activeWrite;
+        continue;
+      }
+      if (!this.maySave) {
+        await this.confirmNothingStored();
+        continue;
+      }
+      const dirty = this.dirty;
+      if (!dirty) continue;
+      this.activeWrite = this.flushDirty(dirty).finally(() => {
+        this.activeWrite = undefined;
+      });
+      await this.activeWrite;
+    }
   }
 
   autoPersist(read: () => TValue, scope?: Scope): IReactionDisposer {
@@ -481,7 +494,7 @@ class PersistentMementoHandle<TValue> implements MementoHandle<TValue> {
       this.dirty = undefined;
       this.revision += 1;
     });
-    await this.activeWrite;
+    await this.activeWrite?.catch(() => {});
   }
 
   async dispose(): Promise<void> {
@@ -492,8 +505,21 @@ class PersistentMementoHandle<TValue> implements MementoHandle<TValue> {
       this.disposed = true;
       this.cancelTimer();
       this.client.unregisterPersistentHandle(this as PersistentMementoHandle<unknown>);
-      await this.lease.release();
+      await this.model.dispose();
     }
+  }
+
+  /** After a failed load a save is allowed only once the store answers that it holds nothing. */
+  private async confirmNothingStored(): Promise<void> {
+    await this.ready;
+    if (this.maySave) return;
+    await this.model.reload();
+    if (this.model.value !== null) {
+      throw new Error(
+        `Memento '${this.definition.id}' was not saved: its stored value could not be loaded`
+      );
+    }
+    this.maySave = true;
   }
 
   private async flushDirty(dirty: DirtyValue<TValue>): Promise<void> {
@@ -501,14 +527,14 @@ class PersistentMementoHandle<TValue> implements MementoHandle<TValue> {
       // view.run applies the row as a synchronous optimistic patch; syncing
       // the mirror before dropping the local draft keeps the observable value
       // from flapping back to the stale row while the write is in flight.
-      const pendingResult = this.lease.model.view.run(
-        this.lease.model.member.mutations.save,
+      const pendingResult = this.model.view.run(
+        this.model.member.mutations.save,
         dirty.row,
         (_current, row) => row
       );
-      this.lease.model.syncFromView();
+      this.model.syncFromView();
       runInAction(() => {
-        const patchVisible = this.lease.model.value?.data === dirty.row.data;
+        const patchVisible = this.model.value?.data === dirty.row.data;
         if (this.dirty?.revision === dirty.revision && patchVisible) this.dirty = undefined;
       });
       const result = await pendingResult;
@@ -632,10 +658,6 @@ class TransientMementoStore {
     );
   }
 
-  deleteOrphans(kind: string, validKeys: ReadonlySet<string>): void {
-    this.deleteWhere((entry) => entry.subject.kind === kind && !validKeys.has(entry.subject.key));
-  }
-
   clear(): void {
     this.deleteWhere(() => true);
   }
@@ -668,7 +690,6 @@ class TransientMementoStore {
 
 class TransientMementoHandle<TValue> implements MementoHandle<TValue> {
   readonly ready = Promise.resolve();
-  readonly isPending = false;
   private disposed = false;
 
   constructor(

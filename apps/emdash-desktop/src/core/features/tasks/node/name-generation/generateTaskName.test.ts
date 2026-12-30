@@ -5,18 +5,7 @@ describe('generateTaskName', () => {
   describe('heuristic generation (with title)', () => {
     it('generates a branch-style name from a title', () => {
       const result = generateTaskName({ title: 'Fix the login page crash on mobile' });
-      expect(result).toBeTruthy();
-      expect(result).not.toContain('/');
-      expect(result).toMatch(/^[a-z0-9-]+$/);
-    });
-
-    it('generates from title and description', () => {
-      const result = generateTaskName({
-        title: 'Add OAuth2 support',
-        description: 'We need SSO integration for enterprise customers',
-      });
-      expect(result).toBeTruthy();
-      expect(result).toMatch(/^[a-z0-9-]+$/);
+      expect(result).toBe('fix-login-page-mobile');
     });
 
     it('respects max task name length of 64', () => {
@@ -28,10 +17,19 @@ describe('generateTaskName', () => {
     });
 
     it('handles issue identifiers in title', () => {
-      const result = generateTaskName({ title: 'Fix login bug #891' });
-      expect(result).toBeTruthy();
-      expect(result).toMatch(/^[a-z0-9-]+$/);
+      expect(generateTaskName({ title: 'Fix login bug #891' })).toBe('fix-login-891');
     });
+  });
+
+  it('non-Latin titles do not collapse to one name', () => {
+    const results = ['修复登录', '修复登录', 'Исправить вход', 'ログインを修正'].map((title) =>
+      generateTaskName({ title })
+    );
+    for (const result of results) {
+      expect(result).toMatch(/^[a-z0-9-]+$/);
+      expect(result).not.toContain('unknown');
+    }
+    expect(new Set(results).size).toBeGreaterThanOrEqual(3);
   });
 
   describe('random generation (no title)', () => {

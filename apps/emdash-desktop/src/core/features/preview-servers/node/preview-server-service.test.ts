@@ -1,7 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { PreviewServerEvent } from '@core/primitives/preview-servers/api';
 import { previewServerUrl } from '@core/primitives/preview-servers/api';
-import type { ConnectionState } from '@core/primitives/ssh/api';
 import type { SshClientProxy } from '@core/services/ssh/node/lifecycle/ssh-client-proxy';
 import { PortForwardService } from './port-forward-service';
 import type {
@@ -13,7 +12,6 @@ import { PreviewServerService } from './preview-server-service';
 
 function createService(
   options: {
-    connectionState?: ConnectionState;
     openTunnel?: (request: OpenPortForwardTunnelOptions) => Promise<PortForwardTunnel>;
     getSshProxy?: (
       connectionId: string
@@ -22,12 +20,12 @@ function createService(
       connectionId: string,
       remotePort: number
     ) => Promise<PortForwardProbeResult>;
+    isUserDisconnected?: (connectionId: string) => boolean;
   } = {}
 ) {
   const events: PreviewServerEvent[] = [];
   const closedTunnelIds: string[] = [];
   let openedTunnels = 0;
-  let connectionState = options.connectionState ?? 'connected';
   const portForwards = new PortForwardService({
     openTunnel:
       options.openTunnel ??
@@ -45,9 +43,9 @@ function createService(
     emit: (event) => events.push(event),
   });
   service.attachSshRuntime({
-    getConnectionState: () => connectionState,
     getSshProxy: options.getSshProxy ?? (async () => fakeProxy()),
     inspectRemotePort: options.inspectRemotePort,
+    isUserDisconnected: options.isUserDisconnected,
   });
   return {
     service,
@@ -55,9 +53,6 @@ function createService(
     closedTunnelIds,
     get openedTunnels() {
       return openedTunnels;
-    },
-    setConnectionState(next: ConnectionState) {
-      connectionState = next;
     },
   };
 }
@@ -133,7 +128,6 @@ describe('PreviewServerService', () => {
       workspaceId: 'workspace-1',
       terminalId: 'terminal-1',
       transport: 'local',
-      reason: 'local-probe-failed',
       server: {
         protocol: 'http:',
         host: 'localhost',
@@ -232,7 +226,6 @@ describe('PreviewServerService', () => {
       terminalId: 'terminal-1',
       transport: 'ssh',
       connectionId: 'another-connection',
-      reason: 'local-probe-failed',
       server: {
         protocol: 'http:',
         host: 'localhost',
@@ -250,7 +243,6 @@ describe('PreviewServerService', () => {
       terminalId: 'terminal-1',
       transport: 'ssh',
       connectionId: 'connection-1',
-      reason: 'local-probe-failed',
       server: {
         protocol: 'http:',
         host: '127.0.0.1',
@@ -378,6 +370,29 @@ describe('PreviewServerService', () => {
     expect(context.events.map((event) => event.type)).toEqual(['upsert', 'remove']);
   });
 
+  it('returns an error result and removes the row when the SSH connection cannot be used', async () => {
+    const context = createService({
+      getSshProxy: async () => {
+        throw new Error('not connected');
+      },
+    });
+
+    const result = await context.service.forwardManual({
+      projectId: 'project-1',
+      workspaceId: 'workspace-1',
+      connectionId: 'connection-1',
+      protocol: 'http:',
+      remotePort: 8080,
+    });
+
+    expect(result).toMatchObject({ success: false, error: { type: 'open-failed' } });
+    expect(
+      context.service.listForWorkspace({ projectId: 'project-1', workspaceId: 'workspace-1' })
+    ).toEqual([]);
+    expect(context.events.map((event) => event.type)).toEqual(['upsert', 'remove']);
+    expect(context.openedTunnels).toBe(0);
+  });
+
   it('restarts a forwarded preview using the current local port as the preferred port', async () => {
     const preferredLocalPorts: Array<number | undefined> = [];
     const context = createService({
@@ -471,6 +486,142 @@ describe('PreviewServerService', () => {
     });
     expect(openAttempts).toBe(2);
   });
+
+  it('failed restart is retried on reconnect, not marked ready', async () => {
+    let failing = false;
+    const preferredLocalPorts: Array<number | undefined> = [];
+    const context = createService({
+      openTunnel: async (request) => {
+        preferredLocalPorts.push(request.preferredLocalPort);
+        if (failing) throw new Error('bind failed');
+        return { localPort: 6100, close: async () => {} };
+      },
+    });
+    const result = await context.service.forwardManual({
+      projectId: 'project-1',
+      workspaceId: 'workspace-1',
+      connectionId: 'connection-1',
+      protocol: 'http:',
+      remotePort: 5173,
+      preferredLocalPort: 6100,
+    });
+    if (!result.success) throw new Error('manual forward failed');
+    const { id } = result.data;
+
+    failing = true;
+    const failed = await context.service.restart(id);
+    expect(failed).toMatchObject({ status: { kind: 'failed' }, localPort: undefined });
+
+    context.service.handleSshConnectionEvent({ type: 'reconnected', connectionId: 'connection-1' });
+    expect(context.service.getServer(id)?.status.kind).toBe('starting');
+    await vi.waitFor(() => expect(context.service.getServer(id)?.status.kind).toBe('failed'));
+
+    failing = false;
+    context.service.handleSshConnectionEvent({ type: 'reconnected', connectionId: 'connection-1' });
+    await vi.waitFor(() =>
+      expect(context.service.getServer(id)).toMatchObject({
+        localPort: 6100,
+        status: { kind: 'ready' },
+      })
+    );
+    // Every attempt asks for the local port the user chose.
+    expect(preferredLocalPorts).toEqual([6100, 6100, 6100, 6100]);
+  });
+
+  it('detecting a failed forward reopens it', async () => {
+    let failing = true;
+    let openAttempts = 0;
+    const context = createService({
+      openTunnel: async () => {
+        openAttempts++;
+        if (failing) throw new Error('bind failed');
+        return { localPort: 6200, close: async () => {} };
+      },
+    });
+    const failed = await registerSsh(context.service);
+    expect(failed.status.kind).toBe('failed');
+
+    failing = false;
+    const reopened = await registerSsh(context.service);
+
+    expect(openAttempts).toBe(2);
+    expect(reopened).toMatchObject({ id: failed.id, localPort: 6200, status: { kind: 'ready' } });
+    await registerSsh(context.service);
+    expect(openAttempts).toBe(2);
+  });
+
+  it('connected after disconnect restarts forwarded previews', async () => {
+    const context = createService();
+    const server = await registerSsh(context.service);
+    expect(context.openedTunnels).toBe(1);
+
+    context.service.handleSshConnectionEvent({
+      type: 'disconnected',
+      connectionId: 'connection-1',
+    });
+    expect(context.service.getServer(server.id)?.status).toEqual({ kind: 'reconnecting' });
+    context.service.handleSshConnectionEvent({ type: 'connected', connectionId: 'connection-1' });
+
+    await vi.waitFor(() =>
+      expect(context.service.getServer(server.id)?.status).toEqual({ kind: 'ready' })
+    );
+    // The tunnel of the dropped connection is replaced, not reused.
+    expect(context.closedTunnelIds).toHaveLength(1);
+    expect(context.openedTunnels).toBe(2);
+
+    // A forward that is up or being opened is left alone.
+    context.service.handleSshConnectionEvent({ type: 'connected', connectionId: 'connection-1' });
+    expect(context.openedTunnels).toBe(2);
+  });
+
+  it('shows a forward as failed, not reconnecting, after the user disconnects', async () => {
+    const context = createService({ isUserDisconnected: () => true });
+    const server = await registerSsh(context.service);
+
+    context.service.handleSshConnectionEvent({
+      type: 'disconnected',
+      connectionId: 'connection-1',
+    });
+    expect(context.service.getServer(server.id)?.status).toEqual({
+      kind: 'failed',
+      message: 'Machine is disconnected',
+    });
+
+    // Its tunnel is still bound, so connecting again brings it back.
+    context.service.handleSshConnectionEvent({ type: 'reconnected', connectionId: 'connection-1' });
+    expect(context.service.getServer(server.id)?.status).toEqual({ kind: 'ready' });
+  });
+
+  it.each([
+    ['nobody chose', undefined, true],
+    ['the user chose', 8080, undefined],
+  ] as const)(
+    'lets only a local port %s fall back when it may not be bound',
+    async (_who, preferredLocalPort, fallsBack) => {
+      const requests: OpenPortForwardTunnelOptions[] = [];
+      const context = createService({
+        openTunnel: async (request) => {
+          requests.push(request);
+          return { localPort: 6100, close: async () => {} };
+        },
+      });
+      const result = await context.service.forwardManual({
+        projectId: 'project-1',
+        workspaceId: 'workspace-1',
+        connectionId: 'connection-1',
+        protocol: 'http:',
+        remotePort: 80,
+        preferredLocalPort,
+      });
+      if (!result.success) throw new Error('manual forward failed');
+      await context.service.restart(result.data.id);
+
+      expect(requests.map((request) => request.localPortIsDefault || undefined)).toEqual([
+        fallsBack,
+        fallsBack,
+      ]);
+    }
+  );
 
   it('passes a connection-scoped advisory probe to the tunnel', async () => {
     const inspectRemotePort = vi

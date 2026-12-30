@@ -24,6 +24,7 @@ export type RegisteredRepository = {
 
 type PullRequestDbRow = {
   url: string;
+  webUrl: string | null;
   provider: string;
   repositoryUrl: string;
   baseRefName: string;
@@ -84,15 +85,9 @@ export type PullRequestCommentState = {
 export class PullRequestStore {
   constructor(private readonly handle: StoreHandle<SqliteConnection>) {}
 
-  registerRepository(repositoryUrl: string): RegisteredRepository {
+  registerRepository(repositoryUrl: string): void {
     const now = Date.now();
-    const existing = this.handle.connection.get<{ id: string }>(
-      `SELECT id
-      FROM registered_repositories
-      WHERE repository_url = ?`,
-      [repositoryUrl]
-    );
-    const id = existing?.id ?? randomUUID();
+    const id = randomUUID();
     this.handle.connection.run(
       `INSERT INTO registered_repositories (
         id, repository_url, created_at, updated_at
@@ -101,7 +96,6 @@ export class PullRequestStore {
         updated_at = excluded.updated_at`,
       [id, repositoryUrl, now, now]
     );
-    return { id, repositoryUrl };
   }
 
   unregisterRepository(repositoryUrl: string): void {
@@ -128,16 +122,6 @@ export class PullRequestStore {
         WHERE repository_url = ?`,
         [repositoryUrl]
       ) ?? null
-    );
-  }
-
-  listRegisteredRepositories(): RegisteredRepository[] {
-    return this.handle.connection.all<RegisteredRepository>(
-      `SELECT
-        id,
-        repository_url AS repositoryUrl
-      FROM registered_repositories
-      ORDER BY repository_url`
     );
   }
 
@@ -193,10 +177,14 @@ export class PullRequestStore {
     const offset = decodeListCursor(input.cursor);
     const params: unknown[] = [];
     const repositoryPlaceholders = placeholders(input.repositoryUrls.length);
-    params.push(...input.repositoryUrls, ...input.repositoryUrls, ...input.repositoryUrls);
+    params.push(
+      ...input.repositoryUrls,
+      ...input.repositoryUrls,
+      ...input.repositoryUrls,
+      ...input.repositoryUrls
+    );
     const conditions = [
-      `(repository_url IN (${repositoryPlaceholders})
-        OR head_repository_url IN (${repositoryPlaceholders}))`,
+      oneCopyPerPullRequestSql(input.repositoryUrls.length),
       `EXISTS (
         SELECT 1 FROM registered_repositories registered
         WHERE registered.repository_url IN (${repositoryPlaceholders})
@@ -275,13 +263,13 @@ export class PullRequestStore {
     const rows = this.handle.connection.all<PullRequestDbRow>(
       `${pullRequestSelectSql}
       WHERE head_ref_name = ?
-        AND (repository_url = ? OR head_repository_url = ?)
+        AND ${oneCopyPerPullRequestSql(1)}
         AND EXISTS (
           SELECT 1 FROM registered_repositories
           WHERE repository_url = ?
         )
       ORDER BY pull_request_created_at DESC`,
-      [branch, repositoryUrl, repositoryUrl, repositoryUrl]
+      [branch, repositoryUrl, repositoryUrl, repositoryUrl, repositoryUrl]
     );
     return this.assembleRows(rows);
   }
@@ -357,14 +345,15 @@ export class PullRequestStore {
       for (const assignee of pr.assignees) this.upsertUser(assignee);
       this.handle.connection.run(
         `INSERT INTO pull_requests (
-          url, provider, repository_url, base_ref_name, base_ref_oid,
+          url, web_url, provider, repository_url, base_ref_name, base_ref_oid,
           head_repository_url, head_ref_name, head_ref_oid, identifier,
           title, description, status, is_draft, author_user_id, additions,
           deletions, changed_files, commit_count, mergeable_status,
           merge_state_status, review_decision, pull_request_created_at,
           pull_request_updated_at, check_summary, metadata_fetched_at
-        ) VALUES (${placeholders(25)})
+        ) VALUES (${placeholders(26)})
         ON CONFLICT(url) DO UPDATE SET
+          web_url = excluded.web_url,
           provider = excluded.provider,
           repository_url = excluded.repository_url,
           base_ref_name = excluded.base_ref_name,
@@ -392,6 +381,7 @@ export class PullRequestStore {
           checks_fetched_at = CASE WHEN head_ref_oid != excluded.head_ref_oid THEN NULL ELSE checks_fetched_at END`,
         [
           pr.url,
+          pr.webUrl ?? null,
           pr.provider,
           pr.repositoryUrl,
           pr.baseRefName,
@@ -436,33 +426,23 @@ export class PullRequestStore {
     return row ? this.assembleRows([row])[0] : null;
   }
 
+  /** The repository's PR with that provider page. The page can name the repository differently. */
+  getPullRequestByWebUrl(repositoryUrl: string, webUrl: string): PullRequest | null {
+    const row = this.handle.connection.get<PullRequestDbRow>(
+      `${pullRequestSelectSql}
+      WHERE repository_url = ? AND lower(web_url) = lower(rtrim(?, '/'))
+      LIMIT 1`,
+      [repositoryUrl, webUrl]
+    );
+    return row ? this.assembleRows([row])[0] : null;
+  }
+
   getPullRequestByNumber(repositoryUrl: string, number: number): PullRequest | null {
     const row = this.handle.connection.get<PullRequestDbRow>(
       `${pullRequestSelectSql} WHERE repository_url = ? AND identifier IN (?, ?) LIMIT 1`,
       [repositoryUrl, `#${number}`, `!${number}`]
     );
     return row ? this.assembleRows([row])[0] : null;
-  }
-
-  getPullRequestIdentity(url: string): { repositoryUrl: string; identifier: string | null } | null {
-    return (
-      this.handle.connection.get<{ repositoryUrl: string; identifier: string | null }>(
-        `SELECT repository_url AS repositoryUrl, identifier
-        FROM pull_requests WHERE url = ?`,
-        [url]
-      ) ?? null
-    );
-  }
-
-  getNewestPullRequestUpdatedAt(repositoryUrl: string): string | null {
-    return (
-      this.handle.connection.get<{ updatedAt: string | null }>(
-        `SELECT MAX(pull_request_updated_at) AS updatedAt
-        FROM pull_requests
-        WHERE repository_url = ?`,
-        [repositoryUrl]
-      )?.updatedAt ?? null
-    );
   }
 
   getOpenPullRequestNumbers(repositoryUrl: string): number[] {
@@ -473,18 +453,6 @@ export class PullRequestStore {
       )
       .map(({ identifier }) => Number(identifier?.replace(/^[#!]/, '')))
       .filter((number) => Number.isInteger(number) && number > 0);
-  }
-
-  getChecksCommitSha(pullRequestUrl: string): string | null {
-    return (
-      this.handle.connection.get<{ commitSha: string }>(
-        `SELECT commit_sha AS commitSha
-        FROM pull_request_checks
-        WHERE pull_request_url = ?
-        LIMIT 1`,
-        [pullRequestUrl]
-      )?.commitSha ?? null
-    );
   }
 
   replaceChecksForHead(
@@ -504,10 +472,6 @@ export class PullRequestStore {
       this.writeChecks(pullRequestUrl, checks, fetchedAt);
       return true;
     });
-  }
-
-  replaceChecks(pullRequestUrl: string, checks: PullRequestCheck[], fetchedAt = Date.now()): void {
-    this.handle.transaction(() => this.writeChecks(pullRequestUrl, checks, fetchedAt));
   }
 
   private writeChecks(pullRequestUrl: string, checks: PullRequestCheck[], fetchedAt: number): void {
@@ -542,15 +506,6 @@ export class PullRequestStore {
     }
   }
 
-  clearChecks(pullRequestUrl: string): void {
-    this.handle.connection.run('UPDATE pull_requests SET checks_fetched_at = NULL WHERE url = ?', [
-      pullRequestUrl,
-    ]);
-    this.handle.connection.run('DELETE FROM pull_request_checks WHERE pull_request_url = ?', [
-      pullRequestUrl,
-    ]);
-  }
-
   saveCommentObservation(
     pullRequestUrl: string,
     comments: PullRequestComment[],
@@ -561,10 +516,6 @@ export class PullRequestStore {
       this.writeComments(pullRequestUrl, comments);
       this.setCommentState(pullRequestUrl, null, fetchedAt);
     });
-  }
-
-  replaceComments(pullRequestUrl: string, comments: PullRequestComment[]): void {
-    this.handle.transaction(() => this.writeComments(pullRequestUrl, comments));
   }
 
   private writeComments(pullRequestUrl: string, comments: PullRequestComment[]): void {
@@ -775,6 +726,7 @@ export class PullRequestStore {
       );
       return {
         url: row.url,
+        ...(row.webUrl === null ? {} : { webUrl: row.webUrl }),
         provider: row.provider,
         repositoryUrl: row.repositoryUrl,
         baseRefName: row.baseRefName,
@@ -821,6 +773,7 @@ export class PullRequestStore {
 
 const pullRequestSelectSql = `SELECT
   url,
+  web_url AS webUrl,
   provider,
   repository_url AS repositoryUrl,
   base_ref_name AS baseRefName,
@@ -856,6 +809,31 @@ const pullRequestUserSelectSql = `SELECT
   user.url,
   user.user_updated_at AS userUpdatedAt,
   user.user_created_at AS userCreatedAt`;
+
+/**
+ * Matches PRs based on or headed in any of the repositories, one row per provider PR. Clones that
+ * know one upstream by its old and new name each cache a copy; a fork sees both. Prefers a copy
+ * based in a requested repository, then the newest. Choosing before any filter applies keeps a
+ * stale copy from being listed under its old status. Binds the repository URLs three times.
+ */
+function oneCopyPerPullRequestSql(repositoryCount: number): string {
+  const repositories = placeholders(repositoryCount);
+  return `url IN (
+    SELECT url FROM (
+      SELECT url, ROW_NUMBER() OVER (
+        PARTITION BY COALESCE(lower(web_url), url)
+        ORDER BY
+          repository_url IN (${repositories}) DESC,
+          pull_request_updated_at DESC,
+          COALESCE(metadata_fetched_at, 0) DESC,
+          url
+      ) AS copy
+      FROM pull_requests
+      WHERE repository_url IN (${repositories}) OR head_repository_url IN (${repositories})
+    )
+    WHERE copy = 1
+  )`;
+}
 
 function placeholders(count: number): string {
   return Array.from({ length: count }, () => '?').join(', ');

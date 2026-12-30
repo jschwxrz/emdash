@@ -11,16 +11,17 @@ import type {
 import type { TaskTabContext } from '@core/features/workbench/api/browser/tabs/task-tab-context';
 import { projectAvailabilityUi } from '@core/manifests/browser/project-availability-ui';
 import type {
-  ResolvedTab,
   TabBarItemProps,
   TabContentProps,
+} from '@core/primitives/workbench-shell/browser/tabs/core/tab-host';
+import type {
+  ResolvedTab,
   TabEntry,
   TabHandle,
   TabProvider,
   TabResource,
   TabViewContext,
 } from '@core/primitives/workbench-shell/browser/tabs/core/tab-provider';
-import { createTabProvider } from '@core/primitives/workbench-shell/browser/tabs/core/tab-provider-registry';
 import {
   GenericTabDragPreview,
   GenericTabItem,
@@ -61,7 +62,7 @@ class TerminalTabResource implements TerminalTabResourceView {
       }),
       ({ isLoaded, hasTerminal }) => {
         if (isLoaded && !hasTerminal) {
-          setTimeout(() => void this.handle.close({ force: true }), 0);
+          setTimeout(() => void this.handle.close({ force: true, recordHistory: false }), 0);
         }
       },
       { fireImmediately: true }
@@ -112,14 +113,11 @@ function TerminalIcon() {
 const TerminalTabBarItem = observer(function TerminalTabBarItem({
   tab,
   host,
-  ctx,
 }: TabBarItemProps<TerminalTabResourceView>) {
   const terminal = tab.resource.terminal;
   const label = terminal?.data.name ?? 'Terminal';
 
-  return (
-    <GenericTabItem tab={tab} host={host} ctx={ctx} label={label} preSlot={<TerminalIcon />} />
-  );
+  return <GenericTabItem tab={tab} host={host} label={label} preSlot={<TerminalIcon />} />;
 });
 
 const TerminalTabBarItemDragPreview = observer(function TerminalTabBarItemDragPreview({
@@ -179,7 +177,7 @@ export const terminalTabProvider: TabProvider<
   TerminalTabState,
   TerminalTabResourceView,
   TerminalTabOpenArgs
-> = createTabProvider({
+> = {
   kind: 'terminal',
   mount: 'single',
   resourceKey: (state: TerminalTabState) => state.terminalId,
@@ -199,7 +197,7 @@ export const terminalTabProvider: TabProvider<
     const taskCtx = ctx as TaskTabContext;
     const terminalManager = terminalRegistry.get(taskCtx.taskId);
     if (!terminalManager) {
-      setTimeout(() => void handle.close({ force: true }), 0);
+      setTimeout(() => void handle.close({ force: true, recordHistory: false }), 0);
       return new MissingTerminalTabResource(entry.state.terminalId);
     }
     return new TerminalTabResource(entry.state.terminalId, terminalManager, handle);
@@ -212,4 +210,4 @@ export const terminalTabProvider: TabProvider<
   TabBarItem: TerminalTabBarItem,
   TabBarItemDragPreview: TerminalTabBarItemDragPreview,
   TabContent: TerminalTabContent,
-});
+};

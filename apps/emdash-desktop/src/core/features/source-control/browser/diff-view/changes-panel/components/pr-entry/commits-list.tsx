@@ -13,7 +13,7 @@ import {
 import type { ChangesListViewMode } from '@core/primitives/app-settings/api';
 import { commitRef, refsEqual } from '@core/primitives/git/api';
 import { cn } from '@core/primitives/styling/browser/cn';
-import { activeDiffEntry } from '../../../pane-selectors';
+import { activeDiffResource } from '../../../pane-selectors';
 import { usePrefetchDiffModels } from '../../hooks/use-prefetch-diff-models';
 import { ChangesListItem } from '../changes-list-item';
 import { NestedChangesTree } from '../nested-changes-tree';
@@ -240,8 +240,6 @@ const parentShaForCommit = (commit: Commit): string | null => commit.parents[0] 
 const parentRefForCommit = (commit: Commit): GitObjectRef =>
   commitRef(parentShaForCommit(commit) ?? `${commit.hash}^`);
 
-const commitRefForCommit = (commit: Commit): GitObjectRef => commitRef(commit.hash);
-
 const refsMatch = (left: GitObjectRef | undefined, right: GitObjectRef): boolean =>
   left !== undefined && refsEqual(left, right);
 
@@ -256,12 +254,12 @@ const CommitFilesList = observer(function CommitFilesList({
   const workspaceId = useWorkspaceId();
   const taskView = useTaskComposition();
   const originalRef = useMemo(() => parentRefForCommit(commit), [commit]);
-  const modifiedRef = useMemo(() => commitRefForCommit(commit), [commit]);
-  const originalSha = useMemo(() => parentShaForCommit(commit), [commit]);
-  const filesQuery = useCommitFiles(projectId, workspaceId, commit.hash, true);
+  const modifiedRef = useMemo(() => commitRef(commit.hash), [commit]);
+  const originalSha = parentShaForCommit(commit);
+  const filesQuery = useCommitFiles(projectId, workspaceId, commit.hash);
   const prefetchDiff = usePrefetchDiffModels('git', originalRef, modifiedRef);
 
-  const _activeDiff = activeDiffEntry(taskView.activePane);
+  const _activeDiff = activeDiffResource(taskView.activePane);
   const activePath =
     _activeDiff?.diffGroup === 'git' &&
     refsEqual(_activeDiff.originalRef, originalRef) &&
@@ -269,7 +267,7 @@ const CommitFilesList = observer(function CommitFilesList({
       ? _activeDiff.path
       : undefined;
 
-  const openPreview = (change: GitChange) => {
+  const openChange = (change: GitChange, preview: boolean) => {
     taskView.activePane.open(
       'diff',
       {
@@ -284,26 +282,7 @@ const CommitFilesList = observer(function CommitFilesList({
         },
         status: change.status,
       },
-      { preview: true }
-    );
-  };
-
-  const openDiff = (change: GitChange) => {
-    taskView.activePane.open(
-      'diff',
-      {
-        activeFile: {
-          path: change.path,
-          type: 'git',
-          group: 'git',
-          originalRef,
-          modifiedRef,
-          commitOriginalSha: originalSha,
-          commitModifiedSha: commit.hash,
-        },
-        status: change.status,
-      },
-      { preview: false }
+      { preview }
     );
   };
 
@@ -326,8 +305,8 @@ const CommitFilesList = observer(function CommitFilesList({
         <NestedChangesTree
           changes={files}
           activePath={activePath}
-          onSelectChange={openPreview}
-          onDoubleClickChange={openDiff}
+          onSelectChange={(change) => openChange(change, true)}
+          onDoubleClickChange={(change) => openChange(change, false)}
           onPrefetch={(change) => prefetchDiff(change.path)}
         />
       ) : (
@@ -338,8 +317,8 @@ const CommitFilesList = observer(function CommitFilesList({
               change={change}
               isActive={change.path === activePath}
               className="h-7"
-              onClick={() => openPreview(change)}
-              onDoubleClick={() => openDiff(change)}
+              onClick={() => openChange(change, true)}
+              onDoubleClick={() => openChange(change, false)}
               onMouseEnter={() => prefetchDiff(change.path)}
             />
           ))}

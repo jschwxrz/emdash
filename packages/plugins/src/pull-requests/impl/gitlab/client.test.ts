@@ -84,7 +84,31 @@ async function open(client: GitLabPullRequestClient) {
 
 const project = { '/api/v4/projects/acme%2Fplatform%2Fapp': { data: { id: 99 } } };
 
+function movedProject(location: string, status = 301) {
+  return {
+    '/api/v4/projects/acme%2Fplatform%2Fapp': { data: 'moved', status, headers: { location } },
+  };
+}
+
 describe('GitLab pull request client', () => {
+  it('maps fetch errors with a cause code to host_unreachable', async () => {
+    const { client, fetcher } = setup(project);
+    fetcher.mockRejectedValueOnce(
+      new TypeError('fetch failed', { cause: { code: 'ECONNREFUSED' } })
+    );
+
+    const result = await client.openRepository(url, new AbortController().signal);
+
+    expect(result).toEqual({
+      success: false,
+      error: {
+        type: 'host_unreachable',
+        host: 'gitlab.com',
+        reason: 'fetch failed',
+      },
+    });
+  });
+
   it.each([
     [
       'an access token',
@@ -264,6 +288,61 @@ describe('GitLab pull request client', () => {
     });
   });
 
+  it('collects jobs and discussions across pagination links', async () => {
+    const jobsFirst = '/api/v4/projects/99/pipelines/10/jobs?per_page=100';
+    const jobsNext = '/api/v4/projects/99/pipelines/10/jobs?cursor=jobs-next';
+    const discussionsFirst = '/api/v4/projects/99/merge_requests/42/discussions?per_page=100';
+    const discussionsNext =
+      '/api/v4/projects/99/merge_requests/42/discussions?cursor=discussions-next';
+    const { client } = setup({
+      ...project,
+      '/api/v4/projects/99/merge_requests/42': { data: mr },
+      [jobsFirst]: {
+        data: [{ id: 123, name: 'build', status: 'failed', web_url: 'https://gitlab.com/job/123' }],
+        headers: { link: `<https://gitlab.com${jobsNext}>; rel="next"` },
+      },
+      [jobsNext]: {
+        data: [{ id: 124, name: 'test', status: 'success', web_url: 'https://gitlab.com/job/124' }],
+      },
+      [discussionsFirst]: {
+        data: [
+          {
+            id: 'thread-1',
+            notes: [{ id: 5, body: 'First', created_at: mr.created_at, updated_at: mr.updated_at }],
+          },
+        ],
+        headers: { link: `<https://gitlab.com${discussionsNext}>; rel="next"` },
+      },
+      [discussionsNext]: {
+        data: [
+          {
+            id: 'thread-2',
+            notes: [
+              { id: 6, body: 'Second', created_at: mr.created_at, updated_at: mr.updated_at },
+            ],
+          },
+        ],
+      },
+    });
+    const repo = await open(client);
+
+    const checks = await repo.fetchChecks(42, new AbortController().signal);
+    expect(checks).toMatchObject({
+      success: true,
+      data: { data: { checks: [{ id: 'gitlab:123' }, { id: 'gitlab:124' }] } },
+    });
+    const comments = await repo.fetchComments(42, new AbortController().signal);
+    expect(comments).toMatchObject({
+      success: true,
+      data: {
+        data: [
+          { id: 'thread-1:5', body: 'First' },
+          { id: 'thread-2:6', body: 'Second' },
+        ],
+      },
+    });
+  });
+
   it('rejects redirects and cross-host credential endpoints', async () => {
     const redirect = setup({
       '/api/v4/projects/acme%2Fplatform%2Fapp': {
@@ -275,7 +354,8 @@ describe('GitLab pull request client', () => {
     expect(await redirect.client.openRepository(url, new AbortController().signal)).toMatchObject({
       success: false,
     });
-    expect(redirect.fetcher.mock.calls[0]?.[1]?.redirect).toBe('error');
+    expect(redirect.fetcher.mock.calls[0]?.[1]?.redirect).toBe('manual');
+    expect(redirect.fetcher).toHaveBeenCalledTimes(1);
     const mismatch = setup(project, undefined, undefined, {
       instanceUrl: 'https://other.example',
       apiToken: 'token',
@@ -284,6 +364,150 @@ describe('GitLab pull request client', () => {
       success: false,
     });
     expect(mismatch.fetcher).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    'https://other.example/api/v4/projects/99',
+    'https://gitlab.com/api/v4/user',
+    'https://gitlab.com/api/v4/projects/99/access_tokens',
+    'https://gitlab.com/users/sign_in',
+    'https://gitlab.com/projects/99',
+    'https://gitlab.com:8443/api/v4/projects/99',
+    'http://gitlab.com/api/v4/projects/99',
+    '//other.example/api/v4/projects/99',
+    'https://user@gitlab.com/api/v4/projects/99',
+  ])('does not follow a project redirect to %s', async (location) => {
+    const { client, requests } = setup(movedProject(location));
+    expect(await client.openRepository(url, new AbortController().signal)).toMatchObject({
+      success: false,
+      error: { type: 'refresh_failed', message: 'GitLab request failed (301)' },
+    });
+    // Every request carries credentials, so the target must never be requested.
+    expect(requests.map((request) => request.href)).toEqual([
+      'https://gitlab.com/api/v4/projects/acme%2Fplatform%2Fapp',
+    ]);
+  });
+
+  it.each([
+    [401, 'auth_required'],
+    [403, 'forbidden'],
+    [404, 'not_found_or_no_access'],
+    [500, 'refresh_failed'],
+    [300, 'refresh_failed'],
+  ])('ignores a Location header on a %i response', async (status, type) => {
+    const { client, fetcher } = setup({
+      ...movedProject('https://gitlab.com/api/v4/projects/99', status),
+      '/api/v4/projects/99': { data: { id: 99 } },
+    });
+    expect(await client.openRepository(url, new AbortController().signal)).toMatchObject({
+      success: false,
+      error: { type },
+    });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([301, 302, 307, 308])('follows a moved project on a %i response', async (status) => {
+    const { client, requests } = setup({
+      ...movedProject('/api/v4/projects/99', status),
+      '/api/v4/projects/99': { data: { id: 99 } },
+    });
+    expect(await client.openRepository(url, new AbortController().signal)).toMatchObject({
+      success: true,
+    });
+    expect(requests.map((request) => request.href)).toEqual([
+      'https://gitlab.com/api/v4/projects/acme%2Fplatform%2Fapp',
+      'https://gitlab.com/api/v4/projects/99',
+    ]);
+  });
+
+  it.each(['https://', 'http://[bad', 'https://gitlab.com:port/api/v4/projects/99'])(
+    'reports the HTTP error when the redirect target %s is malformed',
+    async (location) => {
+      const { client, fetcher } = setup(movedProject(location));
+      expect(await client.openRepository(url, new AbortController().signal)).toMatchObject({
+        success: false,
+        error: { type: 'refresh_failed', message: 'GitLab request failed (301)' },
+      });
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  it('keys a renamed project by the opened URL and keeps the GitLab page for links', async () => {
+    const webUrl = 'https://gitlab.test:8443/New-Group/App';
+    const moved = { ...mr, web_url: `${webUrl}/-/merge_requests/42`, source_project_id: 100 };
+    const { client } = setup(
+      {
+        '/api/v4/projects/Old-Group%2FApp': {
+          data: 'moved',
+          status: 301,
+          headers: { location: 'https://gitlab.test:8443/api/v4/projects/99' },
+        },
+        '/api/v4/projects/99': { data: { id: 99, web_url: webUrl } },
+        '/api/v4/projects/100': { data: { web_url: 'https://gitlab.test:8443/Fork/App' } },
+        '/api/v4/projects/99/merge_requests': { data: [moved] },
+        '/api/v4/projects/99/merge_requests/42': { data: moved },
+        '/api/v4/projects/99/pipelines/10/jobs': {
+          data: [{ id: 1, name: 'build', status: 'success' }],
+        },
+        '/api/v4/projects/99/merge_requests/42/discussions': {
+          data: [
+            {
+              id: 'thread',
+              notes: [{ id: 5, body: 'Hi', author: null, created_at: '', updated_at: '' }],
+            },
+          ],
+        },
+        'POST /api/v4/projects/99/merge_requests': { data: moved },
+      },
+      undefined,
+      undefined,
+      { instanceUrl: 'https://gitlab.test:8443', apiToken: 'token' }
+    );
+    const signal = new AbortController().signal;
+    const opened = await client.openRepository('git@gitlab.test:Old-Group/App.git', signal);
+    if (!opened.success) throw new Error(JSON.stringify(opened.error));
+    const key = 'https://gitlab.test/old-group/app';
+    expect(opened.data.repositoryUrl).toBe(key);
+    expect(await opened.data.fetchOpenPage(null, signal)).toMatchObject({
+      data: {
+        data: {
+          prs: [
+            {
+              url: `${key}/-/merge_requests/42`,
+              webUrl: moved.web_url,
+              repositoryUrl: key,
+              headRepositoryUrl: 'https://gitlab.test/fork/app',
+            },
+          ],
+        },
+      },
+    });
+    expect(await opened.data.fetchChecks(42, signal)).toMatchObject({
+      data: { data: { checks: [{ pullRequestUrl: `${key}/-/merge_requests/42` }] } },
+    });
+    expect(await opened.data.fetchComments(42, signal)).toMatchObject({
+      data: {
+        data: [
+          {
+            pullRequestUrl: `${key}/-/merge_requests/42`,
+            url: `${webUrl}/-/merge_requests/42#note_5`,
+          },
+        ],
+      },
+    });
+    expect(
+      await client.createPullRequest(
+        {
+          repositoryUrl: 'git@gitlab.test:Old-Group/App.git',
+          headRepositoryUrl: 'https://gitlab.test:8443/old-group/app',
+          head: 'feature',
+          base: 'main',
+          title: 'Feature',
+          draft: false,
+        },
+        signal
+      )
+    ).toEqual(ok({ url: `${key}/-/merge_requests/42`, number: 42 }));
   });
 
   it('rejects pagination links outside the credential endpoint', async () => {
@@ -371,6 +595,162 @@ describe('GitLab pull request client', () => {
       });
     }
   );
+
+  it('reports a missing MR from the MR request alone', async () => {
+    const { client, requests } = setup({
+      ...project,
+      '/api/v4/projects/99/merge_requests/42': { data: {}, status: 404 },
+    });
+    const repo = await open(client);
+    expect(await repo.fetchPullRequest(42, new AbortController().signal)).toMatchObject({
+      success: false,
+      error: { type: 'not_found_or_no_access' },
+    });
+    expect(requests).toHaveLength(2);
+  });
+
+  const mergedMr = '/api/v4/projects/99/merge_requests/42';
+  const mergedMrResponses = {
+    ...project,
+    [mergedMr]: { data: { ...mr, state: 'merged', labels: ['bug'] } },
+    [`${mergedMr}/approvals`]: { data: {} },
+    [`${mergedMr}/commits`]: { data: [] },
+    [`${mergedMr}/diffs`]: { data: [] },
+    '/api/v4/projects/99/merge_requests': { data: [{ ...mr, state: 'merged' }] },
+  };
+  it.each([
+    ['approvals', `${mergedMr}/approvals`],
+    ['commits', `${mergedMr}/commits`],
+    ['diffs', `${mergedMr}/diffs`],
+    ['label details', '/api/v4/projects/99/merge_requests'],
+  ])('does not report a merged MR as missing when its %s return 404', async (_name, path) => {
+    const { client } = setup({ ...mergedMrResponses, [path]: { data: {}, status: 404 } });
+    const repo = await open(client);
+    expect(await repo.fetchPullRequest(42, new AbortController().signal)).toMatchObject({
+      success: false,
+      error: { type: 'refresh_failed', message: 'GitLab request failed (404)' },
+    });
+  });
+
+  it.each(
+    [mergedMr, `${mergedMr}/approvals`].flatMap((path) => [
+      [path, 401, 'auth_required'] as const,
+      [path, 403, 'forbidden'] as const,
+      [path, 429, 'rate_limited'] as const,
+    ])
+  )('keeps the error type when %s returns %s', async (path, status, type) => {
+    const { client } = setup({ ...mergedMrResponses, [path]: { data: {}, status } });
+    const repo = await open(client);
+    expect(await repo.fetchPullRequest(42, new AbortController().signal)).toMatchObject({
+      success: false,
+      error: { type },
+    });
+  });
+
+  /** Holds the responses for these paths until released; like fetch, an abort rejects them. */
+  function holdResponses(fetcher: ReturnType<typeof setup>['fetcher'], paths: string[]) {
+    const respond = fetcher.getMockImplementation()!;
+    const held = new Map(
+      paths.map((path) => {
+        let resolve!: () => void;
+        const promise = new Promise<void>((done) => {
+          resolve = done;
+        });
+        return [path, { promise, resolve, signals: [] as AbortSignal[] }];
+      })
+    );
+    fetcher.mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      const hold = url.searchParams.has('page') ? undefined : held.get(url.pathname);
+      const signal = init?.signal;
+      if (hold && signal) {
+        hold.signals.push(signal);
+        await Promise.race([
+          hold.promise,
+          new Promise((_, reject) =>
+            signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+          ),
+        ]);
+      }
+      return await respond(input, init);
+    });
+    return {
+      release: (path: string) => held.get(path)!.resolve(),
+      signals: (path: string) => held.get(path)!.signals,
+    };
+  }
+
+  it.each([404, 500])('stops the other detail reads when approvals return %s', async (status) => {
+    const unhandled = vi.fn();
+    process.on('unhandledRejection', unhandled);
+    try {
+      const [approvals, commits, diffs] = ['approvals', 'commits', 'diffs'].map(
+        (name) => `${mergedMr}/${name}`
+      );
+      const nextPage = { headers: { 'x-next-page': '2' } };
+      const { client, requests, fetcher } = setup({
+        ...mergedMrResponses,
+        [approvals]: { data: {}, status },
+        [commits]: { data: [{ id: 'head' }], ...nextPage },
+        [`${commits}?per_page=100&page=2`]: { data: [] },
+        [diffs]: { data: [{ diff: '+line' }], ...nextPage },
+        [`${diffs}?per_page=100&page=2`]: { data: [] },
+      });
+      const { release, signals } = holdResponses(fetcher, [approvals, commits, diffs]);
+      const repo = await open(client);
+      const pending = repo.fetchPullRequest(42, new AbortController().signal);
+      await vi.waitFor(() =>
+        expect([approvals, commits, diffs].map((path) => signals(path).length)).toEqual([1, 1, 1])
+      );
+      release(approvals);
+      expect(await pending).toMatchObject({
+        success: false,
+        error: { type: 'refresh_failed', message: `GitLab request failed (${status})` },
+      });
+      release(commits);
+      release(diffs);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(requests.filter((request) => request.searchParams.has('page'))).toEqual([]);
+      expect([commits, diffs].map((path) => signals(path)[0]?.aborted)).toEqual([true, true]);
+      expect(unhandled).not.toHaveBeenCalled();
+    } finally {
+      process.off('unhandledRejection', unhandled);
+    }
+  });
+
+  it('keeps a request that another MR read still needs when one read fails', async () => {
+    const otherMr = '/api/v4/projects/99/merge_requests/43';
+    const source = '/api/v4/projects/100';
+    const approvals = `${mergedMr}/approvals`;
+    const { client, requests, fetcher } = setup({
+      ...mergedMrResponses,
+      [mergedMr]: { data: { ...mr, source_project_id: 100 } },
+      [approvals]: { data: {}, status: 404 },
+      [otherMr]: { data: { ...mr, iid: 43, source_project_id: 100 } },
+      [`${otherMr}/approvals`]: { data: {} },
+      [`${otherMr}/commits`]: { data: [] },
+      [`${otherMr}/diffs`]: { data: [] },
+      [source]: { data: { web_url: 'https://gitlab.com/fork/app' } },
+    });
+    const { release, signals } = holdResponses(fetcher, [approvals, source]);
+    const repo = await open(client);
+    const failing = repo.fetchPullRequest(42, new AbortController().signal);
+    await vi.waitFor(() => expect(signals(source)).toHaveLength(1));
+    // The second read joins the source project request that the first one started.
+    const other = repo.fetchPullRequest(43, new AbortController().signal);
+    await vi.waitFor(() =>
+      expect(requests.map((request) => request.pathname)).toContain(`${otherMr}/diffs`)
+    );
+    release(approvals);
+    expect(await failing).toMatchObject({ success: false, error: { type: 'refresh_failed' } });
+    expect(signals(source)[0]?.aborted).toBe(false);
+    release(source);
+    expect(await other).toMatchObject({
+      success: true,
+      data: { data: { identifier: '!43', headRepositoryUrl: 'https://gitlab.com/fork/app' } },
+    });
+    expect(signals(source)).toHaveLength(1);
+  });
 
   it('does not report complete diff counts when GitLab truncates a diff', async () => {
     const { client } = setup({

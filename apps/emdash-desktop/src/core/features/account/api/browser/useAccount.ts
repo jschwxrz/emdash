@@ -11,6 +11,8 @@ export function useAccountSession() {
     queryFn: async () => (await getAccountClient()).getSession(),
     staleTime: 30_000,
     refetchOnWindowFocus: true,
+    // App startup waits for this query, so a failing read must settle quickly.
+    retry: 1,
   });
 }
 
@@ -63,14 +65,4 @@ export function useAccountHealth() {
     queryFn: async () => (await getAccountClient()).checkHealth(),
     staleTime: 60_000,
   });
-}
-
-export function useFetchAccountHealth() {
-  const queryClient = useQueryClient();
-  return () =>
-    queryClient.fetchQuery({
-      queryKey: ACCOUNT_HEALTH_KEY,
-      queryFn: async () => (await getAccountClient()).checkHealth(),
-      staleTime: 0,
-    });
 }

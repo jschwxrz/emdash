@@ -7,31 +7,17 @@ import {
   isPrimaryMouseButton,
 } from '@core/features/terminals/api/browser/pty/file-link-provider';
 import { findFileLinks } from '@core/features/terminals/browser/pty/file-link-detection';
+import { MockBufferLine, makeBuffer } from './xterm-buffer.test-helper';
 
-class MockBufferLine {
-  constructor(
-    private readonly text: string,
-    readonly isWrapped = false
-  ) {}
-
-  translateToString(): string {
-    return this.text;
-  }
-}
-
-function makeBuffer(lines: MockBufferLine[]) {
-  return {
-    getLine(index: number): MockBufferLine | undefined {
-      return lines[index];
-    },
-  };
+function bufferRow(text: string, isWrapped = false, columns = 80): MockBufferLine {
+  return new MockBufferLine(text, isWrapped, columns);
 }
 
 describe('file link provider', () => {
   it('detects one path across wrapped terminal lines', () => {
     const buffer = makeBuffer([
-      new MockBufferLine('error in src/renderer/lib/pty/file-link-'),
-      new MockBufferLine('provider.ts', true),
+      bufferRow('error in src/renderer/lib/pty/file-link-'),
+      bufferRow('provider.ts', true),
     ]);
 
     expect(findFileLinks(buffer, 1)).toEqual([
@@ -49,10 +35,12 @@ describe('file link provider', () => {
 
   it('detects one path split by adjacent hard line breaks', () => {
     const buffer = makeBuffer([
-      new MockBufferLine(
-        '  Local agents do not use the terminal shell resolver at all. In src/main/core/'
+      bufferRow(
+        '  Local agents do not use the terminal shell resolver at all. In src/main/core/',
+        false,
+        79
       ),
-      new MockBufferLine(
+      bufferRow(
         '  conversations/impl/local-conversation.ts:140, agent sessions call resolveLocalPtySpawn'
       ),
     ]);
@@ -77,10 +65,72 @@ describe('file link provider', () => {
     expect(findFileLinks(buffer, 2)).toEqual([expectedSecondLineLink]);
   });
 
+  it.each([
+    { rows: ['src/a.ts', 'src/b.ts'], links: ['src/a.ts', 'src/b.ts'] },
+    { rows: ['src/', 'lib.ts'], links: [undefined, undefined] },
+  ])('does not join one-path-per-line output: $rows', ({ rows, links }) => {
+    const buffer = makeBuffer(rows.map((row) => bufferRow(row)));
+
+    expect(rows.map((_, index) => findFileLinks(buffer, index + 1)[0]?.text)).toEqual(links);
+  });
+
+  it.each([
+    ['src/app/[id]/settings/page.tsx', 'src/app/[id]/settings/page.tsx'],
+    ['src/app/(auth)/login/page.tsx', 'src/app/(auth)/login/page.tsx'],
+    ['pages/docs/[[...slug]].tsx', 'pages/docs/[[...slug]].tsx'],
+    ['[vite]src/app.ts', 'src/app.ts'],
+    ['[app](src/app.ts)', 'src/app.ts'],
+  ])('keeps route folders in the path but not brackets around it: %s', (line, text) => {
+    const links = findFileLinks(makeBuffer([bufferRow(line)]), 1);
+
+    expect(links).toMatchObject([{ text, isExternal: false }]);
+  });
+
+  it.each([
+    ['src/app/', '[id]/settings/page.tsx'],
+    ['src/app/[i', 'd]/settings/page.tsx'],
+    ['src/app/[id]/', 'settings/page.tsx'],
+    ['src/app/', '(auth)/login/page.tsx'],
+    ['pages/docs/', '[[...slug]].tsx'],
+    ['pages/docs/[[...sl', 'ug]].tsx'],
+  ])('joins a path that a hard line break splits at a route folder: %s | %s', (first, second) => {
+    const buffer = makeBuffer([bufferRow(first, false, first.length), bufferRow(`  ${second}`)]);
+
+    expect(findFileLinks(buffer, 1)[0]?.text).toBe(first + second);
+    expect(findFileLinks(buffer, 2)[0]?.text).toBe(first + second);
+  });
+
+  it('path after CJK text maps to cell columns', () => {
+    const buffer = makeBuffer([bufferRow('中文 src/a.ts')]);
+
+    expect(findFileLinks(buffer, 1)).toEqual([
+      {
+        range: { start: { x: 6, y: 1 }, end: { x: 13, y: 1 } },
+        text: 'src/a.ts',
+        isExternal: false,
+      },
+    ]);
+  });
+
+  it('wrapped path after CJK text maps to cell columns on both rows', () => {
+    const buffer = makeBuffer([
+      new MockBufferLine('中文 src/main/', false, 14),
+      new MockBufferLine('a.ts 中文', true, 14),
+    ]);
+    const link = {
+      range: { start: { x: 6, y: 1 }, end: { x: 4, y: 2 } },
+      text: 'src/main/a.ts',
+      isExternal: false,
+    };
+
+    expect(findFileLinks(buffer, 1)).toEqual([link]);
+    expect(findFileLinks(buffer, 2)).toEqual([link]);
+  });
+
   it('does not join unrelated hard line breaks', () => {
     const buffer = makeBuffer([
-      new MockBufferLine('  See src/main/core/'),
-      new MockBufferLine('  for more implementation details.'),
+      bufferRow('  See src/main/core/'),
+      bufferRow('  for more implementation details.'),
     ]);
 
     expect(findFileLinks(buffer, 1)).toEqual([]);
@@ -89,18 +139,16 @@ describe('file link provider', () => {
 
   it('does not join backward from the middle of a wrapped line chain', () => {
     const buffer = makeBuffer([
-      new MockBufferLine('src/foo/'),
-      new MockBufferLine('bar/', true),
-      new MockBufferLine('  baz.ts'),
+      bufferRow('src/foo/'),
+      bufferRow('bar/', true),
+      bufferRow('  baz.ts'),
     ]);
 
     expect(findFileLinks(buffer, 3)).toEqual([]);
   });
 
   it('classifies absolute and home-relative paths as external', () => {
-    const buffer = makeBuffer([
-      new MockBufferLine('open /tmp/output/report.md and ~/notes/todo.md'),
-    ]);
+    const buffer = makeBuffer([bufferRow('open /tmp/output/report.md and ~/notes/todo.md')]);
 
     expect(findFileLinks(buffer, 1)).toEqual([
       {
@@ -123,7 +171,7 @@ describe('file link provider', () => {
   });
 
   it('keeps URL paths delegated to the web links addon', () => {
-    const buffer = makeBuffer([new MockBufferLine('see https://example.com/src/file.ts')]);
+    const buffer = makeBuffer([bufferRow('see https://example.com/src/file.ts')]);
 
     expect(findFileLinks(buffer, 1)).toEqual([]);
   });
@@ -136,7 +184,7 @@ describe('file link provider', () => {
     'open http://localhost:3000/#/src/routes/index.tsx now',
     'compare https://example.com/a,lib/util/helpers.js',
   ])('does not linkify a path embedded in a URL: %s', (line) => {
-    expect(findFileLinks(makeBuffer([new MockBufferLine(line)]), 1)).toEqual([]);
+    expect(findFileLinks(makeBuffer([bufferRow(line)]), 1)).toEqual([]);
   });
 
   it('requires Command on macOS and Control elsewhere', () => {
@@ -178,7 +226,7 @@ describe('file link provider', () => {
   it('only opens links when the activation modifier is pressed', () => {
     const openedFiles: string[] = [];
     const openedExternal: string[] = [];
-    const buffer = makeBuffer([new MockBufferLine('open ./src/app.ts and /tmp/report.md')]);
+    const buffer = makeBuffer([bufferRow('open ./src/app.ts and /tmp/report.md')]);
     const provider = new FileLinkProvider(
       { buffer: { active: buffer } } as never,
       (filePath) => openedFiles.push(filePath),

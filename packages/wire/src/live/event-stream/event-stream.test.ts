@@ -1,6 +1,7 @@
+import { deferred } from '@emdash/shared/testing';
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
-import { eventStream, resourcedStream } from '../../api';
+import { eventStream, resourcedStream } from '../../rpc';
 import { eventFromUpdate } from './client';
 import { createEventStreamHost, EventStreamSource } from './source';
 
@@ -95,14 +96,18 @@ describe('createEventStreamHost', () => {
     expect(host.resolve({ id: 'known' })).not.toBe(source);
   });
 
-  it('calls onEmpty when the last source subscriber detaches', () => {
-    const onEmpty = vi.fn();
-    const source = new EventStreamSource({ onEmpty });
-    const unsubscribe = source.subscribe(() => {});
+  it('resolved source dropped while idle still receives emits', () => {
+    const host = createEventStreamHost(contract);
+    const source = host.resolve({ id: 'known' });
+    const first = source.subscribe(() => {});
+    first();
 
-    unsubscribe();
+    const events: unknown[] = [];
+    const second = source.subscribe((update) => events.push(eventFromUpdate(update)));
+    host.emit({ id: 'known' }, { message: 'after idle' });
 
-    expect(onEmpty).toHaveBeenCalledOnce();
+    expect(events).toEqual([{ message: 'after idle' }]);
+    second();
   });
 
   it('calls host lifecycle hooks for first attach and last detach per key', () => {
@@ -233,14 +238,3 @@ describe('resourced event streams', () => {
     host.dispose();
   });
 });
-
-function deferred<T>(): {
-  promise: Promise<T>;
-  resolve(value: T): void;
-} {
-  let resolve: (value: T) => void = () => {};
-  const promise = new Promise<T>((done) => {
-    resolve = done;
-  });
-  return { promise, resolve };
-}

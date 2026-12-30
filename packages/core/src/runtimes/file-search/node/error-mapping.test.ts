@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   toExpectedContentScopeError,
@@ -5,19 +6,17 @@ import {
   toExpectedRootOrIndexError,
   toExpectedStoreError,
 } from './error-mapping';
-import { RootWatchError } from './path/index/errors';
-import { hostPath as absolute } from './testing/paths';
+import { hostAbsolutePathFromNative } from './native-paths';
 
 describe('file-search error mapping', () => {
-  const root = absolute('/workspace');
+  const root = hostAbsolutePathFromNative(path.resolve('/workspace'));
 
   it('classifies storage failures from SQLite only', () => {
     expect(
       toExpectedStoreError(
         root,
         Object.assign(new Error('database corrupt'), {
-          code: 'ERR_SQLITE_ERROR',
-          errcode: 11,
+          code: 'SQLITE_CORRUPT_VTAB',
         }),
         'fallback'
       )
@@ -33,8 +32,7 @@ describe('file-search error mapping', () => {
       toExpectedStoreError(
         root,
         Object.assign(new Error('constraint failed'), {
-          code: 'ERR_SQLITE_ERROR',
-          errcode: 19,
+          code: 'SQLITE_CONSTRAINT_UNIQUE',
         }),
         'fallback'
       )
@@ -57,17 +55,14 @@ describe('file-search error mapping', () => {
     expect(toExpectedContentScopeError(root, fileTooLarge, 'fallback')).toBeUndefined();
   });
 
-  it('maps root access precisely and treats watcher attachment failures as operational', () => {
+  it('maps root access and watcher attachment failures precisely', () => {
     expect(
       toExpectedRootAccessError(root, Object.assign(new Error('denied'), { code: 'EACCES' }))
     ).toMatchObject({ type: 'root-unavailable', reason: 'permission-denied' });
     expect(
       toExpectedRootOrIndexError(
         root,
-        new RootWatchError(
-          'File-search watcher could not attach to the root',
-          new Error('watch backend unavailable')
-        ),
+        Object.assign(new Error('watch backend unavailable'), { code: 'EIO' }),
         'fallback',
         'path-index'
       )
@@ -75,10 +70,7 @@ describe('file-search error mapping', () => {
     expect(
       toExpectedRootOrIndexError(
         root,
-        new RootWatchError(
-          'File-search watcher could not be created for the root',
-          Object.assign(new Error('root disappeared'), { code: 'ENOENT' })
-        ),
+        Object.assign(new Error('root disappeared'), { code: 'ENOENT' }),
         'fallback',
         'root'
       )

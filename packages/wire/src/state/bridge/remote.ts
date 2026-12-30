@@ -7,6 +7,7 @@ import {
   type LiveModelReplicaCacheOptions,
   type ReplicaInstance,
   type ReplicaMutations,
+  type ReplicaState,
 } from '../../live/replica';
 import { cell, family, peek, type Cell, type Family, type Readable } from '../core';
 
@@ -46,7 +47,7 @@ export function remote<Group extends LiveModelDef>(
   const replica = createLiveModelReplicaCache(contract, client, options);
   scope.add(() => replica.dispose());
 
-  const members: RemoteModel<Group> = family(
+  return family(
     (key: LiveModelKey<Group>, scope) => {
       const stateCells: Record<string, Cell<unknown>> = {};
       const remoteStates: Record<string, RemoteState<unknown>> = {};
@@ -55,28 +56,13 @@ export function remote<Group extends LiveModelDef>(
         const attachmentScope = scope.child('attachment');
         const lease = replica.acquire(key);
         attachmentScope.add(() => lease.release());
-        const current: Attachment<Group> = {
-          scope: attachmentScope,
-          ready: lease.ready(),
-          failed: false,
-        };
-        current.ready
+        const ready = lease
+          .ready()
           .then((instance) => {
             for (const [name, state] of Object.entries(instance.states)) {
               const target = stateCells[name];
               if (!target) continue;
-              const replicaState = state as {
-                current(): unknown;
-                cursor?: { generation: number };
-                onChange(
-                  listener: (
-                    value: unknown,
-                    meta: { kind: 'seed' | 'update'; mutationIds?: readonly string[] }
-                  ) => void
-                ): () => void;
-                onError?(listener: (error: unknown) => void): () => void;
-                error?: unknown;
-              };
+              const replicaState = state as ReplicaState<unknown>;
               // Opened on a value already too large to transfer: an error until a value fits,
               // with the subscriptions below in place so that value arrives.
               if (replicaState.error) {
@@ -97,11 +83,13 @@ export function remote<Group extends LiveModelDef>(
                 })
               );
               // The value is too large to transfer: shown as an error until a value that fits.
-              const onError = replicaState.onError?.((error) =>
-                target.set(peek(target), { status: 'error', error })
+              attachmentScope.add(
+                replicaState.onError((error) =>
+                  target.set(peek(target), { status: 'error', error })
+                )
               );
-              if (onError) attachmentScope.add(onError);
             }
+            return instance;
           })
           .catch((error: unknown) => {
             current.failed = true;
@@ -111,18 +99,36 @@ export function remote<Group extends LiveModelDef>(
                 error,
               });
             }
+            throw error;
           });
+        // The cells show the failure when no caller is waiting for this attachment.
+        ready.catch(() => {});
+        const current: Attachment<Group> = { scope: attachmentScope, ready, failed: false };
         return current;
       }
 
-      /** The live replica instance, attaching again first if the last attachment failed. */
+      /**
+       * The live replica instance, attaching again first if the last attachment failed. An
+       * attachment already in flight may have started while the upstream was unavailable, so a
+       * caller that joins one that fails attaches again too, once; callers that joined the same
+       * one share the next.
+       */
       async function connected(): Promise<{ instance: ReplicaInstance<Group>; fresh: boolean }> {
-        if (!attachment.failed) return { instance: await attachment.ready, fresh: false };
-        void attachment.scope.dispose();
-        for (const target of Object.values(stateCells)) {
-          target.set(peek(target), { status: 'loading' });
+        const joined = attachment;
+        if (!joined.failed) {
+          try {
+            return { instance: await joined.ready, fresh: false };
+          } catch (error) {
+            if (scope.disposed) throw error;
+          }
         }
-        attachment = attach();
+        if (attachment === joined) {
+          void joined.scope.dispose();
+          for (const target of Object.values(stateCells)) {
+            target.set(peek(target), { status: 'loading' });
+          }
+          attachment = attach();
+        }
         return { instance: await attachment.ready, fresh: true };
       }
 
@@ -165,17 +171,11 @@ export function remote<Group extends LiveModelDef>(
       name: `remote:${contract.id}`,
     }
   );
-
-  const disposeMembers = members.dispose;
-  members.dispose = async () => {
-    await disposeMembers();
-    await replica.dispose();
-  };
-  return members;
 }
 
 type Attachment<Group extends LiveModelDef> = {
   scope: Scope;
+  /** Settles after the cells (and `failed`) show the outcome, so a retry is not overwritten. */
   ready: Promise<ReplicaInstance<Group>>;
   failed: boolean;
 };

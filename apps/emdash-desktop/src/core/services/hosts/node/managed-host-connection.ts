@@ -93,10 +93,6 @@ export class ManagedHostConnection implements HostConnection {
     this.supervisor.restoreIntent();
   }
 
-  dispose(): Promise<void> {
-    return this.scope.dispose();
-  }
-
   private async requestPin(runtime: boolean): Promise<void> {
     this.assertActive();
     this.supervisor.assertCanConnect(runtime);
@@ -106,7 +102,7 @@ export class ManagedHostConnection implements HostConnection {
       await this.writeIntent(true);
     } catch (error) {
       if (!this.scope.disposed && this.stopRevision === stopRevision)
-        this.supervisor.intentFailed(error);
+        this.supervisor.intentFailed(error, { fromRead: false });
       throw error;
     }
     if (this.stopRevision !== stopRevision || this.scope.disposed)

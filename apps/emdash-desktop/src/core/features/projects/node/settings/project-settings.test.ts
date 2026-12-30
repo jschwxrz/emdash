@@ -13,9 +13,7 @@ import type { StoredProjectSettings } from './project-settings-storage';
 import type { ProjectSettingsStorage } from './project-settings-storage';
 import { HostProjectSettingsProvider } from './providers/host-project-settings-provider';
 
-const storageMockState = vi.hoisted(() => ({
-  storage: undefined as ProjectSettingsStorage | undefined,
-}));
+const storageMockState = { storage: undefined as ProjectSettingsStorage | undefined };
 
 function makeTrackingGit(isFileCleanlyTracked: boolean) {
   return {
@@ -96,20 +94,14 @@ function makeLocalProvider(
   );
 }
 
-vi.mock('./project-settings-storage', () => ({
-  ProjectSettingsRepository: vi.fn(function ProjectSettingsRepository() {
-    if (!storageMockState.storage) {
-      throw new Error('ProjectSettingsRepository test storage was not configured');
-    }
-    return storageMockState.storage;
-  }),
-}));
-
-vi.mock('electron', () => ({
-  app: {
-    getPath: vi.fn().mockReturnValue('/tmp'),
-  },
-}));
+/** Storage over one row; writes change `row` in place. */
+function rowStorage(row: StoredProjectSettings): ProjectSettingsStorage {
+  return {
+    get: async () => row,
+    insertIfMissing: async () => {},
+    mutate: async (_projectId, patch) => Object.assign(row, patch(row)),
+  };
+}
 
 describe('ProjectSettingsProvider worktreeDirectory validation', () => {
   const tempDirs: string[] = [];
@@ -229,7 +221,7 @@ describe('ProjectSettingsProvider worktreeDirectory validation', () => {
     });
   });
 
-  it('migrates shareable settings from a local-only root config', async () => {
+  it('migrates preserve patterns but no commands from a local-only root config', async () => {
     const projectPath = fs.mkdtempSync(path.join(os.tmpdir(), 'emdash-settings-local-'));
     tempDirs.push(projectPath);
     fs.writeFileSync(
@@ -250,13 +242,8 @@ describe('ProjectSettingsProvider worktreeDirectory validation', () => {
     await provider.migrateAncientConfig();
 
     await expect(provider.getStoredGitSettings()).resolves.not.toHaveProperty('preservePatterns');
-    await expect(provider.readLegacyLifecycleSettings()).resolves.toMatchObject({
+    await expect(provider.readLegacyLifecycleSettings()).resolves.toEqual({
       preservePatterns: ['.env.local'],
-      scripts: {
-        setup: 'pnpm install',
-        run: 'pnpm dev',
-        teardown: 'pnpm cleanup',
-      },
     });
     // shellSetup was retired from project settings: stored/migrated values are inert.
     await expect(provider.getStoredGitSettings()).resolves.not.toHaveProperty('shellSetup');
@@ -382,7 +369,7 @@ describe('ProjectSettingsProvider worktreeDirectory validation', () => {
     expect(JSON.parse(row.baseProjectSettingsJson)).toEqual({ tmuxDefaultMigrated: true });
   });
 
-  it('migrates local-only shareable settings for rows already base-migrated', async () => {
+  it('keeps local-only commands in the file for rows already base-migrated', async () => {
     const projectPath = fs.mkdtempSync(path.join(os.tmpdir(), 'emdash-settings-local-'));
     tempDirs.push(projectPath);
     fs.writeFileSync(
@@ -400,24 +387,15 @@ describe('ProjectSettingsProvider worktreeDirectory validation', () => {
       shareableProjectSettingsJson: '{}',
       legacyConfigMigratedAt: new Date().toISOString(),
     };
-    const settingsStorage: ProjectSettingsStorage = {
-      get: async () => row,
-      insertIfMissing: vi.fn(),
-      mutate: async (_projectId, settings) => {
-        Object.assign(row, settings(row));
-        return row;
-      },
-    };
-    storageMockState.storage = settingsStorage;
+    storageMockState.storage = rowStorage(row);
     const git = makeTrackingGit(false);
     const provider = makeLocalProvider(projectPath, { git });
     await provider.migrateAncientConfig();
 
-    await expect(provider.readLegacyLifecycleSettings()).resolves.toMatchObject({
-      scripts: {
-        setup: 'pnpm install',
-        run: 'pnpm dev',
-      },
+    await expect(provider.readLegacyLifecycleSettings()).resolves.toEqual({});
+    // The migration is still recorded as done, so later attachments do not repeat it.
+    expect(JSON.parse(row.shareableProjectSettingsJson)).toEqual({
+      __legacyShareableConfigMigratedAt: expect.any(String),
     });
     await expect(provider.getStoredGitSettings()).resolves.not.toHaveProperty('shellSetup');
     expect(git.isFileCleanlyTracked).toHaveBeenCalledWith(path.join(projectPath, '.emdash.json'));
@@ -426,8 +404,35 @@ describe('ProjectSettingsProvider worktreeDirectory validation', () => {
     expect(result.success).toBe(true);
     await expect(provider.getStoredGitSettings()).resolves.not.toHaveProperty('shellSetup');
     await expect(provider.getStoredGitSettings()).resolves.not.toHaveProperty('scripts');
-    await expect(provider.readLegacyLifecycleSettings()).resolves.toMatchObject({
-      scripts: { setup: 'pnpm install', run: 'pnpm dev' },
+    await expect(provider.readLegacyLifecycleSettings()).resolves.toEqual({});
+  });
+
+  it('keeps commands already stored in the database when migrating a local-only root config', async () => {
+    const projectPath = fs.mkdtempSync(path.join(os.tmpdir(), 'emdash-settings-local-'));
+    tempDirs.push(projectPath);
+    fs.writeFileSync(
+      path.join(projectPath, '.emdash.json'),
+      JSON.stringify({
+        preservePatterns: ['.env.local'],
+        scripts: { setup: 'file setup', run: 'file run' },
+      })
+    );
+    const id = projectId();
+    await storageMockState.storage!.insertIfMissing(id, {
+      baseProjectSettingsJson: '{}',
+      shareableProjectSettingsJson: JSON.stringify({
+        preservePatterns: ['.env'],
+        scripts: { setup: 'stored setup' },
+      }),
+      legacyConfigMigratedAt: null,
+    });
+    const provider = makeLocalProvider(projectPath, { git: makeTrackingGit(false) }, id);
+
+    await provider.migrateAncientConfig();
+
+    await expect(provider.readLegacyLifecycleSettings()).resolves.toEqual({
+      preservePatterns: ['.env.local'],
+      scripts: { setup: 'stored setup' },
     });
   });
 
@@ -479,15 +484,7 @@ describe('ProjectSettingsProvider worktreeDirectory validation', () => {
       shareableProjectSettingsJson: '{}',
       legacyConfigMigratedAt: null,
     };
-    const settingsStorage: ProjectSettingsStorage = {
-      get: async () => row,
-      insertIfMissing: vi.fn(),
-      mutate: async (_projectId, settings) => {
-        Object.assign(row, settings(row));
-        return row;
-      },
-    };
-    storageMockState.storage = settingsStorage;
+    storageMockState.storage = rowStorage(row);
     const provider = makeLocalProvider(projectPath);
     await provider.migrateAncientConfig();
 
@@ -569,15 +566,7 @@ describe('ProjectSettingsProvider worktreeDirectory validation', () => {
       }),
       legacyConfigMigratedAt: new Date().toISOString(),
     };
-    const settingsStorage: ProjectSettingsStorage = {
-      get: async () => row,
-      insertIfMissing: vi.fn(),
-      mutate: async (_projectId, settings) => {
-        Object.assign(row, settings(row));
-        return row;
-      },
-    };
-    storageMockState.storage = settingsStorage;
+    storageMockState.storage = rowStorage(row);
     const id = projectId();
     const provider = makeLocalProvider(projectPath, undefined, id);
     await provider.getStoredGitSettings();
@@ -607,7 +596,10 @@ describe('ProjectSettingsProvider worktreeDirectory validation', () => {
     await expect(provider.getStoredIntegrationAccounts()).resolves.toEqual({
       github: { kind: 'account', accountId: 'github.com:42' },
     });
-    await expect(provider.getStoredPlacementSettings()).resolves.toEqual({ tmux: true });
+    await expect(provider.resolveTmux()).resolves.toEqual({
+      value: true,
+      provenance: { kind: 'set' },
+    });
     await expect(provider.getStoredGitSettings()).resolves.not.toHaveProperty('preservePatterns');
   });
 
@@ -656,15 +648,7 @@ describe('ProjectSettingsProvider worktreeDirectory validation', () => {
       }),
       legacyConfigMigratedAt: new Date().toISOString(),
     };
-    const settingsStorage: ProjectSettingsStorage = {
-      get: async () => row,
-      insertIfMissing: vi.fn(),
-      mutate: async (_projectId, settings) => {
-        Object.assign(row, settings(row));
-        return row;
-      },
-    };
-    storageMockState.storage = settingsStorage;
+    storageMockState.storage = rowStorage(row);
     const id = projectId();
     const provider = makeLocalProvider(projectPath, undefined, id);
     await provider.getStoredGitSettings();
@@ -734,7 +718,10 @@ describe('ProjectSettingsProvider worktreeDirectory validation', () => {
       agentGitCredentials: 'none',
       worktreeRoot: fs.realpathSync(worktreeRoot),
     });
-    await expect(provider.getStoredPlacementSettings()).resolves.toEqual({ tmux: true });
+    await expect(provider.resolveTmux()).resolves.toEqual({
+      value: true,
+      provenance: { kind: 'set' },
+    });
 
     await expect(
       authority.patch(id, {
@@ -752,7 +739,9 @@ describe('ProjectSettingsProvider worktreeDirectory validation', () => {
     ).resolves.toEqual({ success: true, data: undefined });
     await provider.setWorktreeRoot(null);
     await expect(provider.getStoredGitSettings()).resolves.toEqual({});
-    await expect(provider.getStoredPlacementSettings()).resolves.toEqual({});
+    await expect(provider.resolveTmux()).resolves.toMatchObject({
+      provenance: { kind: 'inferred' },
+    });
     await expect(provider.getStoredGitSettings()).resolves.not.toHaveProperty(
       'agentGitCredentials'
     );

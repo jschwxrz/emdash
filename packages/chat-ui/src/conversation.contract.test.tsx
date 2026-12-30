@@ -124,6 +124,17 @@ it('updates a single delegation row and keeps the model result out of the conver
       },
     ];
     state.setConversationActivity({
+      rows: [
+        { ...record, available: false, preparing: true, status: 'provisioning', finishedAt: null },
+      ],
+      messages: [],
+    });
+    await paint();
+    expect(host.textContent).toContain('Preparing…');
+    host.querySelector<HTMLButtonElement>('[aria-label="Stop Review"]')!.click();
+    expect(onStopConversation).toHaveBeenCalledExactlyOnceWith('op');
+    onStopConversation.mockClear();
+    state.setConversationActivity({
       rows: [{ ...record, status: 'running', finishedAt: null }],
       messages,
     });
@@ -237,6 +248,51 @@ it('updates a single delegation row and keeps the model result out of the conver
     await expect.poll(() => host.textContent).toContain('emdash_capabilities');
     expect(host.querySelectorAll('[data-conversation-row]')).toHaveLength(1);
     expect(host.textContent).toContain('Finished');
+  } finally {
+    view.dispose();
+    state.dispose();
+    context.dispose();
+    host.remove();
+  }
+});
+
+it('shows a pending assignment as one agent message before and after acceptance', async () => {
+  const context = createChatContext();
+  const state = createChatState(context, { uri: 'child' });
+  const host = document.createElement('div');
+  host.style.cssText = 'position:fixed;top:0;left:0;width:800px;height:500px;';
+  document.body.append(host);
+  const view = createChatView({ context, state, parent: host, commands: {} });
+  try {
+    const promptId = 'initial';
+    state.setConversationActivity({
+      rows: [],
+      messages: [
+        {
+          promptId,
+          conversationId: 'parent',
+          providerId: 'codex',
+          title: 'Review',
+          available: true,
+        },
+      ],
+    });
+    state.session.setPendingPrompt({ id: promptId, text: 'Check build' });
+    await paint();
+    expect(host.querySelectorAll('[data-agent-message="parent"]')).toHaveLength(1);
+    state.transcript.history.seed([
+      {
+        id: 'first',
+        seq: 0,
+        initiator: 'user',
+        items: [
+          { kind: 'message', role: 'user', id: 'recorded', seq: 0, promptId, text: 'Check build' },
+        ],
+      },
+    ]);
+    await paint();
+    expect(state.session.state.pendingPrompt).toBeNull();
+    expect(host.querySelectorAll('[data-agent-message="parent"]')).toHaveLength(1);
   } finally {
     view.dispose();
     state.dispose();

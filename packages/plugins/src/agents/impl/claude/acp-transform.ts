@@ -30,7 +30,8 @@ export function enrichClaudeUpdate(
 
   if (update.kind !== 'tool_call' && update.kind !== 'tool_update') return update;
   const normalizedUpdate =
-    update.kind === 'tool_update' && isCommandDescriptionEcho(update, raw)
+    (update.kind === 'tool_call' || update.kind === 'tool_update') &&
+    isCommandDescriptionEcho(update, raw)
       ? withoutOutputText(update)
       : update;
 
@@ -140,7 +141,7 @@ function claudeToolName(raw: SessionUpdate): string | null {
  * holds at most AGENT_TITLE_LIMIT (512) titles. Setting a title moves its call to the
  * newest position; past the limit, the oldest call's title is dropped. Nothing else
  * changes: an update that names its title still shows it, and only a later untitled
- * update for a dropped call shows "Agent" again, as it did before this map existed. A
+ * update for a dropped call shows "Agent" again. A
  * session's titles are dropped when it is torn down (`forgetAgentTitles`).
  */
 const AGENT_TITLE_LIMIT = 512;
@@ -180,10 +181,10 @@ function agentInputSummary(raw: SessionUpdate): string | undefined {
 }
 
 function isCommandDescriptionEcho(
-  update: Extract<NormalizedEvent, { kind: 'tool_update' }>,
+  update: Extract<NormalizedEvent, { kind: 'tool_call' | 'tool_update' }>,
   raw: SessionUpdate
 ): boolean {
-  if (raw.sessionUpdate !== 'tool_call_update') return false;
+  if (raw.sessionUpdate !== 'tool_call' && raw.sessionUpdate !== 'tool_call_update') return false;
   const rawUpdate = raw as unknown as {
     title?: unknown;
     kind?: unknown;
@@ -214,12 +215,12 @@ function singleTextContent(content: unknown): string | undefined {
   return payload.type === 'text' && typeof payload.text === 'string' ? payload.text : undefined;
 }
 
-function withoutOutputText(
-  update: Extract<NormalizedEvent, { kind: 'tool_update' }>
-): Extract<NormalizedEvent, { kind: 'tool_update' }> {
+function withoutOutputText<
+  T extends Extract<NormalizedEvent, { kind: 'tool_call' | 'tool_update' }>,
+>(update: T): T {
   const result = { ...update };
   delete result.outputText;
-  return result;
+  return result as T;
 }
 
 function parseAsyncLaunch(raw: SessionUpdate): AsyncLaunch | null {

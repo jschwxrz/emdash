@@ -24,8 +24,8 @@ const MODELS: ModelItem[] = [
     provider: 'Anthropic',
     description: 'Most capable model for complex reasoning and nuanced tasks.',
     contextK: 200,
-    speed: 0.4,
-    intelligence: 1.0,
+    speed: 2,
+    intelligence: 5,
   },
   {
     id: 'claude-sonnet-4-5',
@@ -33,8 +33,8 @@ const MODELS: ModelItem[] = [
     provider: 'Anthropic',
     description: 'Excellent balance of speed and intelligence.',
     contextK: 200,
-    speed: 0.75,
-    intelligence: 0.85,
+    speed: 4,
+    intelligence: 4,
   },
   {
     id: 'claude-haiku-4',
@@ -42,8 +42,8 @@ const MODELS: ModelItem[] = [
     provider: 'Anthropic',
     description: 'Fast and efficient for high-volume tasks.',
     contextK: 200,
-    speed: 0.95,
-    intelligence: 0.65,
+    speed: 5,
+    intelligence: 3,
   },
   {
     id: 'gpt-4o',
@@ -51,8 +51,8 @@ const MODELS: ModelItem[] = [
     provider: 'OpenAI',
     description: 'OpenAI flagship multimodal model.',
     contextK: 128,
-    speed: 0.7,
-    intelligence: 0.9,
+    speed: 4,
+    intelligence: 5,
   },
   {
     id: 'gpt-4o-mini',
@@ -60,8 +60,8 @@ const MODELS: ModelItem[] = [
     provider: 'OpenAI',
     description: 'Lightweight, cost-efficient GPT-4o variant.',
     contextK: 128,
-    speed: 0.9,
-    intelligence: 0.7,
+    speed: 5,
+    intelligence: 4,
   },
   {
     id: 'gemini-2.5-pro',
@@ -69,13 +69,13 @@ const MODELS: ModelItem[] = [
     provider: 'Google',
     description: "Google's most capable model — 1M context window.",
     contextK: 1000,
-    speed: 0.6,
-    intelligence: 0.95,
+    speed: 3,
+    intelligence: 5,
   },
 ];
 
 function BarMeter({ value }: { value: number }) {
-  const filled = Math.round(Math.max(0, Math.min(1, value)) * 5);
+  const filled = Math.round(Math.max(0, Math.min(5, value)));
   return (
     <Box display="flex" alignItems="center" gap="0.5">
       {Array.from({ length: 5 }, (_, i) => (
@@ -194,49 +194,6 @@ function WithDetailHoverCardStory() {
           <span className={cx(sx({ flex: '1', fontSize: 'sm' }), 'truncate')}>{item.name}</span>
         )}
         renderItemDetail={(item) => <ModelDetailCard item={item} />}
-        detailSide="right"
-        detailAlign="start"
-      />
-    </Box>
-  );
-}
-
-function DetailCardAboveStory() {
-  const [value, setValue] = useState<string>('gpt-4o');
-  return (
-    <Box display="flex" flexDirection="column" alignItems="center" gap="4">
-      <p className={cx(sx({ fontSize: 'xs' }))} style={{ color: 'var(--em-foreground-muted)' }}>
-        Hover a row — detail card appears above the popover (for bottom-anchored selectors like the
-        composer toolbar).
-      </p>
-      <ComboboxPopover<ModelItem>
-        items={MODELS}
-        value={value}
-        onValueChange={setValue}
-        itemToKey={(m) => m.id}
-        itemToLabel={(m) => m.name}
-        searchPlaceholder="Search models…"
-        renderTrigger={(selected) => (
-          <span className={cx(sx({ fontSize: 'xs' }))}>{selected?.name ?? 'Pick a model'}</span>
-        )}
-        renderItem={(item) => (
-          <Box display="flex" alignItems="center" gap="2">
-            <Bot
-              className={cx(s.size35, sx({ flexShrink: 0 }))}
-              style={{ color: 'var(--em-foreground-muted)' }}
-            />
-            <span className={cx(sx({ flex: '1', fontSize: 'sm' }), 'truncate')}>{item.name}</span>
-            <span
-              className={cx(sx({ fontSize: 'xs' }))}
-              style={{ color: 'var(--em-foreground-muted)' }}
-            >
-              {item.provider}
-            </span>
-          </Box>
-        )}
-        renderItemDetail={(item) => <ModelDetailCard item={item} />}
-        detailSide="top"
-        detailAlign="start"
       />
     </Box>
   );
@@ -345,11 +302,6 @@ export const Basic: Story = {
 export const WithDetailHoverCard: Story = {
   name: 'With detail hover card',
   render: () => <WithDetailHoverCardStory />,
-};
-
-export const DetailCardAbove: Story = {
-  name: 'Detail card above (detailSide=top)',
-  render: () => <DetailCardAboveStory />,
 };
 
 export const WithFooter: Story = {

@@ -4,8 +4,8 @@ import { openFileInAdjacentPane } from '@core/features/editor/api/browser/open-f
 import { conversationLinkTarget } from '@core/features/orchestration/api/conversation-link';
 
 const EXPLICIT_SCHEME_RE = /^[A-Za-z][A-Za-z\d+.-]*:/u;
-const EDITOR_LOCATION_SUFFIX_RE = /(?::(\d+)(?::\d+)?|#L(\d+)(?:C\d+)?)$/u;
-const BASENAME_WITH_LINE_SUFFIX_RE = /^[^/\\:]+\.[^/\\:]+:\d+(?::\d+)?$/u;
+const EDITOR_LOCATION_SUFFIX_RE = /(?::(\d+)(?:[:-]\d+)?|#L(\d+)(?:C\d+)?(?:-L?\d+(?:C\d+)?)?)$/u;
+const BASENAME_WITH_LINE_SUFFIX_RE = /^[^/\\:]+\.[^/\\:]+:\d+(?:[:-]\d+)?$/u;
 const WINDOWS_ABSOLUTE_PATH_RE = /^[A-Za-z]:[\\/]/u;
 const WINDOWS_UNC_PATH_RE = /^\\\\[^\\]+\\[^\\]+/u;
 
@@ -27,7 +27,8 @@ export type TranscriptFileCommands = {
  * a file path in a desktop agent transcript; explicit URI schemes, anchors,
  * query-only links, and protocol-relative URLs keep browser behavior. Editor
  * location suffixes are removed from paths and their line is passed to the
- * editor. The file opener does not accept a column.
+ * editor, which opens a range at its first line. The file opener does not accept a column.
+ * Percent-encoded paths are decoded.
  */
 export function classifyTranscriptLink(href: string): TranscriptLinkClassification {
   const target = href.trim();
@@ -41,7 +42,7 @@ export function classifyTranscriptLink(href: string): TranscriptLinkClassificati
   const parsedLine = locationSuffix ? Number(locationSuffix[1] ?? locationSuffix[2]) : undefined;
   const fileLink = {
     kind: 'workspace-file' as const,
-    path: filePath,
+    path: decodePath(filePath),
     ...(parsedLine !== undefined && Number.isSafeInteger(parsedLine) && parsedLine > 0
       ? { line: parsedLine }
       : {}),
@@ -56,6 +57,15 @@ export function classifyTranscriptLink(href: string): TranscriptLinkClassificati
   }
   if (EXPLICIT_SCHEME_RE.test(target)) return { kind: 'external' };
   return fileLink;
+}
+
+/** Markdown writes a space in a link target as `%20`. A stray `%` is part of the name. */
+function decodePath(path: string): string {
+  try {
+    return decodeURIComponent(path);
+  } catch {
+    return path;
+  }
 }
 
 /** All file affordances originating in chat preserve the transcript and open to its right. */

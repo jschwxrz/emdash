@@ -1,8 +1,7 @@
 import { useCommands } from '@components/contexts/CommandsContext';
 import { BlockStackView } from '@components/primitives/BlockStackView';
+import { layoutBlockStack } from '@components/rows/markdown/block-stack';
 import type { MeasureCtx } from '@core/define';
-import { layoutBlockStack } from '@core/layout/block-stack';
-import { withWidth } from '@core/layout/box';
 import type { Block, InlineRun } from '@core/markdown/document';
 import { defineUnit } from '@core/units';
 import { Show, createMemo } from 'solid-js';
@@ -24,10 +23,10 @@ function body(item: ChatAgentMessage, ctx: MeasureCtx) {
         { kind: 'text', text },
       ]),
   };
-  return layoutBlockStack(
-    [block],
-    withWidth(ctx, Math.max(1, Math.min(ctx.width, css.width) - 2 * css.pad - 12))
-  );
+  return layoutBlockStack([block], {
+    ...ctx,
+    width: Math.max(1, Math.min(ctx.width, css.width) - 2 * css.pad - 12),
+  });
 }
 
 export const agentMessageUnitDef = defineUnit<ChatAgentMessage>({

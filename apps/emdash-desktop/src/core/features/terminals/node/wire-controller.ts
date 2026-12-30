@@ -5,6 +5,8 @@ import type {
   TerminalShellAvailability,
   TerminalShellId,
 } from '@emdash/core/primitives/terminal-shell/api';
+import { terminalSessionIdentity } from '@emdash/core/runtimes/terminals/api';
+import { workspaceLabel } from '@emdash/core/services/pty/api';
 import { err, ok, type Result } from '@emdash/shared';
 import type { Logger } from '@emdash/shared/logger';
 import { type LiveSource } from '@emdash/wire/rpc';
@@ -70,7 +72,6 @@ export type CreateTerminalsWireControllerOptions = Readonly<{
 
 type TerminalContext = Readonly<{
   identity: WorkspaceIdentity;
-  workspace: HostFileRef;
   key: TerminalKey;
   tmuxEnabled: boolean;
   shellSetup?: string;
@@ -182,9 +183,16 @@ async function createTerminal(
     .returning();
 
   const terminal = mapTerminalRowToTerminal(row);
-  const hydrated = await startRuntimeTerminal(options, terminal, input.initialSize);
+  const removeRow = () => options.db.delete(terminals).where(eq(terminals.id, input.id)).execute();
+  let hydrated: Awaited<ReturnType<typeof startRuntimeTerminal>>;
+  try {
+    hydrated = await startRuntimeTerminal(options, terminal, input.initialSize);
+  } catch (error) {
+    await removeRow();
+    throw error;
+  }
   if (!hydrated.success) {
-    await options.db.delete(terminals).where(eq(terminals.id, input.id)).execute();
+    await removeRow();
     return hydrated;
   }
 
@@ -220,13 +228,9 @@ async function deleteTerminal(
     );
 
   if (workspaceId) {
-    await withTerminalRuntime(
-      options,
-      {
-        workspaceId,
-        terminalId: makePtySessionId(projectId, taskId, terminalId),
-      },
-      (client, key) => client.kill({ key })
+    const sessionId = makePtySessionId(projectId, taskId, terminalId);
+    await withWorkspaceRuntime(options, workspaceId, (client, identity) =>
+      endTerminalSession(client.terminals, toTerminalKey(identity, sessionId), identity.path)
     ).catch(() => {});
   }
 
@@ -236,6 +240,25 @@ async function deleteTerminal(
     task_id: taskId,
   });
   return ok(undefined);
+}
+
+/**
+ * Ends a terminal whose row is gone. The runtime only knows the terminals it has started in this
+ * run; one from before a restart can still have its tmux session, which nothing would reach
+ * again. That session is ended by the identity stored on it: the workspace-qualified one, or the
+ * bare id of an older terminal. Both name this terminal alone.
+ */
+async function endTerminalSession(
+  client: HostRuntimesClient['terminals'],
+  key: TerminalKey,
+  workspacePath: string
+): Promise<Result<void, TerminalError>> {
+  const killed = await client.kill({ key });
+  if (killed.success) return killed;
+  return client.killTmuxSessions({
+    sessionIdentities: [terminalSessionIdentity(key), key.id],
+    workspaceLabel: workspaceLabel(workspacePath),
+  });
 }
 
 async function renameTerminal(
@@ -340,7 +363,6 @@ async function resolveTerminalContext(
   });
   return ok({
     identity,
-    workspace: workspaceRef(identity),
     key: toTerminalKey(identity, sessionId),
     tmuxEnabled: launchContext.data.tmux,
     shellSetup: launchContext.data.shellSetup,
@@ -426,7 +448,6 @@ function mapTerminalRowToTerminal(row: typeof terminals.$inferSelect): Terminal 
   return {
     id: row.id,
     taskId: row.taskId,
-    ssh: row.ssh === 1,
     projectId: row.projectId,
     shellId: row.shellId,
     name: row.name,

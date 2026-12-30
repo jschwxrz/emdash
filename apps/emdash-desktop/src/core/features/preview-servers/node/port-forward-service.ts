@@ -11,28 +11,20 @@ import {
 
 export type OpenPortForwardRequest = {
   id: string;
-  projectId: string;
-  workspaceId: string;
-  connectionId: string;
   proxy: Pick<SshClientProxy, 'openTcpChannel' | 'isConnected'>;
   remotePort: number;
   preferredLocalPort?: number;
+  localPortIsDefault?: boolean;
   probe?: PortForwardProbe;
 };
 
 export type PortForwardRecord = {
   id: string;
-  projectId: string;
-  workspaceId: string;
-  connectionId: string;
   remotePort: number;
   localPort: number;
 };
 
 type PortForwardEntry = {
-  id: string;
-  projectId: string;
-  workspaceId: string;
   scope: Scope;
   ready: Promise<PortForwardRecord>;
 };
@@ -56,14 +48,10 @@ export class PortForwardService {
     options: {
       openTunnel?: (request: OpenPortForwardTunnelOptions) => Promise<PortForwardTunnel>;
       onTunnelClosed?: (id: string) => void;
-      onConnectionError?: PortForwardConnectionErrorHandler;
     } = {}
   ) {
     this.openTunnel = options.openTunnel ?? openPortForwardTunnel;
     this.onTunnelClosed = options.onTunnelClosed;
-    if (options.onConnectionError) {
-      this.connectionErrorHandlers.add(options.onConnectionError);
-    }
   }
 
   onConnectionError(handler: PortForwardConnectionErrorHandler): () => void {
@@ -87,9 +75,6 @@ export class PortForwardService {
 
     const scope = createScope({ label: `port-forward:${request.id}` });
     const entry: PortForwardEntry = {
-      id: request.id,
-      projectId: request.projectId,
-      workspaceId: request.workspaceId,
       scope,
       ready: Promise.resolve().then(async () => {
         scope.signal.throwIfAborted();
@@ -98,6 +83,7 @@ export class PortForwardService {
           signal: scope.signal,
           remotePort: request.remotePort,
           preferredLocalPort: request.preferredLocalPort,
+          localPortIsDefault: request.localPortIsDefault,
           onConnectionError: (error) => {
             if (isCurrent()) this.emitConnectionError(request.id, error);
           },
@@ -120,9 +106,6 @@ export class PortForwardService {
         const tunnel = await waitWithSignal(pending, scope.signal);
         return {
           id: request.id,
-          projectId: request.projectId,
-          workspaceId: request.workspaceId,
-          connectionId: request.connectionId,
           remotePort: request.remotePort,
           localPort: tunnel.localPort,
         };
@@ -145,20 +128,6 @@ export class PortForwardService {
     this.tunnels.delete(id);
     await entry.scope.dispose();
     this.onTunnelClosed?.(id);
-  }
-
-  async stopForWorkspace(projectId: string, workspaceId: string): Promise<void> {
-    const ids = Array.from(this.tunnels.values())
-      .filter((entry) => entry.projectId === projectId && entry.workspaceId === workspaceId)
-      .map((entry) => entry.id);
-    await Promise.all(ids.map((id) => this.stop(id)));
-  }
-
-  async stopForProject(projectId: string): Promise<void> {
-    const ids = Array.from(this.tunnels.values())
-      .filter((entry) => entry.projectId === projectId)
-      .map((entry) => entry.id);
-    await Promise.all(ids.map((id) => this.stop(id)));
   }
 
   private emitConnectionError(id: string, error: Error): void {

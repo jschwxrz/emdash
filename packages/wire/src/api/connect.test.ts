@@ -7,7 +7,8 @@ import { connect } from './connect';
 import { defineContract, procedure } from './define';
 import type { WireMessage, WireTransport } from './protocol';
 import { serve } from './serve';
-import { memoryTransportPair, reconnectingTransport } from './transports';
+import { memoryTransportPair } from './transports/memory';
+import { replaceableTransport } from './transports/replaceable';
 
 describe('connect', () => {
   it('disposes a logical connection without closing its transport', async () => {
@@ -38,7 +39,8 @@ describe('connect', () => {
     const pairs: ReturnType<typeof memoryTransportPair>[] = [];
     const serverDisposers: Unsubscribe[] = [];
     const callOrder: string[][] = [];
-    const transport = reconnectingTransport(async () => {
+    const transport = replaceableTransport();
+    const installCandidate = async () => {
       const pair = memoryTransportPair();
       const generationCalls: string[] = [];
       const controller = createController(contract, {
@@ -61,22 +63,36 @@ describe('connect', () => {
       } finally {
         handshakeConnection.dispose();
       }
-      return pair.left;
-    });
+      transport.install(pair.left);
+    };
     const stableClient = client(contract, connect(transport));
 
-    await transport.ready();
+    await installCandidate();
     await expect(stableClient.operation()).resolves.toBe('ready');
     expect(callOrder[0]).toEqual(['initialize:1.0.0', 'operation']);
 
     pairs[0]?.disconnect();
-    await transport.ready();
+    await installCandidate();
     await expect(stableClient.operation()).resolves.toBe('ready');
     expect(callOrder[1]).toEqual(['initialize:1.0.0', 'operation']);
 
     transport.close();
     for (const dispose of serverDisposers) dispose();
   });
+
+  it('answers an unknown blob pull with a disconnected error', () => {
+    const transport = new TrackedTransport();
+    const connection = connect(transport);
+
+    transport.receive({ kind: 'blob-pull', channel: 'missing', credit: 1 });
+
+    expect(transport.sent).toContainEqual({
+      kind: 'blob-error',
+      channel: 'missing',
+      error: { code: 'DISCONNECTED', message: 'Unknown blob channel' },
+    });
+    connection.dispose();
+  }, 30_000);
 });
 
 class TrackedTransport implements WireTransport {
@@ -92,6 +108,10 @@ class TrackedTransport implements WireTransport {
   post(message: WireMessage): void {
     if (this.closed) throw new Error('Tracked transport closed');
     this.sent.push(message);
+  }
+
+  receive(message: WireMessage): void {
+    for (const listener of this.messageListeners) listener(message);
   }
 
   onMessage(cb: (message: WireMessage) => void): Unsubscribe {

@@ -2,7 +2,7 @@ import { eq } from 'drizzle-orm';
 import type { ZodType } from 'zod';
 import type { AppDb } from '@core/services/app-db/node/db';
 import { appSettings } from '@core/services/app-db/node/schema';
-import { computeTrueOverrides, mergeDeep } from './utils';
+import { computeDelta, mergeDeep } from './utils';
 
 export class OverrideSettings<TConfig extends object> {
   private cache: Record<string, TConfig> | null = null;
@@ -11,10 +11,7 @@ export class OverrideSettings<TConfig extends object> {
     private readonly db: AppDb,
     private readonly storageKey: string,
     private readonly getExternalDefaults: () => Record<string, TConfig>,
-    private readonly itemSchema: ZodType<Partial<TConfig>>,
-    private readonly normalizeStoredOverrides: (
-      overrides: Record<string, Partial<TConfig>>
-    ) => Record<string, Partial<TConfig>> = (overrides) => overrides
+    private readonly itemSchema: ZodType<Partial<TConfig>>
   ) {}
 
   private async readRawOverrides(): Promise<Record<string, Partial<TConfig>>> {
@@ -25,9 +22,7 @@ export class OverrideSettings<TConfig extends object> {
       .execute();
     if (!row) return {};
     try {
-      return this.normalizeStoredOverrides(
-        JSON.parse(row.value) as Record<string, Partial<TConfig>>
-      );
+      return JSON.parse(row.value) as Record<string, Partial<TConfig>>;
     } catch {
       return {};
     }
@@ -44,6 +39,11 @@ export class OverrideSettings<TConfig extends object> {
         .onConflictDoUpdate({ target: appSettings.key, set: { value: serialized } })
         .execute();
     }
+    this.cache = null;
+  }
+
+  /** Call after the stored row was replaced without going through this class. */
+  clearCache(): void {
     this.cache = null;
   }
 
@@ -80,7 +80,7 @@ export class OverrideSettings<TConfig extends object> {
 
     const storedOverrides = await this.readRawOverrides();
     const itemOverrides = (storedOverrides[id] ?? {}) as Record<string, unknown>;
-    const trueOverrides = computeTrueOverrides(
+    const trueOverrides = computeDelta(
       itemOverrides,
       defaults as Record<string, unknown>
     ) as Partial<TConfig>;
@@ -93,7 +93,7 @@ export class OverrideSettings<TConfig extends object> {
     const externalDefaults = this.getExternalDefaults();
     const defaults = (externalDefaults[id] ?? {}) as Record<string, unknown>;
     const validated = this.itemSchema.parse(config) as Record<string, unknown>;
-    const delta = computeTrueOverrides(validated, defaults) as Partial<TConfig>;
+    const delta = computeDelta(validated, defaults) as Partial<TConfig>;
 
     const storedOverrides = await this.readRawOverrides();
     if (Object.keys(delta).length === 0) {
@@ -108,28 +108,5 @@ export class OverrideSettings<TConfig extends object> {
     const storedOverrides = await this.readRawOverrides();
     delete storedOverrides[id];
     await this.storeOverrides(storedOverrides);
-  }
-
-  async resetAll(): Promise<void> {
-    await this.db.delete(appSettings).where(eq(appSettings.key, this.storageKey)).execute();
-    this.cache = null;
-  }
-
-  async getRawOverrides(): Promise<Record<string, Record<string, unknown>>> {
-    const [row] = await this.db
-      .select()
-      .from(appSettings)
-      .where(eq(appSettings.key, this.storageKey))
-      .execute();
-    if (!row) return {};
-    try {
-      return JSON.parse(row.value) as Record<string, Record<string, unknown>>;
-    } catch {
-      return {};
-    }
-  }
-
-  invalidateCache(): void {
-    this.cache = null;
   }
 }

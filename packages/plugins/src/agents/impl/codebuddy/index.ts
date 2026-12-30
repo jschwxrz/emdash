@@ -80,7 +80,7 @@ export const provider = registerPluginBehavior(plugin, {
       return entry;
     },
     fromNative(name, raw) {
-      return { name, ...raw };
+      return { ...raw, name };
     },
   }),
 });

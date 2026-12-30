@@ -25,12 +25,8 @@ import { workspaceRecords } from './schema';
 import type { WorkspaceRegistryDb } from './store';
 
 type Row = typeof workspaceRecords.$inferSelect;
-type RecordRow = Omit<Row, 'personalConfig' | 'legacyDesktopSettingsMigrated'>;
+type RecordRow = Omit<Row, 'personalConfig' | 'legacyDesktopSettingsMigrated' | 'untrusted'>;
 
-/**
- * A durable workspace record: everything on the wire record except the in-memory
- * runtime overlay, which the runtime merges in when publishing.
- */
 /** The persisted row shape: no runtime overlay, no config-model projection. */
 export type DurableWorkspaceRecord = Omit<WorkspaceRecord, 'runtime' | 'config'>;
 
@@ -108,12 +104,17 @@ export class WorkspaceRecordStore {
         ...recordToRow(record),
         personalConfig: null,
         legacyDesktopSettingsMigrated: false,
+        untrusted: isUntrustedCreation(record),
       })
       .run();
     this.indexRecord(record.id, record.path);
   }
 
-  update(record: DurableWorkspaceRecord): void {
+  /**
+   * Ordinary updates leave the untrusted mark alone. `markUntrusted` sets it in the same
+   * statement, so a creation that carried it can be dropped without a gap.
+   */
+  update(record: DurableWorkspaceRecord, options?: { markUntrusted?: boolean }): void {
     const current = this.get(record.id);
     const conflicting = this.getByPath(record.path);
     if (
@@ -129,7 +130,7 @@ export class WorkspaceRecordStore {
     const { id, ...columns } = recordToRow(persisted);
     const result = this.handle.db
       .update(workspaceRecords)
-      .set(columns)
+      .set(options?.markUntrusted ? { ...columns, untrusted: true } : columns)
       .where(eq(workspaceRecords.id, id))
       .run();
     if (result.changes > 0) this.indexRecord(persisted.id, persisted.path);
@@ -193,6 +194,16 @@ export class WorkspaceRecordStore {
     if (prevBucket && prevBucket.size === 0) this.pathIndex.delete(previousKey);
   }
 
+  /** The durable mark only; rows older than the column carry it in their creation. */
+  isUntrusted(id: string): boolean {
+    const row = this.handle.db
+      .select({ untrusted: workspaceRecords.untrusted })
+      .from(workspaceRecords)
+      .where(eq(workspaceRecords.id, id))
+      .get();
+    return row?.untrusted === true;
+  }
+
   getPersonalConfig(repositoryId: string): PersonalProjectConfig {
     const row = this.handle.db
       .select({ personalConfig: workspaceRecords.personalConfig })
@@ -229,6 +240,14 @@ export class WorkspaceRecordStore {
       .where(eq(workspaceRecords.id, repositoryId))
       .run();
   }
+}
+
+/** Whether the creation of a record says that its checkout is untrusted. */
+export function isUntrustedCreation(record: Pick<DurableWorkspaceRecord, 'creation'>): boolean {
+  if (record.creation?.untrusted !== undefined) return record.creation.untrusted;
+  return /^refs\/(pull|merge-requests)\//.test(
+    record.creation?.gitSetup?.fetchBranch?.sourceRef ?? ''
+  );
 }
 
 function compareRecords(left: DurableWorkspaceRecord, right: DurableWorkspaceRecord): number {

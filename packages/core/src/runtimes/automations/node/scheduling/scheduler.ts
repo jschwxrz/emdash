@@ -6,12 +6,12 @@ import {
   type AutomationDeployment,
   type AutomationId,
 } from '../../api/deployment';
-import type { AutomationRun, AutomationRunId } from '../../api/run';
+import type { AutomationRun, AutomationRunError, AutomationRunId } from '../../api/run';
 import type { AutomationDeploymentStore } from '../persistence/deployment-store';
 import type { AutomationRunStore } from '../persistence/run-store';
 import type { AutomationRunExecutor } from '../runs/executor';
 import type { AutomationRunTransitions, OnRunChanged } from '../runs/transitions';
-import { nextRunTimes } from './cron';
+import { nextRunTimes, type AutomationRunTimes } from './cron';
 
 const DEFAULT_TICK_INTERVAL_MS = 60_000;
 const DEFAULT_MAX_CONCURRENT_RUNS = 4;
@@ -31,7 +31,6 @@ export type AutomationSchedulerOptions = {
   logger?: Logger;
   tickIntervalMs?: number;
   maxConcurrentRuns?: number;
-  maxDuePerTick?: number;
   onRunChanged?: OnRunChanged;
   createRunIdentity?: (deployment: AutomationDeployment) => AutomationRunIdentity;
 };
@@ -51,11 +50,12 @@ export class AutomationScheduler {
   private readonly logger: Logger;
   private readonly tickIntervalMs: number;
   private readonly maxConcurrentRuns: number;
-  private readonly maxDuePerTick: number;
   private readonly onRunChanged: OnRunChanged | undefined;
   private readonly createRunIdentity: (deployment: AutomationDeployment) => AutomationRunIdentity;
 
   private readonly workers = new Map<AutomationRunId, ActiveWorker>();
+  /** Deployments (by id and revision) already logged as having an unusable schedule. */
+  private readonly reportedSchedules = new Set<string>();
 
   private timer: TimerHandle | undefined;
   private started = false;
@@ -67,18 +67,8 @@ export class AutomationScheduler {
     this.execute = options.execute;
     this.clock = options.clock ?? systemClock;
     this.logger = options.logger ?? noopLogger;
-    this.tickIntervalMs = positiveInteger(
-      options.tickIntervalMs ?? DEFAULT_TICK_INTERVAL_MS,
-      'Automation scheduler tick interval'
-    );
-    this.maxConcurrentRuns = positiveInteger(
-      options.maxConcurrentRuns ?? DEFAULT_MAX_CONCURRENT_RUNS,
-      'Automation scheduler concurrency'
-    );
-    this.maxDuePerTick = positiveInteger(
-      options.maxDuePerTick ?? DEFAULT_MAX_DUE_PER_TICK,
-      'Automation scheduler due-run limit'
-    );
+    this.tickIntervalMs = options.tickIntervalMs ?? DEFAULT_TICK_INTERVAL_MS;
+    this.maxConcurrentRuns = options.maxConcurrentRuns ?? DEFAULT_MAX_CONCURRENT_RUNS;
     this.onRunChanged = options.onRunChanged;
     this.createRunIdentity = options.createRunIdentity ?? defaultRunIdentity;
   }
@@ -146,6 +136,13 @@ export class AutomationScheduler {
     return cancelled;
   }
 
+  /** Aborts the automation's workers, including one whose stored run can no longer be read. */
+  abortAutomation(automationId: AutomationId): void {
+    for (const worker of this.workers.values()) {
+      if (worker.automationId === automationId) worker.abortController.abort();
+    }
+  }
+
   async idle(): Promise<void> {
     while (this.workers.size > 0) {
       await Promise.allSettled([...this.workers.values()].map((worker) => worker.done));
@@ -153,7 +150,7 @@ export class AutomationScheduler {
   }
 
   private recoverInterruptedRuns(): void {
-    const stuckRuns = this.runStore.listRunsInStatuses([
+    const stuckRuns = this.runStore.listRunsEndingDamaged([
       'provisioning_workspace',
       'starting_session',
     ]);
@@ -182,10 +179,10 @@ export class AutomationScheduler {
   }
 
   private reconcilePendingRuns(now: number): void {
-    for (const run of this.runStore.listRunsInStatuses(['scheduled', 'queued'])) {
+    for (const run of this.runStore.listRunsEndingDamaged(['scheduled', 'queued'])) {
       const deployment = this.deploymentStore.getDeployment(run.automationId);
       if (!deployment) {
-        this.transitions.markSkipped(run.id, { step: 'queue', code: 'automation_deleted' }, now);
+        this.skipWithoutDeployment(run, now);
         continue;
       }
       if (!deployment.enabled) {
@@ -203,8 +200,19 @@ export class AutomationScheduler {
     }
   }
 
+  private skipWithoutDeployment(run: AutomationRun, now: number): void {
+    const error: AutomationRunError = this.deploymentStore.hasDeployment(run.automationId)
+      ? {
+          step: 'queue',
+          code: 'deployment_unreadable',
+          message: 'The automation settings are damaged. Save the automation again to repair them.',
+        }
+      : { step: 'queue', code: 'automation_deleted' };
+    this.transitions.markSkipped(run.id, error, now);
+  }
+
   private queueDueRuns(now: number): void {
-    for (const due of this.runStore.listDueScheduledRuns(now, this.maxDuePerTick)) {
+    for (const due of this.runStore.listDueScheduledRuns(now, DEFAULT_MAX_DUE_PER_TICK)) {
       this.transitions.markQueued(due.id);
     }
   }
@@ -219,7 +227,14 @@ export class AutomationScheduler {
     const existing = this.runStore.getScheduledRun(deployment.automationId);
     if (existing) return existing;
 
-    const times = nextRunTimes(deployment.schedule, now);
+    const latestCronScheduledAt = this.runStore.getLatestCronScheduledAt(
+      deployment.automationId,
+      deployment.schedule
+    );
+    const times = this.runTimesFor(
+      deployment,
+      Math.max(now, latestCronScheduledAt ?? Number.NEGATIVE_INFINITY)
+    );
     if (!times) return null;
     return this.insertRun(deployment, {
       status: 'scheduled',
@@ -227,6 +242,23 @@ export class AutomationScheduler {
       scheduledAt: times.scheduledAt,
       deadlineAt: times.deadlineAt,
     });
+  }
+
+  /** A stored schedule that cron rejects leaves only its own automation unscheduled. */
+  private runTimesFor(deployment: AutomationDeployment, from: number): AutomationRunTimes | null {
+    try {
+      return nextRunTimes(deployment.schedule, from);
+    } catch (error: unknown) {
+      const key = `${deployment.automationId}@${deployment.revision}`;
+      if (!this.reportedSchedules.has(key)) {
+        this.reportedSchedules.add(key);
+        this.logger.error('Automation schedule cannot be evaluated', {
+          automationId: deployment.automationId,
+          error: errorMessage(error),
+        });
+      }
+      return null;
+    }
   }
 
   private insertRun(
@@ -272,7 +304,7 @@ export class AutomationScheduler {
 
         const deployment = this.deploymentStore.getDeployment(run.automationId);
         if (!deployment) {
-          this.transitions.markSkipped(run.id, { step: 'queue', code: 'automation_deleted' }, now);
+          this.skipWithoutDeployment(run, now);
           madeProgress = true;
           continue;
         }
@@ -320,11 +352,19 @@ export class AutomationScheduler {
           runId: run.id,
           error: errorMessage(error),
         });
-        this.transitions.markFailed(
-          run.id,
-          { step: 'run', code: 'unknown', message: errorMessage(error) },
-          this.clock.now()
-        );
+        try {
+          this.transitions.markFailed(
+            run.id,
+            { step: 'run', code: 'unknown', message: errorMessage(error) },
+            this.clock.now()
+          );
+        } catch (transitionError: unknown) {
+          this.logger.error('Automation run failure transition failed', {
+            automationId: run.automationId,
+            runId: run.id,
+            error: errorMessage(transitionError),
+          });
+        }
       })
       .finally(() => {
         this.workers.delete(run.id);
@@ -336,6 +376,13 @@ export class AutomationScheduler {
             error: errorMessage(error),
           });
         }
+      })
+      .catch((error: unknown) => {
+        this.logger.error('Automation worker promise failed', {
+          automationId: run.automationId,
+          runId: run.id,
+          error: errorMessage(error),
+        });
       });
 
     this.workers.set(run.id, {
@@ -344,13 +391,6 @@ export class AutomationScheduler {
       done,
     });
   }
-}
-
-function positiveInteger(value: number, label: string): number {
-  if (!Number.isSafeInteger(value) || value <= 0) {
-    throw new RangeError(`${label} must be a positive safe integer: ${value}`);
-  }
-  return value;
 }
 
 function defaultRunIdentity(): AutomationRunIdentity {

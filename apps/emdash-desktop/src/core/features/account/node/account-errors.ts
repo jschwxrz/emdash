@@ -1,16 +1,9 @@
-import type { SerializedError } from '@emdash/shared';
-
-export type AccountInitializeError = AccountSessionPersistenceError;
-
-export type AccountSessionReadError = AccountSessionPersistenceError;
-
-export type AccountSessionValidationError = AccountSessionPersistenceError | AccountAuthServerError;
+import { toSerializedError, type SerializedError } from '@emdash/shared';
 
 export type AccountSignInError =
   | AccountInvalidAuthResponseError
   | AccountOAuthError
   | AccountSessionPersistenceError
-  | AccountProviderTokenPersistenceError
   | AccountUnsupportedProviderError;
 
 export type AccountLinkProviderError =
@@ -22,8 +15,6 @@ export type AccountLinkProviderError =
   | AccountSessionExpiredError
   | AccountSessionPersistenceError
   | AccountUnsupportedProviderError;
-
-export type AccountSignOutError = AccountSessionPersistenceError;
 
 export type AccountLinkStartError =
   | AccountAuthServerError
@@ -38,6 +29,13 @@ export type AccountProviderTokenReadError =
 
 export type AccountRenewProviderTokenError =
   | AccountProviderTokenReadError
+  | AccountNotSignedInError
+  | AccountSessionPersistenceError;
+
+export type AccountFeedbackSendError = AccountFeedbackFailedError | AccountSessionExpiredError;
+
+export type AccountSubmitFeedbackError =
+  | AccountFeedbackSendError
   | AccountNotSignedInError
   | AccountSessionPersistenceError;
 
@@ -76,6 +74,15 @@ export type AccountAuthServerError = {
   cause?: SerializedError;
 };
 
+export type AccountFeedbackFailedError = {
+  type: 'feedback_failed';
+  status?: number;
+  /** The auth server's error code, or why no usable response arrived. */
+  reason?: string;
+  /** Shown to the user. */
+  message: string;
+};
+
 export type AccountInvalidAuthResponseError = {
   type: 'invalid_auth_response';
   message: string;
@@ -99,4 +106,15 @@ export const SESSION_EXPIRED_MESSAGE = 'Your Emdash session expired. Sign in aga
 
 export function unknownErrorMessage(error: unknown, fallback: string): string {
   return error instanceof Error ? error.message : fallback;
+}
+
+export function toSessionPersistenceError(
+  error: unknown,
+  fallback: string
+): AccountSessionPersistenceError {
+  return {
+    type: 'session_persistence_failed',
+    message: unknownErrorMessage(error, fallback),
+    cause: toSerializedError(error),
+  };
 }

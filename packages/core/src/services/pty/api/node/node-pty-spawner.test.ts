@@ -88,7 +88,7 @@ describe('NodePtySpawner', () => {
 
     expect(spawnMock).toHaveBeenLastCalledWith(
       'C:\\Windows\\System32\\cmd.exe',
-      '/d /s /c ""C:\\Program Files\\npm\\pi.cmd" "hello world" "embedded^"quote""',
+      '/e:ON /v:OFF /d /c ""C:\\Program Files\\npm\\pi.cmd" "hello world" "embedded""quote""',
       expect.objectContaining({ cwd: process.cwd() })
     );
   });
@@ -149,6 +149,17 @@ describe('NodePtySpawner', () => {
     expect(taskkill).toHaveBeenCalledWith(['/PID', '4321', '/T']);
     expect(taskkill).toHaveBeenCalledBefore(proc.kill);
     expect(stderr).not.toHaveBeenCalled();
+  });
+
+  it('closes the console of programs that refuse taskkill before forcing them', async () => {
+    const { spawned, proc, taskkill } = await spawnWindows(4321);
+    taskkill.mockRejectedValueOnce(new Error('could not be terminated'));
+    proc.kill.mockImplementation(() => proc.emit('exit', 0));
+
+    spawned.kill();
+
+    await vi.waitFor(() => expect(proc.kill).toHaveBeenCalledOnce());
+    expect(taskkill).toHaveBeenCalledExactlyOnceWith(['/PID', '4321', '/T']);
   });
 
   it('guards the installed node-pty contracts for a late Windows worker and early close', () => {

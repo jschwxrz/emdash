@@ -1,16 +1,13 @@
 import type { CatalogSkill } from '@emdash/core/primitives/skills/api';
 import { CardGridSection } from '@emdash/ui/react/components';
 import { Loader2 } from 'lucide-react';
-import React, { useCallback } from 'react';
+import React from 'react';
 import { SkillCard } from '@core/features/skills/browser/components/SkillCard';
 import type { UseSkillsResult } from '@core/features/skills/browser/components/useSkills';
 import { useOpenModal } from '@core/manifests/browser/modal-api';
 
-export function uninstallConfirmationDescription(
-  displayName: string,
-  skill: CatalogSkill | undefined
-): string {
-  const linked = skill?.agentLinks?.linked;
+export function uninstallConfirmationDescription(displayName: string, skill: CatalogSkill): string {
+  const linked = skill.agentLinks?.linked;
   const links = linked?.length
     ? ` and remove Emdash-created links in ${linked.join(' and ')}`
     : ' and remove any links Emdash created for it';
@@ -26,37 +23,39 @@ export const SkillsList: React.FC<SkillsListProps> = ({ skills, onOpenTerminal }
   const openConfirm = useOpenModal('confirmActionModal');
   const openSkillDetail = useOpenModal('skillDetailModal');
 
-  const handleUninstallRequest = useCallback(
-    async (skillId: string): Promise<boolean> => {
-      const skill = skills.catalog?.skills.find((candidate) => candidate.id === skillId);
-      const displayName = skill?.displayName ?? skillId;
-      const outcome = await openConfirm({
-        title: 'Uninstall skill?',
-        description: uninstallConfirmationDescription(displayName, skill),
-        confirmLabel: 'Uninstall',
-      });
-      if (!outcome.success) return false;
-      return skills.uninstall(skillId);
-    },
-    [openConfirm, skills]
-  );
+  const handleUninstallRequest = async (skill: CatalogSkill): Promise<boolean> => {
+    const outcome = await openConfirm({
+      title: 'Uninstall skill?',
+      description: uninstallConfirmationDescription(skill.displayName, skill),
+      confirmLabel: 'Uninstall',
+    });
+    if (!outcome.success) return false;
+    return skills.uninstall(skill);
+  };
 
-  const handleOpenDetail = useCallback(
-    (skill: UseSkillsResult['filteredSkills'][number]) => {
-      void openSkillDetail({
-        skill,
-        onInstall: skills.install,
-        onUninstall: handleUninstallRequest,
-        onOpenTerminal,
-      });
-    },
-    [handleUninstallRequest, onOpenTerminal, openSkillDetail, skills.install]
+  const handleOpenDetail = (skill: CatalogSkill) => {
+    void openSkillDetail({
+      skill,
+      onInstall: skills.install,
+      onUninstall: handleUninstallRequest,
+      onOpenTerminal,
+    });
+  };
+
+  const renderCard = (skill: CatalogSkill) => (
+    <SkillCard
+      key={skill.installId ?? skill.id}
+      skill={skill}
+      onInstall={skills.install}
+      onUninstall={handleUninstallRequest}
+      onClick={() => handleOpenDetail(skill)}
+    />
   );
 
   if (skills.isLoading) {
     return (
       <div className="flex min-h-64 items-center justify-center text-foreground">
-        <Loader2 className="text-muted-foreground h-6 w-6 animate-spin" />
+        <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
       </div>
     );
   }
@@ -66,46 +65,19 @@ export const SkillsList: React.FC<SkillsListProps> = ({ skills, onOpenTerminal }
       <div className="flex flex-col gap-8 pt-3 pb-8">
         {skills.installedSkills.length > 0 && (
           <CardGridSection title="Installed">
-            {skills.installedSkills.map((skill) => (
-              <SkillCard
-                key={skill.id}
-                skill={skill}
-                isInstalled={true}
-                onInstall={skills.install}
-                onUninstall={handleUninstallRequest}
-                onClick={() => handleOpenDetail(skill)}
-              />
-            ))}
+            {skills.installedSkills.map(renderCard)}
           </CardGridSection>
         )}
         {skills.recommendedSkills.length > 0 && (
           <CardGridSection title="Recommended">
-            {skills.recommendedSkills.map((skill) => (
-              <SkillCard
-                key={skill.id}
-                skill={skill}
-                isInstalled={false}
-                onInstall={skills.install}
-                onUninstall={handleUninstallRequest}
-                onClick={() => handleOpenDetail(skill)}
-              />
-            ))}
+            {skills.recommendedSkills.map(renderCard)}
           </CardGridSection>
         )}
         {(skills.isSearchingSkillSh || skills.skillShSearchSkills.length > 0) && (
           <CardGridSection
             title={skills.isSearchingSkillSh ? 'Searching Skills.sh...' : 'Skills.sh'}
           >
-            {skills.skillShSearchSkills.map((skill) => (
-              <SkillCard
-                key={skill.id}
-                skill={skill}
-                isInstalled={false}
-                onInstall={skills.install}
-                onUninstall={handleUninstallRequest}
-                onClick={() => handleOpenDetail(skill)}
-              />
-            ))}
+            {skills.skillShSearchSkills.map(renderCard)}
           </CardGridSection>
         )}
       </div>

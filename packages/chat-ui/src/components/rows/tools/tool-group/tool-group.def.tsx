@@ -36,7 +36,6 @@ import {
 } from '@components/rows/tools/subagent/subagent.def';
 import { toolUnitDef } from '@components/rows/tools/tool/tool.def';
 import type { MeasureCtx, RenderCtx } from '@core/define';
-import { withWidth } from '@core/layout/box';
 import type { UnitDef } from '@core/units';
 import { defineUnit } from '@core/units';
 import type { ItemNode } from '@state/flatten';
@@ -142,7 +141,7 @@ function groupLayout(
   if (!ctx.expanded(node.item.id)) return { totalH: chromeH, bodyH: 0, childCtx: ctx };
 
   const contentCtx = isSubagentItem(node.item)
-    ? withWidth(ctx, ctx.width - SUBAGENT_CHILDREN_INSET)
+    ? { ...ctx, width: Math.max(0, ctx.width - SUBAGENT_CHILDREN_INSET) }
     : ctx;
   let childCtx = contentCtx;
   let clippedListH = 0;
@@ -150,9 +149,9 @@ function groupLayout(
     const collapsed = () => false;
     const listCtx = { ...contentCtx, expanded: collapsed, isCollapsed: collapsed };
     if (childrenHeight(node, listCtx, vars, estimate) > ACTIVITY_LIST_MAX_HEIGHT) {
-      childCtx = withWidth(contentCtx, contentCtx.width - ACTIVITY_SCROLLBAR_WIDTH);
+      childCtx = { ...contentCtx, width: Math.max(0, contentCtx.width - ACTIVITY_SCROLLBAR_WIDTH) };
       clippedListH =
-        childrenHeight(node, withWidth(listCtx, childCtx.width), vars, estimate) -
+        childrenHeight(node, { ...listCtx, width: childCtx.width }, vars, estimate) -
         ACTIVITY_LIST_MAX_HEIGHT;
     }
   }

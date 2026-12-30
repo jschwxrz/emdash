@@ -1,7 +1,12 @@
 import { hostRef } from '@emdash/core/primitives/host/api';
 import { activationMcpContract } from '@emdash/core/primitives/mcp/api';
-import { acpModeKey, type ProviderConfigOption } from '@emdash/core/runtimes/acp/api/client';
+import {
+  AcpSelectionError,
+  acpModeKey,
+  type ProviderConfigOption,
+} from '@emdash/core/runtimes/acp/api/client';
 import { createScope } from '@emdash/shared/concurrency';
+import { deferred } from '@emdash/shared/testing';
 import { remote, snapshot, whenReady } from '@emdash/wire/state';
 import { createTestWire } from '@emdash/wire/testing';
 import { openFixture } from '@tooling/utils/db';
@@ -19,13 +24,7 @@ import { bindToolBackend } from './mcp/backend';
 import { EmdashMcpServer } from './mcp/http-server';
 import { executeAction, mutations } from './mcp/tools/actions';
 import { orchestrationSupport } from './permissions';
-import {
-  SelectionError,
-  defaultLimits,
-  type Completion,
-  type CoordinatorSessions,
-  type Snapshot,
-} from './policy';
+import { defaultLimits, type Completion, type CoordinatorSessions, type Snapshot } from './policy';
 import { destinations } from './task-scope';
 import { createOrchestrationController } from './wire-controller';
 
@@ -115,7 +114,14 @@ describe('conversation orchestration', () => {
         states.set(id, { ...idle(), mode: options.mode ?? '' });
       },
       configure: vi.fn(async (_id, _selection, guard) => guard()),
-      start: async (_, guard) => guard(),
+      start: async (_, guard) => {
+        await guard();
+        return { sessionId: 'original' };
+      },
+      subscribe: async () => {},
+      commitLaunch: async () => {
+        throw new Error('Unexpected release on a legacy host');
+      },
       snapshot: async (id) => states.get(id) ?? null,
       completion: async (_id, _gen, promptId) => completed.get(promptId) ?? null,
       send: async (conversationId, promptId, text, _expected, guard) => {
@@ -186,6 +192,15 @@ describe('conversation orchestration', () => {
               "INSERT INTO tasks(id,project_id,name,status,workspace_id) VALUES (?,'remote','New task','running',?)"
             )
             .run(params.id, 'ws-' + params.id);
+          const initial = params.taskConfig.initialConversation;
+          if (initial)
+            await sessions.create({
+              id: initial.id,
+              provider: initial.provider,
+              projectId: params.projectId,
+              taskId: params.id,
+              options: initial.options as Record<string, string>,
+            });
           return { success: true };
         }
       );
@@ -441,29 +456,282 @@ describe('conversation orchestration', () => {
   it('reserves worktree capacity and enforces the ceiling before creating a task', async () => {
     restart({ ...defaultLimits, launches: 1, concurrent: 1 });
     human();
+    const prepare = vi.fn(async (initial: Parameters<CoordinatorSessions['create']>[0]) => {
+      await expect(coordinator.reserveTask(caller, 'second')).rejects.toThrow('budget');
+      await sessions.create(initial);
+    });
     await expect(
-      coordinator.reserveTask(caller, 'bad', 'bad', { provider: 'codex', mode: 'full-access' })
+      coordinator.request(
+        caller,
+        { ...input, taskId: 'task', mode: 'full-access' },
+        undefined,
+        prepare
+      )
     ).rejects.toThrow();
-    const release = await coordinator.reserveTask(caller, 'task', input.clientRequestId, input);
-    await expect(coordinator.reserveTask(caller, 'second', 'other')).rejects.toThrow('budget');
-    await expect(coordinator.request(caller, { ...input, taskId: 'task' })).resolves.toMatchObject({
+    expect(prepare).not.toHaveBeenCalled();
+    await expect(
+      coordinator.request(caller, { ...input, taskId: 'task' }, undefined, prepare)
+    ).resolves.toMatchObject({
       status: 'running',
     });
-    release();
-    await expect(coordinator.reserveTask(caller, 'third', 'third')).rejects.toThrow('budget');
+    expect(prepare).toHaveBeenCalledOnce();
+    await expect(coordinator.reserveTask(caller, 'third')).rejects.toThrow('budget');
+  });
+
+  it('exposes an assignment before provider startup, then commits the same prompt once', async () => {
+    const starting = deferred<void>();
+    const ready = deferred<void>();
+    sessions.start = async (_id, guard, launch) => {
+      await guard();
+      starting.resolve();
+      await ready.promise;
+      return {
+        sessionId: 'original',
+        prepared: {
+          promptId: launch.promptId,
+          generation: 'gen',
+          mode: 'read-only',
+          entries: { model: 'chosen' },
+        },
+      };
+    };
+    sessions.commitLaunch = vi.fn(async (id, receipt, expected, claim) => {
+      await claim();
+      expect(expected).toMatchObject({
+        generation: 'gen',
+        model: 'chosen',
+        effort: 'low',
+        fastMode: false,
+      });
+      states.set(id, { ...idle(), active: active(receipt.promptId) });
+    });
+    const request = {
+      ...input,
+      title: 'Check build',
+      model: 'chosen',
+      effort: 'low',
+      fastMode: false,
+    };
+    const run = coordinator.request(caller, request);
+    await starting.promise;
+    const [watch] = watches();
+    expect(watch.pendingLaunch).toMatchObject({
+      text: input.text,
+      model: 'chosen',
+      fastMode: false,
+    });
+    expect(conversationActivity(fixture.db, watch.targetId).messages).toMatchObject([
+      {
+        promptId: watch.promptId,
+        conversationId: 'parent',
+        launch: { text: input.text, effort: 'low', fastMode: false },
+      },
+    ]);
+    const join = coordinator.waitForLaunch(watch.targetId);
+    expect(join).toBeDefined();
+    expect((await coordinator.request(caller, request)).status).toBe('provisioning');
+    ready.resolve();
+    expect(await join).toBe('original');
+    expect((await run).status).toBe('running');
+    expect(sessions.commitLaunch).toHaveBeenCalledOnce();
+    expect(sent).toHaveLength(0);
+    expect(watches()[0].pendingLaunch).toBeNull();
+    expect(conversationActivity(fixture.db, watch.targetId).messages[0].launch).toBeUndefined();
+  });
+
+  it.each(['worktree', 'provider'] as const)(
+    'stops during %s preparation without sending a late prompt',
+    async (phase) => {
+      const started = deferred<AbortSignal>();
+      const resume = deferred<void>();
+      const prepare = async (_initial: unknown, signal: AbortSignal) => {
+        started.resolve(signal);
+        await resume.promise;
+      };
+      sessions.start = async (id, _guard, _launch, signal) => {
+        await prepare(id, signal);
+        return { sessionId: 'original' };
+      };
+      const run = coordinator.request(
+        caller,
+        { ...input, title: 'Assignment', taskId: 'task' },
+        undefined,
+        phase === 'worktree' ? prepare : undefined
+      );
+      const signal = await started.promise;
+      const [row] = conversationActivity(fixture.db, 'parent').rows;
+      expect(row.status).toBe('provisioning');
+      if (phase === 'worktree')
+        expect(row).toMatchObject({ preparing: true, title: 'Assignment', available: false });
+      expect(await coordinator.stopFromChat('other', row.operationId)).toBe(false);
+      expect(await coordinator.stopFromChat('parent', row.operationId)).toBe(true);
+      expect(signal.aborted).toBe(true);
+      resume.resolve();
+      expect((await run).status).toBe('cancelled');
+      expect(watches()[0].pendingLaunch).toBeNull();
+      expect(cancel).not.toHaveBeenCalled();
+      expect(sent).toHaveLength(0);
+    }
+  );
+
+  it('can cancel the exact MCP operation before its worktree and conversation exist', async () => {
+    const scope = createScope();
+    const started = deferred<void>();
+    const resume = deferred<void>();
+    const run = coordinator.request(
+      caller,
+      { ...input, taskId: 'future-task' },
+      undefined,
+      async () => {
+        started.resolve();
+        await resume.promise;
+      }
+    );
+    try {
+      await started.promise;
+      const [row] = conversationActivity(fixture.db, 'parent').rows;
+      bindToolBackend(scope, fixture.db, { coordinator } as never);
+      const stop = (conversationId: string) =>
+        executeAction(
+          {
+            caller: conversationScope(fixture.db, 'parent', 'acp')!,
+            db: fixture.db,
+            check: () => {},
+            signal: scope.signal,
+          },
+          {
+            name: 'cancel_conversation',
+            args: { clientRequestId: 'stop', conversationId, operationId: row.operationId },
+          }
+        );
+      await expect(stop('other')).rejects.toThrow('Choose another available ACP conversation');
+      await expect(stop(row.conversationId)).resolves.toMatchObject({ cancelled: true });
+      await expect(stop(row.conversationId)).resolves.toMatchObject({ cancelled: true });
+    } finally {
+      resume.resolve();
+      await scope.dispose();
+    }
+    expect((await run).status).toBe('cancelled');
+    expect(sent).toHaveLength(0);
+  });
+
+  it('handles Stop after the release claim by cancelling only the accepted assignment', async () => {
+    const claimed = deferred<void>();
+    const deliver = deferred<void>();
+    sessions.start = async (_id, guard, launch) => {
+      await guard();
+      return {
+        sessionId: 'original',
+        prepared: { promptId: launch.promptId, generation: 'gen', mode: 'read-only', entries: {} },
+      };
+    };
+    sessions.commitLaunch = async (id, receipt, _expected, claim) => {
+      await claim();
+      claimed.resolve();
+      await deliver.promise;
+      states.set(id, { ...idle(), active: active(receipt.promptId) });
+    };
+    const run = coordinator.request(caller, input);
+    await claimed.promise;
+    const [watch] = watches();
+    expect(await coordinator.stopFromChat('parent', watch.id)).toBe(true);
+    expect(cancel).not.toHaveBeenCalled();
+    deliver.resolve();
+    await run;
+    expect(cancel).toHaveBeenCalledExactlyOnceWith(watch.targetId, 'turn', 'gen');
+  });
+
+  it.each(['rejected', 'disconnected'] as const)(
+    'only offers an unsent prompt for review when a release is known to have failed (%s)',
+    async (outcome) => {
+      sessions.start = async (_id, guard, launch) => {
+        await guard();
+        return {
+          sessionId: 'original',
+          prepared: {
+            promptId: launch.promptId,
+            generation: 'gen',
+            mode: 'read-only',
+            entries: {},
+          },
+        };
+      };
+      sessions.commitLaunch = vi.fn(async (_id, _prepared, _expected, claim) => {
+        await claim();
+        if (outcome === 'rejected') throw new AcpSelectionError('Selection changed');
+        throw new Error('Connection lost');
+      });
+      await expect(coordinator.request(caller, input)).rejects.toThrow();
+      restart();
+      await coordinator.reconcile();
+      const [watch] = watches();
+      const { launch } = conversationActivity(fixture.db, watch.targetId).messages[0];
+      if (outcome === 'rejected') {
+        expect(watch.status).toBe('failed');
+        expect(launch).toMatchObject({ text: input.text, error: 'Selection changed' });
+      } else {
+        expect(watch.status).toBe('unknown');
+        expect(launch).toBeUndefined();
+      }
+      expect(sessions.commitLaunch).toHaveBeenCalledOnce();
+      expect(sent).toHaveLength(0);
+    }
+  );
+
+  it('delivers on runtime changes and unsubscribes when the parent receives the result', async () => {
+    const listeners = new Map<string, () => void>();
+    sessions.subscribe = async (id, changed, signal) => {
+      listeners.set(id, changed);
+      signal.addEventListener('abort', () => listeners.delete(id));
+    };
+    const op = await coordinator.request(caller, input);
+    expect(listeners.size).toBe(2);
+    complete(op);
+    listeners.get(op.conversationId)!();
+    await vi.waitFor(() => expect(watches()[0].status).toBe('completed'));
+    expect(deliveries()).toHaveLength(0);
+    states.set('parent', idle());
+    listeners.get('parent')!();
+    await vi.waitFor(() => expect(deliveries()[0]?.status).toBe('accepted'));
+    expect(listeners.size).toBe(0);
+    expect(sent).toHaveLength(2);
   });
 
   it('fails unsupported selections without submitting a prompt or replaying the launch', async () => {
     sessions.configure = vi.fn(async () => {
-      throw new SelectionError('Unsupported effort');
+      throw new AcpSelectionError('Unsupported effort');
     });
     const request = { ...input, model: 'new', effort: 'low' };
     await expect(coordinator.request(caller, request)).rejects.toThrow('Unsupported effort');
     expect(watches()[0].status).toBe('failed');
+    const target = watches()[0].targetId;
+    expect(conversationActivity(fixture.db, target).messages[0].launch).toMatchObject({
+      text: input.text,
+      error: 'Unsupported effort',
+    });
+    coordinator.humanInput(target, 'edited');
+    expect(conversationActivity(fixture.db, target).messages[0].launch).toBeUndefined();
     await expect(coordinator.request(caller, request)).resolves.toMatchObject({ status: 'failed' });
     await expect(coordinator.request(caller, { ...request, effort: 'high' })).rejects.toThrow();
     await expect(coordinator.request(caller, { ...request, fastMode: false })).rejects.toThrow();
     expect(sessions.configure).toHaveBeenCalledTimes(1);
+    expect(sent).toHaveLength(0);
+  });
+
+  it('recovers interrupted launches as unsent and never replays their assignment', async () => {
+    sessions.start = async () => {
+      throw new Error('offline');
+    };
+    await expect(coordinator.request(caller, input)).rejects.toThrow('offline');
+    fixture.sqlite.exec("UPDATE orchestration_watches SET status='provisioning',finished_at=NULL");
+    restart();
+    await coordinator.reconcile();
+    const [watch] = watches();
+    expect(watch.status).toBe('failed');
+    expect(conversationActivity(fixture.db, watch.targetId).messages[0].launch).toMatchObject({
+      text: input.text,
+      error: 'Startup was interrupted. No prompt was sent.',
+    });
     expect(sent).toHaveLength(0);
   });
 
@@ -488,6 +756,7 @@ describe('conversation orchestration', () => {
     let valid = true;
     sessions.start = async () => {
       valid = false;
+      return { sessionId: 'original' };
     };
     await expect(
       coordinator.request(caller, input, () => {
@@ -569,6 +838,15 @@ describe('conversation orchestration', () => {
             "INSERT INTO tasks(id,project_id,name,status,workspace_id,parent_task_id) VALUES (?, 'project',?,'running',?,?)"
           )
           .run(params.id, params.taskConfig.name, ws, opts?.parentTaskId ?? null);
+        const initial = params.taskConfig.initialConversation;
+        if (initial)
+          await sessions.create({
+            id: initial.id,
+            provider: initial.provider,
+            projectId: params.projectId,
+            taskId: params.id,
+            options: {},
+          });
         return { success: true };
       }
     );
@@ -878,6 +1156,7 @@ describe('conversation orchestration', () => {
       sessions.start = async (id, guard) => {
         await guard();
         states.set(id, { ...idle(), mode: live && hermesMode(live) });
+        return { sessionId: 'original' };
       };
       const op = await coordinator.request(caller, { ...input, provider: 'hermes', mode: request });
       expect(op.status).toBe('running');
@@ -1007,6 +1286,7 @@ describe('conversation orchestration', () => {
   it('rechecks authority after provisioning and retains the original intent on restart', async () => {
     sessions.start = async () => {
       coordinator.humanInput('parent', 'new');
+      return { sessionId: 'original' };
     };
     await expect(coordinator.request(caller, input)).rejects.toThrow();
     expect(sent).toHaveLength(0);
@@ -1248,7 +1528,8 @@ describe('conversation orchestration', () => {
     'supersedes %s target on takeover and ignores late signals',
     async (status) => {
       if (status === 'queued') {
-        sessions.send = async (id, promptId) => {
+        sessions.send = async (id, promptId, _text, _expected, claim) => {
+          await claim();
           states.set(id, { ...idle(), queued: [promptId, 'user'] });
         };
       }
@@ -1390,7 +1671,8 @@ describe('conversation orchestration', () => {
   });
 
   it('cancels the exact queued prompt without interrupting the foreground', async () => {
-    sessions.send = async (id, promptId) => {
+    sessions.send = async (id, promptId, _text, _expected, claim) => {
+      await claim();
       states.set(id, { ...idle(), queued: ['other', promptId] });
     };
     const op = await coordinator.request(caller, input);

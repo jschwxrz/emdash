@@ -9,6 +9,7 @@ import {
 } from '@emdash/shared/concurrency';
 import { isOneOf, trimEndWhile } from '@emdash/shared/util';
 import type { LiveLogSource } from '@emdash/wire/live';
+import { currentAgentEnvPlatform, mergeAgentEnvLayers } from '#primitives/agent-env/api';
 import type { AgentConfigAuthError, AuthStatusModelState } from '#runtimes/agent-config/api';
 import {
   agentEnvFingerprint,
@@ -19,6 +20,7 @@ import {
 import {
   PtyRegistry,
   resolveLocalPtySpawn,
+  withUtf8Locale,
   type PtyExitInfo,
   type PtySession,
 } from '#services/pty/api';
@@ -52,10 +54,7 @@ type LoginKey = {
 type StatusKey = { providerId: string; epoch: number; fingerprint: string };
 
 type LoginSession = {
-  providerId: string;
-  generation: string;
   pty: PtySession;
-  seenUrls: Set<string>;
 };
 
 type LoginLease = {
@@ -150,14 +149,6 @@ export class AgentAuthManager {
     this.publishedEnvs.delete(providerId);
     this.publishStatus(providerId, { kind: 'unknown' });
     this.pruneStatusEntries(providerId);
-  }
-
-  markUnauthenticated(providerId: string, message?: string): AgentAuthStatus {
-    const status: AgentAuthStatus = { kind: 'unauthenticated', message };
-    this.nextStatusGeneration(providerId);
-    this.statusCache.set(this.statusEntry(providerId, 'none').key, status);
-    this.publishStatus(providerId, status);
-    return status;
   }
 
   async refreshAuthStatus(
@@ -263,14 +254,20 @@ export class AgentAuthManager {
       },
     }));
 
+    const platform = this.deps.platform ?? process.platform;
     const spawn = resolveLocalPtySpawn({
       intent: {
         kind: 'run-command',
         cwd: this.deps.agentHost.homeDir,
         command: { kind: 'argv', command, args },
       },
-      platform: this.deps.platform ?? process.platform,
-      env,
+      platform,
+      // `env` includes `key.env`, but the locale fallback may replace an explicit locale in it.
+      env: mergeAgentEnvLayers(
+        currentAgentEnvPlatform(platform),
+        withUtf8Locale(env, platform),
+        key.env ?? {}
+      ),
     });
 
     const pty = await this.ptys.create(
@@ -293,7 +290,7 @@ export class AgentAuthManager {
     scope.add(() => {
       if (this.ptys.get(providerId) === pty) this.ptys.dispose(providerId);
     });
-    return { providerId, generation, pty, seenUrls };
+    return { pty };
   }
 
   private async handleLoginExit(
@@ -303,7 +300,7 @@ export class AgentAuthManager {
     env: AgentEnv | undefined
   ): Promise<void> {
     if (!this.isCurrentLogin(providerId, generation)) return;
-    this.publishLoginExit(providerId, generation, info);
+    this.publishLoginExit(providerId, info);
     await this.releaseLogin(providerId, generation);
     if (this.scope.disposed) return;
     await this.getStatus(providerId, { refresh: true, env }).catch((error) => {
@@ -423,8 +420,7 @@ export class AgentAuthManager {
     });
   }
 
-  private publishLoginExit(providerId: string, generation: string, exit: PtyExitInfo): void {
-    if (!this.isCurrentLogin(providerId, generation)) return;
+  private publishLoginExit(providerId: string, exit: PtyExitInfo): void {
     this.publish(providerId, (current) => {
       if (!current.login) return current;
       return {
@@ -464,9 +460,8 @@ export class AgentAuthManager {
 
   private currentLogin(providerId: string): LoginSession | null {
     const active = this.loginLeases.get(providerId);
-    const session = active ? this.loginSource.peek(active.key) : undefined;
-    if (!session || !this.isCurrentLogin(providerId, session.generation)) return null;
-    return session;
+    if (!active) return null;
+    return this.loginSource.peek(active.key) ?? null;
   }
 
   private isCurrentLogin(providerId: string, generation: string): boolean {

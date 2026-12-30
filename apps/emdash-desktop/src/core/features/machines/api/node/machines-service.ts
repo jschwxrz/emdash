@@ -276,7 +276,7 @@ export class MachinesService implements Hookable<MachinesServiceHooks> {
     if (registryIds.length > 0) {
       const workspaceRegistry = createWorkspaceRegistry(this.deps.db);
       this.deps.db.transaction((tx) => {
-        workspaceRegistry.untrack(registryIds, new Date(this.now()).toISOString(), undefined, tx);
+        workspaceRegistry.untrack(registryIds, new Date(this.now()).toISOString(), tx);
         workspaceRegistry.purge(registryIds, tx);
       });
     }
@@ -307,7 +307,12 @@ export class MachinesService implements Hookable<MachinesServiceHooks> {
     });
     await this.deps.db.delete(sshConnectionsTable).where(eq(sshConnectionsTable.id, id));
     try {
-      await this.deps.credentials.deleteAllCredentials(id);
+      const failures = await this.deps.credentials.deleteAllCredentials(id);
+      if (failures.length > 0) {
+        throw new Error(
+          `The SSH connection was deleted, but its saved ${failures.join(' and ')} could not be removed from this device.`
+        );
+      }
     } finally {
       this.deps.ssh.removeRuntimeState(id);
       this.hooks.callHookBackground('machine:mutated', {

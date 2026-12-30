@@ -26,7 +26,7 @@ export type {
   TranscriptTurnOutcome,
 };
 
-export type ChatRole = 'user' | 'assistant' | 'thought';
+export type ChatRole = 'user' | 'assistant';
 
 export type ThinkingStatus = 'thinking' | 'done';
 
@@ -47,6 +47,8 @@ export type ChatImageAttachment = {
 export type ChatMessage = {
   kind: 'message';
   id: string;
+  /** Stable prompt identity shared by an optimistic message and the ACP transcript. */
+  promptId?: string;
   seq?: number;
   role: ChatRole;
   /** Markdown source text. */
@@ -67,8 +69,6 @@ export type ChatToolCall = {
   error?: string;
   /** Short one-line synopsis shown alongside the tool name. */
   inputSummary?: string;
-  /** Id of the parent tool call (for hierarchical rendering). */
-  parentId?: string;
 };
 
 export type SubagentPhase = 'spawning' | 'running' | 'completed' | 'stopped' | 'failed';
@@ -85,8 +85,6 @@ export type ChatSubagentToolCall = {
   awaitingPermission?: boolean;
   /** Optional failure message shown in the failed state tooltip. */
   error?: string;
-  /** Id of the parent tool call (for hierarchical rendering). */
-  parentId?: string;
 };
 
 /**
@@ -152,8 +150,6 @@ export type ChatFileOpToolCall = {
   error?: string;
   /** Accumulating list of files touched. Replaced (not appended) on each update. */
   ops: FileOp[];
-  /** Id of the parent tool call (for hierarchical rendering). */
-  parentId?: string;
 };
 
 /**
@@ -186,14 +182,6 @@ export type ChatExecute = {
   awaitingPermission?: boolean;
   /** Optional failure message shown in the error icon's native tooltip. */
   error?: string;
-  /** Start time (epoch ms) — used to derive the live timer and frozen duration. */
-  startedAt: number;
-  /** Frozen duration once status flips to 'done'. Absent when data is unavailable. */
-  durationMs?: number;
-  /** ACP terminal id backing live output, when the command runs in a terminal. */
-  terminalId?: string;
-  /** Id of the parent tool call (for hierarchical rendering). */
-  parentId?: string;
 };
 
 /**
@@ -215,7 +203,7 @@ export type TerminalOutputSnapshot = {
  * A diff preview row — produced by ACP `kind: 'edit'` tool calls.
  *
  * Renders a compact, non-scrollable preview of the first changed region
- * (capped at 12 lines with ±1 context), with syntax + diff highlighting.
+ * (capped at 8 lines (DIFF_VARS.maxLines) with ±1 context), with syntax + diff highlighting.
  * One `ChatDiff` is created per changed file within a single tool call.
  *
  * `oldText` is the replaced region (old_string). `null` means a new file —
@@ -234,8 +222,6 @@ export type ChatDiff = {
   awaitingPermission?: boolean;
   /** Optional failure message shown in the error icon's native tooltip. */
   error?: string;
-  /** Id of the parent tool call (for hierarchical rendering). */
-  parentId?: string;
 };
 
 /**
@@ -284,7 +270,6 @@ export type ChatResourceLink = {
   error?: string;
 };
 
-/** Lifecycle status of a single plan entry. Mirrors ACP `PlanEntryStatus`. */
 /**
  * A single task entry within an agent execution plan.
  *
@@ -363,6 +348,7 @@ export type ChatConversation = {
     pinned: boolean;
     branch: string | null;
   };
+  preparing?: boolean;
   approval?: string;
   interrupted?: boolean;
   deliveryUnknown?: boolean;

@@ -83,23 +83,6 @@ export type HostConnectionSupervisorOptions = {
   silenceBudgetMs?: number;
   /** Re-initialize Wire when no request is answered for this long, even while bytes arrive. */
   unansweredBudgetMs?: number;
-  /** Display only: flag a ready Host as slow after this much silence with a request outstanding. */
-  slowAfterMs?: number;
-  /**
-   * Longest retry delay while the link is demonstrably alive (SSH answered after the attempt
-   * failed), as when only the workspace server is unresponsive. Defaults to 10 s.
-   */
-  liveLinkRetryCapMs?: number;
-  /**
-   * Longest retry delay during the first `earlyOutageWindowMs` of an outage (defaults: 10 s for
-   * 2 min). Most outages are short and the user is waiting; after the window the schedule grows
-   * as usual so a long outage is not hammered.
-   */
-  earlyOutageRetryCapMs?: number;
-  earlyOutageWindowMs?: number;
-  openTimeoutMs?: number;
-  initializeTimeoutMs?: number;
-  preparationTimeoutMs?: number;
   client?: { id: string; appVersion: string };
   onReady?(attachment: WorkspaceServerConnection): void;
   log?(state: HostConnectionState, detail: Record<string, unknown>): void;
@@ -113,6 +96,14 @@ export type HostConnectionSupervisorOptions = {
 
 /** A capped retry delay is drawn uniformly from [cap * (1 - this), cap]. */
 const CAPPED_RETRY_JITTER = 0.2;
+const DEFAULT_HEALTH_TIMEOUT_MS = 5_000;
+const DEFAULT_HEALTH_INTERVAL_MS = 15_000;
+const DEFAULT_SLOW_AFTER_MS = 9_000;
+/** Retry cap while SSH still answers after a failed attempt: only the workspace server is stuck. */
+const DEFAULT_LIVE_LINK_RETRY_CAP_MS = 10_000;
+const DEFAULT_EARLY_OUTAGE_RETRY_CAP_MS = 10_000;
+const DEFAULT_EARLY_OUTAGE_WINDOW_MS = 120_000;
+const DEFAULT_PREPARATION_TIMEOUT_MS = 120_000;
 
 /** Per-sample debug lines are rate-limited to one per this interval unless the verdict changes. */
 const SAMPLE_LOG_INTERVAL_MS = 5_000;
@@ -167,6 +158,8 @@ export class HostConnectionSupervisor {
   private resettingSsh = false;
   /** A Connect or Retry not yet answered by an attempt of its own, or by a usable channel. */
   private explicitRequested = false;
+  /** The SSH block currently reflects a failed persisted-intent read. */
+  private intentReadFailed = false;
 
   constructor(private readonly options: HostConnectionSupervisorOptions) {
     this.scope = options.scope.child('host-connection');
@@ -184,9 +177,9 @@ export class HostConnectionSupervisor {
       scope: this.scope,
       clock: this.clock,
       open: (target, signal) => options.runtime.open(target, signal),
-      openTimeoutMs: options.openTimeoutMs ?? 10_000,
-      initializeTimeoutMs: options.initializeTimeoutMs ?? 10_000,
-      healthTimeoutMs: options.healthTimeoutMs ?? 5_000,
+      openTimeoutMs: 10_000,
+      initializeTimeoutMs: 10_000,
+      healthTimeoutMs: options.healthTimeoutMs ?? DEFAULT_HEALTH_TIMEOUT_MS,
       client: options.client,
       onRequestTimeout: () => this.revalidate('rpc-timeout'),
       // Data arrived: a slow indication clears at once, without waiting for the next sample.
@@ -282,10 +275,17 @@ export class HostConnectionSupervisor {
   restoreIntent(): void {
     if (this.scope.disposed) return;
     if (this.options.intent.enabled() === false) this.publish({ kind: 'stopped' });
-    else if (this.options.intent.enabled()) this.start();
+    else if (this.options.intent.enabled()) {
+      if (this.intentReadFailed && this.sshBlocked) {
+        this.intentReadFailed = false;
+        this.publish({ kind: 'idle' });
+      }
+      this.start();
+    }
   }
 
-  intentFailed(error: unknown): void {
+  intentFailed(error: unknown, options: { fromRead?: boolean } = {}): void {
+    if (options.fromRead !== false) this.intentReadFailed = true;
     this.publish({
       kind: 'blocked',
       layer: 'ssh',
@@ -306,6 +306,8 @@ export class HostConnectionSupervisor {
 
   activate(runtime: boolean): void {
     this.lastCause = 'connect';
+    // An explicit Connect supersedes any block caused by an earlier persisted-intent read.
+    this.intentReadFailed = false;
     if (this.operations.disposed) this.operations = this.scope.child('server-operations');
     if (runtime) {
       this.runtimePolicy = { kind: 'active' };
@@ -324,10 +326,6 @@ export class HostConnectionSupervisor {
       ? waitWithSignal(this.options.intent.restore(), signal)
       : this.options.intent.restore());
     await this.wait('ssh', signal);
-  }
-
-  getAttachment(): WorkspaceServerConnection {
-    return this.attachment;
   }
 
   async awaitUsable(signal?: AbortSignal): Promise<number> {
@@ -413,7 +411,7 @@ export class HostConnectionSupervisor {
     return runWithTimeout((inner) => this.options.ssh.probe(inner), {
       signal,
       clock: this.clock,
-      timeoutMs: this.options.healthTimeoutMs ?? 5_000,
+      timeoutMs: this.options.healthTimeoutMs ?? DEFAULT_HEALTH_TIMEOUT_MS,
     }).then(
       () => ({ healthy: true, elapsedMs: elapsed() }),
       () => ({ healthy: false, elapsedMs: elapsed() })
@@ -626,7 +624,7 @@ export class HostConnectionSupervisor {
    * deadline later.
    */
   private sampleDeadlineMs(): number {
-    const deadline = this.options.healthTimeoutMs ?? 5_000;
+    const deadline = this.options.healthTimeoutMs ?? DEFAULT_HEALTH_TIMEOUT_MS;
     const verdict = this.runtimeConnection.liveness(this.budgets);
     if (verdict === undefined || verdict.kind === 'idle') return deadline;
     // A budget is already spent: conclude now instead of waiting a full deadline.
@@ -668,7 +666,7 @@ export class HostConnectionSupervisor {
   }
 
   private get slowAfterMs(): number {
-    return this.options.slowAfterMs ?? 9_000;
+    return DEFAULT_SLOW_AFTER_MS;
   }
 
   private get slow(): boolean {
@@ -696,7 +694,8 @@ export class HostConnectionSupervisor {
     return (
       this.timer?.active === true &&
       this.timerDueAt !== undefined &&
-      this.clock.now() - this.timerDueAt > (this.options.healthTimeoutMs ?? 5_000)
+      this.clock.now() - this.timerDueAt >
+        (this.options.healthTimeoutMs ?? DEFAULT_HEALTH_TIMEOUT_MS)
     );
   }
 
@@ -915,7 +914,7 @@ export class HostConnectionSupervisor {
           (await runWithTimeout((inner) => this.options.runtime.prepare(inner, { explicit }), {
             signal,
             clock: this.clock,
-            timeoutMs: this.options.preparationTimeoutMs ?? 120_000,
+            timeoutMs: DEFAULT_PREPARATION_TIMEOUT_MS,
           }));
         if (!this.isCurrent(attemptScope, epoch)) return;
         this.target = target;
@@ -985,15 +984,10 @@ export class HostConnectionSupervisor {
         // workspace server is slow to answer (e.g. after a wedge): retry it sooner.
         let linkAlive = false;
         if (phase !== 'connecting' && this.options.ssh.connected()) {
-          try {
-            await runWithTimeout((inner) => this.options.ssh.probe(inner), {
-              signal,
-              clock: this.clock,
-              timeoutMs: this.options.healthTimeoutMs ?? 5_000,
-            });
-            linkAlive = true;
-          } catch {
-            if (!this.isCurrent(attemptScope, epoch)) return;
+          const probe = await this.probeSsh(signal);
+          linkAlive = probe.healthy;
+          if (!this.isCurrent(attemptScope, epoch)) return;
+          if (!linkAlive) {
             this.info('Host SSH connection reset', {
               reason: 'channel-establishment-failed',
               phase,
@@ -1006,10 +1000,10 @@ export class HostConnectionSupervisor {
         if (this.explicitRequested) continue;
         const scheduled = this.retrySchedule.delayFor(attempt - 1);
         const outageMs = this.clock.now() - (this.episode?.startedAt ?? startedAt);
-        const early = outageMs < (this.options.earlyOutageWindowMs ?? 120_000);
+        const early = outageMs < DEFAULT_EARLY_OUTAGE_WINDOW_MS;
         const cap = Math.min(
-          linkAlive ? (this.options.liveLinkRetryCapMs ?? 10_000) : Infinity,
-          early ? (this.options.earlyOutageRetryCapMs ?? 10_000) : Infinity
+          linkAlive ? DEFAULT_LIVE_LINK_RETRY_CAP_MS : Infinity,
+          early ? DEFAULT_EARLY_OUTAGE_RETRY_CAP_MS : Infinity
         );
         // A capped delay keeps its own jitter below the cap, so Hosts that lose access together
         // do not all retry in lockstep at exactly the cap.
@@ -1049,7 +1043,7 @@ export class HostConnectionSupervisor {
       return;
     // While a sample is unanswered within budget, sample again at once: the budgets, not the
     // interval, decide how long the channel may stay in doubt.
-    const delay = this.suspect ? 0 : (this.options.healthIntervalMs ?? 15_000);
+    const delay = this.suspect ? 0 : (this.options.healthIntervalMs ?? DEFAULT_HEALTH_INTERVAL_MS);
     const dueAt = this.clock.now() + delay;
     this.timerDueAt = dueAt;
     this.timer = this.clock.schedule(
@@ -1058,7 +1052,10 @@ export class HostConnectionSupervisor {
         this.timer = undefined;
         this.timerDueAt = undefined;
         // Firing far past due means the event loop was paused (sleep): treat as resume.
-        if (this.clock.now() - dueAt > (this.options.healthTimeoutMs ?? 5_000)) {
+        if (
+          this.clock.now() - dueAt >
+          (this.options.healthTimeoutMs ?? DEFAULT_HEALTH_TIMEOUT_MS)
+        ) {
           this.resume();
         } else this.revalidate('timer');
       },

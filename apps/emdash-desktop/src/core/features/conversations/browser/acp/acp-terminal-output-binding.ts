@@ -1,9 +1,4 @@
-/** Snapshot pushed into chat state per coalesced flush; matches chat-ui's TerminalOutputSnapshot. */
-export type TerminalOutputSnapshot = {
-  readonly lines: readonly string[];
-  readonly truncated: boolean;
-  readonly version: number;
-};
+import type { TerminalOutputSnapshot } from '@emdash/chat-ui';
 
 type TerminalOutputBinding = {
   lines(): readonly string[];
@@ -88,7 +83,10 @@ export function bindSessionTerminalOutputs(
           unsubscribeLog = binding.onFlush(syncOutput);
         })
         .catch(() => {
-          if (active) setTerminalOutput(terminalId, null);
+          if (!active) return;
+          setTerminalOutput(terminalId, null);
+          // Without an entry, the next terminals change loads the output again.
+          entries.delete(terminalId);
         });
     }
   };

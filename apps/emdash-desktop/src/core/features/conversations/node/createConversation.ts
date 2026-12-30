@@ -21,7 +21,7 @@ import {
 import { mapConversationRowToConversation } from '@core/features/conversations/api/node/utils';
 import type { ConversationsRuntimeBroker } from '@core/features/conversations/api/runtime-adapter';
 import type { TaskSessionManager } from '@core/features/tasks/api/node/task-session-manager';
-import { type ConversationConfig } from '@core/primitives/conversations/api';
+import { initialAcpConfig, type ConversationConfig } from '@core/primitives/conversations/api';
 import {
   type Conversation,
   type CreateConversationParams,
@@ -37,7 +37,7 @@ type ConversationCreateDb = Pick<AppDb, 'delete' | 'insert' | 'select' | 'update
 export type CompensationRunner = <T>(options: {
   action: () => Promise<T>;
   compensate: () => Promise<void>;
-  onCompensationError?: (error: unknown) => void;
+  onCompensationError: (error: unknown) => void;
 }) => Promise<T>;
 
 export type ConversationWorkspaceIdentityResolver = Readonly<{
@@ -77,7 +77,7 @@ export async function createConversation(
   }
 
   // One rule for creation (spec §6.3): starting anything new against an offline host
-  // is refused. This path was previously ungated because it only wrote client SQLite.
+  // is refused.
   if (
     identity.host.type === 'remote' &&
     !dependencies.hostIsReachable(formatHostRef(identity.host))
@@ -89,15 +89,9 @@ export async function createConversation(
 
   const conversationType = params.type ?? 'pty';
 
-  const initialQueue = params.initialQueue?.filter((prompt) => prompt.text.trim());
-  const configObj: ConversationConfig =
+  const config: ConversationConfig =
     conversationType === 'acp'
-      ? {
-          version: '1',
-          type: 'acp',
-          ...(params.options && { options: params.options }),
-          ...(initialQueue?.length && { initialQueue }),
-        }
+      ? initialAcpConfig(params)
       : {
           version: '1',
           type: 'pty',
@@ -105,7 +99,6 @@ export async function createConversation(
           ...(params.model && { model: params.model }),
           ...(params.initialPrompt && { initialPrompt: params.initialPrompt }),
         };
-  const config = configObj;
 
   // Host-first ordering (spec §6.2): the index is authoritative for conversation
   // existence, so the client registry link must never precede the record. Live sync
@@ -119,7 +112,7 @@ export async function createConversation(
       type: conversationType,
       title: params.title,
       workspacePath: identity.path,
-      config: configObj,
+      config,
       createdAt: Date.now(),
     })
   );
@@ -164,7 +157,7 @@ export async function createConversation(
 
   // ACP sessions start when chat calls startSession — no PTY session here.
   if (conversationType !== 'acp') {
-    const launched = await withCompensation({
+    conversation = await withCompensation({
       action: () =>
         launchTuiConversation({
           projectId: params.projectId,
@@ -187,7 +180,6 @@ export async function createConversation(
         });
       },
     });
-    conversation = launched.conversation;
   }
 
   conversationEvents._emit('conversation:created', conversation);

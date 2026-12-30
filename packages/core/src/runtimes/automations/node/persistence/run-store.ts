@@ -1,9 +1,9 @@
+import { noopLogger, type Logger } from '@emdash/shared/logger';
 import { and, desc, eq, gt, inArray, isNotNull, lt, lte, ne, sql } from 'drizzle-orm';
 import type { StoreHandle } from '#primitives/sqlite-store/api';
-import type { AutomationId } from '../../api/deployment';
+import type { AutomationId, AutomationSchedule } from '../../api/deployment';
 import {
   automationRunSchema,
-  automationRunStatusSchema,
   type AutomationRun,
   type AutomationRunId,
   type AutomationRunStatus,
@@ -12,10 +12,36 @@ import { parseRunPayload, serializeRunPayload } from './payload-codecs';
 import { automationJournal, automationRuns } from './schema';
 import type { AutomationsDb } from './store';
 
-const IMMUTABLE_RUN_KEYS = ['id', 'automationId', 'seq'] as const;
+type RunRow = Pick<
+  typeof automationRuns.$inferSelect,
+  'id' | 'seq' | 'automationId' | 'status' | 'scheduledAt' | 'deadlineAt' | 'payload'
+>;
 
+const runRowColumns = {
+  id: automationRuns.id,
+  seq: automationRuns.seq,
+  automationId: automationRuns.automationId,
+  status: automationRuns.status,
+  scheduledAt: automationRuns.scheduledAt,
+  deadlineAt: automationRuns.deadlineAt,
+  payload: automationRuns.payload,
+};
+
+/** Rows read at a time once a limited list has to look past damaged rows. */
+const DAMAGED_SKIP_PAGE_SIZE = 200;
+
+/**
+ * A run row whose payload cannot be read never throws: reads skip it and log it once, and limited
+ * lists look past it so it cannot hide the readable rows behind it. Reads leave the row alone;
+ * `listRunsEndingDamaged` and `transitionRun` end it.
+ */
 export class AutomationRunStore {
-  constructor(private readonly handle: StoreHandle<AutomationsDb>) {}
+  private readonly reportedDamage = new Set<AutomationRunId>();
+
+  constructor(
+    private readonly handle: StoreHandle<AutomationsDb>,
+    private readonly logger: Logger = noopLogger
+  ) {}
 
   private claimSeq(): number {
     const claimed = this.handle.db
@@ -59,55 +85,44 @@ export class AutomationRunStore {
 
   getRun(id: AutomationRunId): AutomationRun | null {
     const row = this.handle.db
-      .select({ payload: automationRuns.payload })
+      .select(runRowColumns)
       .from(automationRuns)
       .where(eq(automationRuns.id, id))
       .get();
-    return row ? parseRunPayload(row.payload) : null;
+    return row ? this.readRow(row) : null;
   }
 
   getRunForAutomation(automationId: AutomationId, id: AutomationRunId): AutomationRun | null {
     const row = this.handle.db
-      .select({ payload: automationRuns.payload })
+      .select(runRowColumns)
       .from(automationRuns)
       .where(and(eq(automationRuns.automationId, automationId), eq(automationRuns.id, id)))
       .get();
-    return row ? parseRunPayload(row.payload) : null;
+    return row ? this.readRow(row) : null;
   }
 
   transitionRun(
     id: AutomationRunId,
-    from: AutomationRunStatus | AutomationRunStatus[],
-    patch: Partial<AutomationRun>
+    from: AutomationRunStatus[],
+    patch: Partial<Omit<AutomationRun, 'id' | 'automationId' | 'seq'>>
   ): AutomationRun | null {
-    for (const key of IMMUTABLE_RUN_KEYS) {
-      if (Object.prototype.hasOwnProperty.call(patch, key)) {
-        throw new TypeError(`Run transition patch cannot change ${key}`);
-      }
-    }
-
-    const fromStatuses = Array.isArray(from) ? from : [from];
-    const parsedStatuses = automationRunStatusSchema.array().min(1).parse(fromStatuses);
-
     return this.handle.transaction(() => {
-      const statusCondition =
-        parsedStatuses.length === 1
-          ? eq(automationRuns.status, parsedStatuses[0])
-          : inArray(automationRuns.status, parsedStatuses);
+      const statusCondition = inArray(automationRuns.status, from);
 
       const row = this.handle.db
-        .select({ payload: automationRuns.payload })
+        .select(runRowColumns)
         .from(automationRuns)
         .where(and(eq(automationRuns.id, id), statusCondition))
         .get();
       if (!row) return null;
+      const current = this.readRow(row);
+      if (!current) {
+        this.quarantine(row);
+        return null;
+      }
 
       const seq = this.claimSeq();
-      const transitioned = automationRunSchema.parse({
-        ...parseRunPayload(row.payload),
-        ...patch,
-        seq,
-      });
+      const transitioned = automationRunSchema.parse({ ...current, ...patch, seq });
 
       const result = this.handle.db
         .update(automationRuns)
@@ -128,60 +143,76 @@ export class AutomationRunStore {
     });
   }
 
+  /**
+   * Lists the runs in `statuses` like `listRunsInStatuses`, and ends those that cannot be read.
+   * Left active, such a run would hold its automation's only scheduled slot, or stay queued or in
+   * flight, for good. Only the status column changes: the payload is kept as it was found.
+   */
+  listRunsEndingDamaged(statuses: AutomationRunStatus[]): AutomationRun[] {
+    return this.selectRunsInStatuses(statuses).flatMap((row) => {
+      const run = this.readRow(row);
+      if (!run) this.quarantine(row);
+      return run ?? [];
+    });
+  }
+
   getScheduledRun(automationId: AutomationId): AutomationRun | null {
     const row = this.handle.db
-      .select({ payload: automationRuns.payload })
+      .select(runRowColumns)
       .from(automationRuns)
       .where(
         and(eq(automationRuns.automationId, automationId), eq(automationRuns.status, 'scheduled'))
       )
       .get();
-    return row ? parseRunPayload(row.payload) : null;
+    return row ? this.readRow(row) : null;
   }
 
   listDueScheduledRuns(now: number, limit: number): AutomationRun[] {
-    if (!Number.isSafeInteger(now)) {
-      throw new RangeError(`Scheduler timestamp must be a safe integer: ${now}`);
-    }
     validateLimit(limit, 'Scheduled run limit');
-    return this.handle.db
-      .select({ payload: automationRuns.payload })
-      .from(automationRuns)
-      .where(
-        and(
-          eq(automationRuns.status, 'scheduled'),
-          isNotNull(automationRuns.scheduledAt),
-          lte(automationRuns.scheduledAt, now)
+    return this.readUpTo(limit, (pageSize, offset) =>
+      this.handle.db
+        .select(runRowColumns)
+        .from(automationRuns)
+        .where(
+          and(
+            eq(automationRuns.status, 'scheduled'),
+            isNotNull(automationRuns.scheduledAt),
+            lte(automationRuns.scheduledAt, now)
+          )
         )
-      )
-      .orderBy(automationRuns.scheduledAt, automationRuns.seq)
-      .limit(limit)
-      .all()
-      .map(({ payload }) => parseRunPayload(payload));
+        .orderBy(automationRuns.scheduledAt, automationRuns.seq)
+        .limit(pageSize)
+        .offset(offset)
+        .all()
+    );
   }
 
   listQueuedRuns(limit: number): AutomationRun[] {
     validateLimit(limit, 'Queued run limit');
-    return this.handle.db
-      .select({ payload: automationRuns.payload })
-      .from(automationRuns)
-      .where(eq(automationRuns.status, 'queued'))
-      .orderBy(automationRuns.seq)
-      .limit(limit)
-      .all()
-      .map(({ payload }) => parseRunPayload(payload));
+    return this.readUpTo(limit, (pageSize, offset) =>
+      this.handle.db
+        .select(runRowColumns)
+        .from(automationRuns)
+        .where(eq(automationRuns.status, 'queued'))
+        .orderBy(automationRuns.seq)
+        .limit(pageSize)
+        .offset(offset)
+        .all()
+    );
   }
 
   listRunsInStatuses(statuses: AutomationRunStatus[]): AutomationRun[] {
+    return this.selectRunsInStatuses(statuses).flatMap((row) => this.readRow(row) ?? []);
+  }
+
+  private selectRunsInStatuses(statuses: AutomationRunStatus[]): RunRow[] {
     if (statuses.length === 0) return [];
-    const parsedStatuses = automationRunStatusSchema.array().parse(statuses);
     return this.handle.db
-      .select({ payload: automationRuns.payload })
+      .select(runRowColumns)
       .from(automationRuns)
-      .where(inArray(automationRuns.status, parsedStatuses))
+      .where(inArray(automationRuns.status, statuses))
       .orderBy(automationRuns.seq)
-      .all()
-      .map(({ payload }) => parseRunPayload(payload));
+      .all();
   }
 
   listChangedRuns(input: {
@@ -195,19 +226,21 @@ export class AutomationRunStore {
       );
     }
     validateLimit(input.limit, 'Run journal limit');
-    return this.handle.db
-      .select({ payload: automationRuns.payload })
-      .from(automationRuns)
-      .where(
-        and(
-          gt(automationRuns.seq, input.sinceSeq),
-          eq(automationRuns.automationId, input.automationId)
+    return this.readUpTo(input.limit, (pageSize, offset) =>
+      this.handle.db
+        .select(runRowColumns)
+        .from(automationRuns)
+        .where(
+          and(
+            gt(automationRuns.seq, input.sinceSeq),
+            eq(automationRuns.automationId, input.automationId)
+          )
         )
-      )
-      .orderBy(automationRuns.seq)
-      .limit(input.limit)
-      .all()
-      .map(({ payload }) => parseRunPayload(payload));
+        .orderBy(automationRuns.seq)
+        .limit(pageSize)
+        .offset(offset)
+        .all()
+    );
   }
 
   listRuns(input: {
@@ -223,20 +256,22 @@ export class AutomationRunStore {
 
     const conditions = [eq(automationRuns.automationId, input.automationId)];
     if (input.status !== undefined) {
-      conditions.push(eq(automationRuns.status, automationRunStatusSchema.parse(input.status)));
+      conditions.push(eq(automationRuns.status, input.status));
     } else {
       conditions.push(ne(automationRuns.status, 'scheduled'));
     }
     if (input.before !== undefined) conditions.push(lt(automationRuns.seq, input.before));
 
-    return this.handle.db
-      .select({ payload: automationRuns.payload })
-      .from(automationRuns)
-      .where(and(...conditions))
-      .orderBy(desc(automationRuns.seq))
-      .limit(input.limit)
-      .all()
-      .map(({ payload }) => parseRunPayload(payload));
+    return this.readUpTo(input.limit, (pageSize, offset) =>
+      this.handle.db
+        .select(runRowColumns)
+        .from(automationRuns)
+        .where(and(...conditions))
+        .orderBy(desc(automationRuns.seq))
+        .limit(pageSize)
+        .offset(offset)
+        .all()
+    );
   }
 
   countRunsByStatus(automationId: AutomationId): Partial<Record<AutomationRunStatus, number>> {
@@ -250,21 +285,36 @@ export class AutomationRunStore {
   }
 
   getLatestRun(automationId: AutomationId): AutomationRun | null {
+    return this.listRuns({ automationId, limit: 1 })[0] ?? null;
+  }
+
+  getLatestCronScheduledAt(
+    automationId: AutomationId,
+    schedule: AutomationSchedule
+  ): number | null {
     const row = this.handle.db
-      .select({ payload: automationRuns.payload })
+      .select({ scheduledAt: automationRuns.scheduledAt })
       .from(automationRuns)
       .where(
-        and(eq(automationRuns.automationId, automationId), ne(automationRuns.status, 'scheduled'))
+        and(
+          eq(automationRuns.automationId, automationId),
+          eq(automationRuns.status, 'skipped'),
+          isNotNull(automationRuns.scheduledAt),
+          sql`CASE WHEN json_valid(${automationRuns.payload}) THEN json_extract(${automationRuns.payload}, '$.triggerKind') END = 'cron'`,
+          sql`CASE WHEN json_valid(${automationRuns.payload}) THEN json_extract(${automationRuns.payload}, '$.error.code') END = 'cancelled'`,
+          sql`CASE WHEN json_valid(${automationRuns.payload}) THEN json_extract(${automationRuns.payload}, '$.configSnapshot.schedule.expr') END = ${schedule.expr}`,
+          sql`CASE WHEN json_valid(${automationRuns.payload}) THEN json_extract(${automationRuns.payload}, '$.configSnapshot.schedule.tz') END = ${schedule.tz}`
+        )
       )
-      .orderBy(desc(automationRuns.seq))
+      .orderBy(desc(automationRuns.scheduledAt))
       .limit(1)
       .get();
-    return row ? parseRunPayload(row.payload) : null;
+    return row?.scheduledAt ?? null;
   }
 
   getNextScheduledRun(automationId: AutomationId): AutomationRun | null {
     const row = this.handle.db
-      .select({ payload: automationRuns.payload })
+      .select(runRowColumns)
       .from(automationRuns)
       .where(
         and(eq(automationRuns.automationId, automationId), eq(automationRuns.status, 'scheduled'))
@@ -272,16 +322,80 @@ export class AutomationRunStore {
       .orderBy(automationRuns.scheduledAt, automationRuns.seq)
       .limit(1)
       .get();
-    return row ? parseRunPayload(row.payload) : null;
+    return row ? this.readRow(row) : null;
   }
 
-  deleteRunsForAutomation(automationId: AutomationId): number {
-    return this.handle.transaction(() => {
-      const result = this.handle.db
+  deleteRunsForAutomation(automationId: AutomationId): void {
+    this.handle.transaction(() => {
+      this.handle.db
         .delete(automationRuns)
         .where(eq(automationRuns.automationId, automationId))
         .run();
-      return changesAsNumber(result.changes);
+    });
+  }
+
+  /** The first `limit` readable runs of an ordered query, looking past damaged rows. */
+  private readUpTo(
+    limit: number,
+    readPage: (pageSize: number, offset: number) => RunRow[]
+  ): AutomationRun[] {
+    const runs: AutomationRun[] = [];
+    let pageSize = limit;
+    let offset = 0;
+    for (;;) {
+      const rows = readPage(pageSize, offset);
+      for (const row of rows) {
+        const run = this.readRow(row);
+        if (run && runs.push(run) === limit) return runs;
+      }
+      if (rows.length < pageSize) return runs;
+      offset += rows.length;
+      pageSize = Math.max(limit, DAMAGED_SKIP_PAGE_SIZE);
+    }
+  }
+
+  private readRow(row: RunRow): AutomationRun | null {
+    let reason: string;
+    try {
+      const run = parseRunPayload(row.payload);
+      if (
+        run.id === row.id &&
+        run.seq === row.seq &&
+        run.automationId === row.automationId &&
+        run.status === row.status &&
+        run.scheduledAt === row.scheduledAt &&
+        run.deadlineAt === row.deadlineAt &&
+        // A scheduled run without a time would never come due.
+        (run.status !== 'scheduled' || run.scheduledAt !== null)
+      ) {
+        return run;
+      }
+      reason = 'Stored automation run does not match its columns';
+    } catch (error: unknown) {
+      reason = error instanceof Error ? error.message : String(error);
+    }
+    if (!this.reportedDamage.has(row.id)) {
+      this.reportedDamage.add(row.id);
+      this.logger.error('Skipping damaged automation run', {
+        automationId: row.automationId,
+        runId: row.id,
+        status: row.status,
+        error: reason,
+      });
+    }
+    return null;
+  }
+
+  private quarantine(row: RunRow): void {
+    this.handle.db
+      .update(automationRuns)
+      .set({ status: 'failed' })
+      .where(eq(automationRuns.id, row.id))
+      .run();
+    this.logger.warn('Marked damaged automation run as failed', {
+      automationId: row.automationId,
+      runId: row.id,
+      status: row.status,
     });
   }
 }

@@ -103,7 +103,9 @@ export async function inspectWorkspacePath(
 
   // Linked worktree: git-dir is <common>/worktrees/<adminName>; the owning repository's
   // working directory is the parent of the common .git dir.
-  const repositoryPath = await realpathSafe(path.dirname(commonDir));
+  const commonRealpath = await realpathSafe(commonDir);
+  const repositoryPath =
+    path.basename(commonRealpath) === '.git' ? path.dirname(commonRealpath) : commonRealpath;
   return { kind: 'worktree', repositoryPath, gitAdminName: path.basename(gitDir) };
 }
 
@@ -161,10 +163,40 @@ function nonInteractiveEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   };
 }
 
-async function realpathSafe(target: string): Promise<string> {
+/**
+ * Whether a directory holds a Git directory: a bare repository, or a folder whose `.git` is
+ * bare. {@link inspectWorkspacePath} calls both plain directories because they have no work
+ * tree, yet worktrees can belong to them.
+ */
+export async function ownsGitDirectory(target: string): Promise<boolean> {
+  return (await isGitDirectory(target)) || (await isGitDirectory(path.join(target, '.git')));
+}
+
+/** The layout Git itself requires of a Git directory. */
+async function isGitDirectory(target: string): Promise<boolean> {
+  const hasHead = await fs.lstat(path.join(target, 'HEAD')).then(
+    () => true,
+    () => false
+  );
+  return (
+    hasHead &&
+    (await isDirectory(path.join(target, 'objects'))) &&
+    (await isDirectory(path.join(target, 'refs')))
+  );
+}
+
+export async function realpathSafe(target: string): Promise<string> {
   try {
     return await fs.realpath(target);
   } catch {
     return target;
+  }
+}
+
+export async function isDirectory(target: string): Promise<boolean> {
+  try {
+    return (await fs.stat(target)).isDirectory();
+  } catch {
+    return false;
   }
 }

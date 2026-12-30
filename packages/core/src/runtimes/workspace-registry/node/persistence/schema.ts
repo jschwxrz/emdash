@@ -33,7 +33,7 @@ export const workspaceRecords = sqliteTable(
     scriptOutcomes: text('script_outcomes'),
     /** Versioned JSON: host-computed git observation block; null for plain directories. */
     git: text('git'),
-    /** Versioned JSON: personal lifecycle settings; repository rows only. */
+    /** Versioned JSON: personal project config; project-root rows (repository or directory). */
     personalConfig: text('personal_config'),
     /** Durable host-local completion marker for the legacy desktop settings import. */
     legacyDesktopSettingsMigrated: integer('legacy_desktop_settings_migrated', {
@@ -41,6 +41,11 @@ export const workspaceRecords = sqliteTable(
     })
       .notNull()
       .default(false),
+    /**
+     * Durable host-local mark of an untrusted checkout. Kept apart from `creation`, which is
+     * dropped when the path is taken over; nothing clears it while the record exists.
+     */
+    untrusted: integer('untrusted', { mode: 'boolean' }).notNull().default(false),
     lastActivatedAt: integer('last_activated_at'),
     createdAt: integer('created_at').notNull(),
     updatedAt: integer('updated_at').notNull(),

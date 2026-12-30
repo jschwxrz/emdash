@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { hostRefKey, LOCAL_HOST_REF, type HostRef } from '@emdash/core/primitives/host/api';
-import type { AutomationRun } from '@emdash/core/runtimes/automations/api';
+import type { AutomationDeployment, AutomationRun } from '@emdash/core/runtimes/automations/api';
 import type { HostRuntimesClient } from '@emdash/core/services/runtime-broker/api';
 import { err, ok, type Result, type Unsubscribe } from '@emdash/shared';
 import { KeyedMutex } from '@emdash/shared/concurrency';
@@ -18,11 +19,15 @@ import { HookCore, type Hookable } from '@core/primitives/hooks/api/hookable';
 import { projectHostRef } from '@core/primitives/projects/api';
 import type { AppDb } from '@core/services/app-db/node/db';
 import type { buildAutomationDeployment } from '../../node/deployment-builder';
-import { sweepAutomationDeletionTombstones } from '../../node/operations/deleteAutomation';
+import {
+  finishAutomationDeletion,
+  sweepAutomationDeletionTombstones,
+} from '../../node/operations/deleteAutomation';
 import {
   getAutomation,
   insertAutomation,
   listAutomations as listAutomationDefinitions,
+  listTombstonedAutomations,
   projectExists,
   replaceAutomation,
   setAutomationRevision,
@@ -33,15 +38,14 @@ import {
   resolveHostRuntimeClient,
   type AutomationRuntimeDependencies,
 } from '../../node/runtime-client-resolver';
+import { runtimeUnavailable } from '../../node/runtime-unavailable';
 
 type AutomationRuntimeClient = HostRuntimesClient['automations'];
 type DefinitionResult<T> = Result<T, AutomationDefinitionError>;
 
 export type AutomationsServiceHooks = {
   'automation:created': (automation: Automation) => void | Promise<void>;
-  'automation:updated': (automation: Automation) => void | Promise<void>;
   'automation:enabled': (automation: Automation) => void | Promise<void>;
-  'automation:deleted': (id: string) => void | Promise<void>;
   'run:step-completed': (run: AutomationRun) => void | Promise<void>;
 };
 
@@ -83,10 +87,6 @@ export class AutomationsService implements Hookable<AutomationsServiceHooks> {
     return getAutomationRuntimeAvailability(this.dependencies.runtime, projectId);
   }
 
-  notifyDeleted(id: string): void {
-    this.hooks.callHookBackground('automation:deleted', id);
-  }
-
   async create(params: CreateAutomationParams): Promise<DefinitionResult<Automation>> {
     try {
       if (!(await projectExists(this.dependencies.db, params.projectId))) {
@@ -121,7 +121,7 @@ export class AutomationsService implements Hookable<AutomationsServiceHooks> {
         this.hooks.callHookBackground('automation:created', inserted);
         return ok(inserted);
       } catch (error) {
-        const rollback = await this.removeFromRuntime(client.automations, automation.id, true);
+        const rollback = await this.removeFromRuntime(client.automations, automation.id);
         if (!rollback.success) {
           log.error('Failed to remove an automation after its desktop insert failed', {
             automationId: automation.id,
@@ -160,11 +160,9 @@ export class AutomationsService implements Hookable<AutomationsServiceHooks> {
           revision: existing.data.revision + 1,
           updatedAt: Date.now(),
         });
-        const hook =
-          patch.enabled !== undefined && patch.enabled !== existing.data.enabled
-            ? 'automation:enabled'
-            : 'automation:updated';
-        return this.replaceDeployedDefinition(existing.data, updated, hook);
+        const enabledChanged =
+          patch.enabled !== undefined && patch.enabled !== existing.data.enabled;
+        return this.replaceDeployedDefinition(existing.data, updated, enabledChanged);
       });
     } catch (error) {
       return err(runtimeUnavailable(error));
@@ -174,21 +172,29 @@ export class AutomationsService implements Hookable<AutomationsServiceHooks> {
   /**
    * Removes the project's automations from `host`'s runtime. The caller passes the host
    * because a project being deleted is already tombstoned and no longer resolves by id.
+   * Automations deleted while the host was offline are finished here too: the project is
+   * the only record of their host, so the later sweep could not reach them.
    */
   async removeProjectDeployments(projectId: string, host: HostRef): Promise<void> {
     const definitions = await listAutomationDefinitions(this.dependencies.db, projectId);
-    if (definitions.length === 0) return;
+    const tombstoned = await listTombstonedAutomations(this.dependencies.db, projectId);
+    if (definitions.length === 0 && tombstoned.length === 0) return;
     const client = await resolveHostRuntimeClient(this.dependencies.runtime, host);
-    await Promise.all(
-      definitions.map((automation) =>
+    await Promise.all([
+      ...definitions.map((automation) =>
         this.definitionMutationMutex.runExclusive(automation.id, async () => {
           const current = await getAutomation(this.dependencies.db, automation.id);
           if (!current || current.projectId !== projectId) return;
-          const removed = await this.removeFromRuntime(client.automations, current.id, true);
+          const removed = await this.removeFromRuntime(client.automations, current.id);
           if (!removed.success) throw new Error(removed.error.message);
         })
-      )
-    );
+      ),
+      ...tombstoned.map(({ id }) =>
+        this.definitionMutationMutex.runExclusive(id, () =>
+          finishAutomationDeletion(this.dependencies.db, client.automations, id)
+        )
+      ),
+    ]);
   }
 
   private async initializeOnce(): Promise<void> {
@@ -271,7 +277,7 @@ export class AutomationsService implements Hookable<AutomationsServiceHooks> {
         await this.definitionMutationMutex.runExclusive(automation.id, async () => {
           const current = await getAutomation(this.dependencies.db, automation.id);
           if (!current || current.projectId) return;
-          const removed = await this.removeFromRuntime(client.automations, current.id, true);
+          const removed = await this.removeFromRuntime(client.automations, current.id);
           if (!removed.success) {
             log.warn('Failed to remove a local automation deployment', {
               automationId: current.id,
@@ -290,7 +296,7 @@ export class AutomationsService implements Hookable<AutomationsServiceHooks> {
   private async replaceDeployedDefinition(
     existing: Automation,
     updated: Automation,
-    hook: 'automation:updated' | 'automation:enabled'
+    enabledChanged: boolean
   ): Promise<DefinitionResult<Automation>> {
     const valid = validateDefinition(updated);
     if (!valid.success) return valid;
@@ -308,19 +314,20 @@ export class AutomationsService implements Hookable<AutomationsServiceHooks> {
       ]);
       const currentClient = currentRuntime.automations;
       const nextClient = nextRuntime.automations;
-      const deployed = await this.deployToTarget(updated, nextClient);
+      const deployed = await this.deployOverTarget(updated, nextClient);
       if (!deployed.success) return deployed;
+      const replacement = { ...updated, revision: deployed.data };
 
       let failure: AutomationDefinitionError | undefined;
       if (currentTarget.data !== nextTarget.data) {
-        const removed = await this.removeFromRuntime(currentClient, existing.id, true);
+        const removed = await this.removeFromRuntime(currentClient, existing.id);
         if (!removed.success) failure = removed.error;
       }
 
       let saved: Automation | null = null;
       if (!failure) {
         try {
-          saved = await replaceAutomation(this.dependencies.db, updated);
+          saved = await replaceAutomation(this.dependencies.db, replacement, existing.revision);
           if (!saved) failure = automationConflict(existing.id);
         } catch (error) {
           failure = runtimeUnavailable(error);
@@ -328,9 +335,12 @@ export class AutomationsService implements Hookable<AutomationsServiceHooks> {
       }
 
       if (failure) {
-        await this.restoreDeploymentAfterFailure(existing, currentClient, 'desktop update');
+        await this.restoreDeploymentAfterFailure(
+          { ...existing, revision: replacement.revision + 1 },
+          currentClient
+        );
         if (currentTarget.data !== nextTarget.data) {
-          const rollback = await this.removeFromRuntime(nextClient, updated.id, true);
+          const rollback = await this.removeFromRuntime(nextClient, updated.id);
           if (!rollback.success) {
             log.error('Failed to remove the new automation target after a desktop DB error', {
               automationId: existing.id,
@@ -342,7 +352,7 @@ export class AutomationsService implements Hookable<AutomationsServiceHooks> {
       }
 
       if (!saved) return err(automationConflict(existing.id));
-      this.hooks.callHookBackground(hook, saved);
+      if (enabledChanged) this.hooks.callHookBackground('automation:enabled', saved);
       return ok(saved);
     } catch (error) {
       return err(runtimeUnavailable(error));
@@ -350,40 +360,65 @@ export class AutomationsService implements Hookable<AutomationsServiceHooks> {
   }
 
   private async restoreDeploymentAfterFailure(
-    automation: Automation,
-    client: AutomationRuntimeClient,
-    operation: string
+    rollback: Automation,
+    client: AutomationRuntimeClient
   ): Promise<void> {
-    const rollback = { ...automation, revision: automation.revision + 2 };
     const deployed = await this.deployToTarget(rollback, client);
     if (!deployed.success) {
-      this.logRollbackFailure(automation.id, operation, deployed.error);
+      this.logRollbackFailure(rollback.id, deployed.error);
       return;
     }
     try {
-      if (!(await setAutomationRevision(this.dependencies.db, automation.id, rollback.revision))) {
-        this.logRollbackFailure(automation.id, operation, automationNotFound(automation.id));
+      if (!(await setAutomationRevision(this.dependencies.db, rollback.id, rollback.revision))) {
+        this.logRollbackFailure(rollback.id, automationNotFound(rollback.id));
       }
     } catch (error) {
-      this.logRollbackFailure(automation.id, operation, runtimeUnavailable(error));
+      this.logRollbackFailure(rollback.id, runtimeUnavailable(error));
     }
   }
 
-  private logRollbackFailure(
-    automationId: string,
-    operation: string,
-    rollbackError: AutomationDefinitionError
-  ): void {
-    log.error(`Failed to restore an automation after its ${operation} failed`, {
+  private logRollbackFailure(automationId: string, rollbackError: AutomationDefinitionError): void {
+    log.error('Failed to restore an automation after its desktop update failed', {
       automationId,
       rollbackError,
     });
   }
 
+  /**
+   * Deploys a saved change and returns the revision the runtime holds it at. A runtime keeps
+   * its own deployment when the revision is not newer, which happens after an earlier save
+   * reached it but its reply was lost: the desktop never counted that revision. The change is
+   * then deployed once more above the runtime's revision.
+   */
+  private async deployOverTarget(
+    automation: Automation,
+    client: AutomationRuntimeClient
+  ): Promise<DefinitionResult<number>> {
+    const first = await this.sendDeployment(automation, client);
+    if (!first.success) return first;
+    const { sent, held } = first.data;
+    if (held.revision < sent.revision || isSameDeployment(sent, held)) {
+      return heldAtRevision(sent, held);
+    }
+    const second = await this.sendDeployment(
+      { ...automation, revision: held.revision + 1 },
+      client
+    );
+    return second.success ? heldAtRevision(second.data.sent, second.data.held) : second;
+  }
+
   private async deployToTarget(
     automation: Automation,
     client: AutomationRuntimeClient
-  ): Promise<DefinitionResult<void>> {
+  ): Promise<DefinitionResult<number>> {
+    const deployed = await this.sendDeployment(automation, client);
+    return deployed.success ? heldAtRevision(deployed.data.sent, deployed.data.held) : deployed;
+  }
+
+  private async sendDeployment(
+    automation: Automation,
+    client: AutomationRuntimeClient
+  ): Promise<DefinitionResult<{ sent: AutomationDeployment; held: AutomationDeployment }>> {
     const valid = validateDefinition(automation);
     if (!valid.success) return valid;
     let deployment: Awaited<ReturnType<typeof buildAutomationDeployment>>;
@@ -396,16 +431,7 @@ export class AutomationsService implements Hookable<AutomationsServiceHooks> {
     try {
       const result = await client.deploy(deployment.data);
       if (!result.success) return err(runtimeUnavailable(result.error));
-      if (result.data.deployment.revision !== deployment.data.revision) {
-        return err({
-          type: 'deployment-stale',
-          automationId: automation.id,
-          expectedRevision: deployment.data.revision,
-          actualRevision: result.data.deployment.revision,
-          message: 'This automation changed on its runtime. Try saving again.',
-        });
-      }
-      return ok();
+      return ok({ sent: deployment.data, held: result.data.deployment });
     } catch (error) {
       return err(runtimeUnavailable(error));
     }
@@ -413,12 +439,11 @@ export class AutomationsService implements Hookable<AutomationsServiceHooks> {
 
   private async removeFromRuntime(
     client: AutomationRuntimeClient,
-    automationId: string,
-    allowMissing: boolean
+    automationId: string
   ): Promise<DefinitionResult<void>> {
     try {
       const result = await client.remove({ automationId });
-      if (result.success || (allowMissing && result.error.type === 'automation-not-found')) {
+      if (result.success || result.error.type === 'automation-not-found') {
         return ok();
       }
       return err(runtimeUnavailable(result.error));
@@ -454,6 +479,31 @@ export class AutomationsService implements Hookable<AutomationsServiceHooks> {
       return err(runtimeUnavailable(error));
     }
   }
+}
+
+function heldAtRevision(
+  sent: AutomationDeployment,
+  held: AutomationDeployment
+): DefinitionResult<number> {
+  if (held.revision === sent.revision) return ok(held.revision);
+  return err({
+    type: 'deployment-stale',
+    automationId: sent.automationId,
+    expectedRevision: sent.revision,
+    actualRevision: held.revision,
+    message: 'This automation changed on its runtime. Try saving again.',
+  });
+}
+
+/** Ignores the preserve patterns: hosts resolve their own, and older versions sent some. */
+function isSameDeployment(a: AutomationDeployment, b: AutomationDeployment): boolean {
+  const comparable = (deployment: AutomationDeployment): unknown =>
+    JSON.parse(
+      JSON.stringify(deployment, (key, value: unknown) =>
+        key === 'preservePatterns' ? undefined : value
+      )
+    );
+  return isDeepStrictEqual(comparable(a), comparable(b));
 }
 
 function validateName(name: string): DefinitionResult<string> {
@@ -517,15 +567,5 @@ function automationConflict(automationId: string): AutomationDefinitionError {
     type: 'automation-conflict',
     automationId,
     message: 'This automation changed while it was being saved. Try again.',
-  };
-}
-
-function runtimeUnavailable(error: unknown): AutomationDefinitionError {
-  return {
-    type: 'runtime-unavailable',
-    message:
-      typeof error === 'object' && error !== null && 'message' in error
-        ? String(error.message)
-        : String(error),
   };
 }

@@ -1,11 +1,10 @@
-import { count } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { app } from 'electron';
 import type { LegacyImportSource } from '@core/primitives/legacy-port/api/legacy-port';
 import * as schema from '@core/services/app-db/node/schema';
-import { projects, tasks } from '@core/services/app-db/node/schema';
 import { getAppDb } from '@main/db/instance';
 import { log } from '@main/lib/logger';
+import { withMigratedBetaDatabase } from './beta-import';
 import { openLegacyReadOnly } from './legacy-source/open-readonly';
 import {
   hasBetaDatabaseFile,
@@ -13,7 +12,11 @@ import {
   resolveExistingBetaDatabasePath,
   resolveExistingLegacyDatabasePath,
 } from './legacy-source/path';
-import { createDefaultLegacyPortStateStore, runLegacyPort } from './service';
+import {
+  createDefaultLegacyPortStateStore,
+  runLegacyPort,
+  type RunLegacyPortOptions,
+} from './service';
 import { createLegacyPortPreview } from './source-analysis';
 
 export const legacyPortOperations = {
@@ -23,15 +26,9 @@ export const legacyPortOperations = {
     const hasBetaDb = hasBetaDatabaseFile(userDataPath);
     const stateStore = await createDefaultLegacyPortStateStore();
     const portStatus = await stateStore.getStatus();
-    const [{ value: projectCount }] = await getAppDb().select({ value: count() }).from(projects);
-    const [{ value: taskCount }] = await getAppDb().select({ value: count() }).from(tasks);
-    const hasExistingData = projectCount > 0 || taskCount > 0;
     return {
-      hasLegacyDb,
-      hasBetaDb,
       hasImportSources: hasLegacyDb || hasBetaDb,
       portStatus: portStatus ?? null,
-      hasExistingData,
     };
   },
 
@@ -41,17 +38,33 @@ export const legacyPortOperations = {
     const hasBetaDb = hasBetaDatabaseFile(userDataPath);
     const legacyPath = resolveExistingLegacyDatabasePath(userDataPath);
     const betaPath = resolveExistingBetaDatabasePath(userDataPath);
-    let legacyDb;
-    let betaSqlite;
+    let legacyDb: ReturnType<typeof openLegacyReadOnly> | null = null;
     try {
       legacyDb = hasLegacyDb ? openLegacyReadOnly(legacyPath) : null;
-      betaSqlite = hasBetaDb ? openLegacyReadOnly(betaPath) : null;
-      return createLegacyPortPreview({
-        appDb: getAppDb(),
-        betaDb: betaSqlite ? drizzle(betaSqlite, { schema }) : null,
-        legacyDb,
-        hasLegacyDb,
-        hasBetaDb,
+      if (!hasBetaDb) {
+        return createLegacyPortPreview({
+          appDb: getAppDb(),
+          betaDb: null,
+          legacyDb,
+          hasLegacyDb,
+          hasBetaDb,
+        });
+      }
+      // The beta file keeps the schema it was last opened with, which the current schema
+      // cannot read, so the preview reads a migrated copy just as the import does.
+      return await withMigratedBetaDatabase(betaPath, userDataPath, (migratedBetaPath) => {
+        const betaSqlite = openLegacyReadOnly(migratedBetaPath);
+        try {
+          return createLegacyPortPreview({
+            appDb: getAppDb(),
+            betaDb: drizzle(betaSqlite, { schema }),
+            legacyDb,
+            hasLegacyDb,
+            hasBetaDb,
+          });
+        } finally {
+          betaSqlite.close();
+        }
       });
     } catch (error) {
       log.warn('legacy-port controller: failed to read preview counts', {
@@ -66,19 +79,22 @@ export const legacyPortOperations = {
       });
     } finally {
       legacyDb?.close();
-      betaSqlite?.close();
     }
   },
 
-  runImport: async (args?: {
-    sources?: LegacyImportSource[];
-    conflictChoices?: Record<string, LegacyImportSource>;
-  }) => {
+  runImport: async (
+    args?: {
+      sources?: LegacyImportSource[];
+      conflictChoices?: Record<string, LegacyImportSource>;
+    },
+    hooks: Pick<RunLegacyPortOptions, 'onDataReplaced'> = {}
+  ) => {
     const userDataPath = app.getPath('userData');
     try {
       await runLegacyPort(userDataPath, {
         sources: args?.sources,
         conflictChoices: args?.conflictChoices,
+        onDataReplaced: hooks.onDataReplaced,
       });
       return { success: true };
     } catch (error) {

@@ -1,10 +1,12 @@
 import path from 'node:path';
 import { err, ok, type Result } from '@emdash/shared';
+import type { Logger } from '@emdash/shared/logger';
 import { blobSourceFromBytes, type BlobSource } from '@emdash/wire/rpc';
-import { parsePortableRelativePath, type PortableRelativePath } from '#primitives/path/api';
+import type { PortableRelativePath } from '#primitives/path/api';
 import {
   gitErr,
   localBranchRefSchema,
+  parseGitFilePath,
   type BlameResult,
   type CheckoutHeadState,
   type CheckoutStatusState,
@@ -59,17 +61,21 @@ type GitCheckoutOptions = {
   identity: CheckoutIdentity;
   exec: BoundExec;
   untrackedStats?: UntrackedStatsOptions;
+  logger?: Logger;
 };
 
 export class GitCheckout {
   readonly identity: CheckoutIdentity;
   private readonly exec: BoundExec;
   private readonly untrackedStats: UntrackedStatsCache;
+  private readonly logger?: Logger;
+  private readonly loggedUnrepresentablePaths = new Set<string>();
 
   constructor(options: GitCheckoutOptions) {
     this.identity = options.identity;
     this.exec = options.exec;
     this.untrackedStats = new UntrackedStatsCache(options.untrackedStats);
+    this.logger = options.logger;
   }
 
   get checkoutRoot(): string {
@@ -81,10 +87,16 @@ export class GitCheckout {
   }
 
   getStatus(): Promise<CheckoutStatusState> {
-    return computeStatusState(this.exec, this.gitDir, {
-      checkoutRoot: this.checkoutRoot,
-      stats: this.untrackedStats,
-    });
+    return computeStatusState(
+      this.exec,
+      this.gitDir,
+      {
+        checkoutRoot: this.checkoutRoot,
+        stats: this.untrackedStats,
+      },
+      this.logger,
+      this.loggedUnrepresentablePaths
+    );
   }
 
   getHead(): Promise<CheckoutHeadState> {
@@ -102,9 +114,18 @@ export class GitCheckout {
 
   async unstage(paths: string[]): Promise<Result<void, GitCommandError>> {
     if (paths.length === 0) return ok(undefined);
-    return this.commandMutation(() =>
-      this.exec.exec([LITERAL_PATHSPECS, 'reset', 'HEAD', '--', ...this.toRelativePaths(paths)])
-    );
+    return this.commandMutation(async () => {
+      const relativePaths = this.toRelativePaths(paths);
+      const renamedFrom = await this.getStagedRenameSources(relativePaths);
+      await this.exec.exec([
+        LITERAL_PATHSPECS,
+        'reset',
+        'HEAD',
+        '--',
+        ...relativePaths,
+        ...renamedFrom,
+      ]);
+    });
   }
 
   async stageAll(): Promise<Result<void, GitCommandError>> {
@@ -112,16 +133,9 @@ export class GitCheckout {
   }
 
   async unstageAll(): Promise<Result<void, GitCommandError>> {
-    return this.commandMutation(async () => {
-      try {
-        await this.exec.exec(['reset', 'HEAD']);
-      } catch (error) {
-        if (!checkoutFailures.isUnbornHead(error)) throw error;
-        await this.exec.exec(['rm', '-r', '--cached', '--', '.']).catch((rmError) => {
-          if (!checkoutFailures.isPathNotMatched(rmError)) throw rmError;
-        });
-      }
-    });
+    // Without a revision Git resets the index to HEAD, or empties it before the first commit.
+    // Naming HEAD fails before the first commit and wherever a file is also called HEAD.
+    return this.commandMutation(() => this.exec.exec(['reset']));
   }
 
   async revert(paths: string[]): Promise<Result<void, GitCommandError>> {
@@ -146,12 +160,26 @@ export class GitCheckout {
     });
   }
 
+  /**
+   * Discards every unstaged change: tracked files return to their staged content, untracked
+   * files are removed. With unresolved conflicts there is no staged content to return to, so
+   * the checkout is reset to HEAD.
+   */
   async revertAll(): Promise<Result<void, GitCommandError>> {
     return this.commandMutation(async () => {
       try {
-        await this.exec.exec(['reset', '--hard', 'HEAD']);
+        await this.exec.exec(['checkout', '--', '.']);
       } catch (error) {
-        if (!checkoutFailures.isUnbornHead(error)) throw error;
+        if (checkoutFailures.isUnmergedPath(error)) {
+          await this.exec.exec(['reset', '--hard', 'HEAD']);
+        } else if (!checkoutFailures.isPathNotMatched(error)) {
+          throw error;
+        }
+      }
+      // Removed from the index but still on disk: restored as in `revert`, not cleaned.
+      const headOnlyPaths = await this.getUntrackedHeadPaths();
+      if (headOnlyPaths.length > 0) {
+        await this.exec.exec([LITERAL_PATHSPECS, 'checkout', 'HEAD', '--', ...headOnlyPaths]);
       }
       await this.exec.exec(['clean', '-fd']);
     });
@@ -300,7 +328,7 @@ export class GitCheckout {
 
   async blame(filePath: string, ref?: string): Promise<Result<BlameResult, GitCommandError>> {
     try {
-      return await readBlame(this.exec, this.toRelativePath(filePath), ref);
+      return ok(await readBlame(this.exec, this.toRelativePath(filePath), ref));
     } catch (error) {
       return checkoutFailures.command(error);
     }
@@ -344,6 +372,49 @@ export class GitCheckout {
     return [...new Set(stdout.split('\0').filter(Boolean))];
   }
 
+  /**
+   * The old names of staged renames to `paths`. A rename is one staged change under its new
+   * name; unstaging only that name leaves the deletion of the old one staged.
+   */
+  private async getStagedRenameSources(paths: string[]): Promise<string[]> {
+    const { stdout } = await this.exec.exec([
+      'diff',
+      '--cached',
+      '--name-status',
+      '--diff-filter=R',
+      '-z',
+    ]);
+    const requested = new Set(paths);
+    const sources: string[] = [];
+    // Each rename is three records: the score, the old name and the new name.
+    const records = stdout.split('\0');
+    for (let i = 0; i + 2 < records.length; i += 3) {
+      if (requested.has(records[i + 2]!)) sources.push(records[i + 1]!);
+    }
+    return sources;
+  }
+
+  /** Paths whose deletion is staged while a file is still there. */
+  private async getUntrackedHeadPaths(): Promise<string[]> {
+    const { stdout: deleted } = await this.exec.exec([
+      'diff',
+      '--cached',
+      '--name-only',
+      '--no-renames',
+      '--diff-filter=D',
+      '-z',
+    ]);
+    if (!deleted) return [];
+    const { stdout: untracked } = await this.exec.exec([
+      'ls-files',
+      '--others',
+      '--exclude-standard',
+      '-z',
+    ]);
+    const untrackedPaths = new Set(untracked.split('\0'));
+    return deleted.split('\0').filter((filePath) => filePath && untrackedPaths.has(filePath));
+  }
+
   private async getHeadPaths(paths: string[]): Promise<string[]> {
     try {
       const { stdout } = await this.exec.exec([
@@ -363,7 +434,7 @@ export class GitCheckout {
   }
 
   private toRelativePath(filePath: string): PortableRelativePath {
-    const parsed = parsePortableRelativePath(filePath, { unicodeNormalization: 'preserve' });
+    const parsed = parseGitFilePath(filePath);
     if (!parsed.success || !parsed.data || (path.sep === '\\' && parsed.data.includes('\\'))) {
       throw new InvalidCheckoutPathError(filePath);
     }

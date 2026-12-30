@@ -27,6 +27,8 @@ function ConversationRow(props: { data: ChatConversation }) {
     const row = data();
     const stopped = (label: string) => ({ label, tone: 'stopped' as const });
     if (row.status === 'failed') return { label: labels.failed, tone: 'failed' as const };
+    if (row.status === 'cancelled') return stopped(labels.cancelled);
+    if (row.preparing) return { label: 'Preparing…', tone: 'running' as const };
     if (!row.available && row.status !== 'provisioning') return stopped('Unavailable');
     if (row.interrupted) return stopped('Connection interrupted');
     if (row.approval) return stopped('Needs approval');
@@ -54,9 +56,9 @@ function ConversationRow(props: { data: ChatConversation }) {
   };
   const [stopping, setStopping] = createSignal<string>();
   const stoppable = () =>
-    data().available &&
+    (data().available || data().status === 'provisioning') &&
     !data().interrupted &&
-    ['running', 'queued', 'waiting'].includes(data().status) &&
+    ['provisioning', 'dispatching', 'running', 'queued', 'waiting'].includes(data().status) &&
     commands().onStopConversation &&
     data().operationId;
   const stop = async (operationId: string) => {

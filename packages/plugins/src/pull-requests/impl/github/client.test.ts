@@ -1,6 +1,6 @@
 import { err, ok, type Result } from '@emdash/shared';
 import { createScope, type Scope } from '@emdash/shared/concurrency';
-import type { Logger } from '@emdash/shared/logger';
+import { noopLogger, type Logger } from '@emdash/shared/logger';
 import {
   requestPriorities,
   type CreateRequestSchedulerOptions,
@@ -9,8 +9,7 @@ import {
   type ScheduledRequest,
 } from '@emdash/shared/requests';
 import { retrySchedules } from '@emdash/shared/scheduling';
-import { createStubLogger } from '@emdash/shared/testing';
-import type { Octokit } from '@octokit/rest';
+import { Octokit } from '@octokit/rest';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { PullRequestAuthError } from '../../schemas';
 import type { PullRequestCredentials } from '../../types';
@@ -43,10 +42,7 @@ describe('GitHub pull request provider (without persistence)', () => {
         },
       },
     }));
-    const { logger } = createStubLogger();
     const provider = createProvider({
-      githubAuth: fakeGitHubAuth(),
-      logger,
       createOctokit: () => fakeOctokit(graphql),
     });
     expect(
@@ -70,13 +66,11 @@ describe('GitHub pull request provider (without persistence)', () => {
     ['integration_disabled', 'integration_disabled'],
   ])('surfaces %s before making requests', async (authType, expectedType) => {
     const graphql = vi.fn();
-    const { logger } = createStubLogger();
     const provider = createProvider({
       githubAuth: {
         resolveAuth: async () =>
           err({ type: authType, host: 'github.com', message: 'Account unavailable' }),
       } as FakeAuth,
-      logger,
       createOctokit: () => fakeOctokit(graphql),
     });
     expect(
@@ -90,12 +84,10 @@ describe('GitHub pull request provider (without persistence)', () => {
   it('fails closed on a stored credential record that is not a GitHub credential', async () => {
     const graphql = vi.fn();
     const createOctokit = vi.fn(() => fakeOctokit(graphql));
-    const { logger } = createStubLogger();
     const provider = createProvider({
       githubAuth: {
         resolveAuth: async () => ok({ accountId: 'account-1', credentials: { token: 'raw' } }),
       },
-      logger,
       createOctokit,
     });
     expect(
@@ -113,7 +105,6 @@ describe('GitHub pull request provider (without persistence)', () => {
   });
   it('passes the stored API base URL to Octokit', async () => {
     const createOctokit = vi.fn(() => fakeOctokit(vi.fn()));
-    const { logger } = createStubLogger();
     const provider = createProvider({
       githubAuth: {
         resolveAuth: async () =>
@@ -125,7 +116,6 @@ describe('GitHub pull request provider (without persistence)', () => {
             },
           }),
       },
-      logger,
       createOctokit,
     });
     const result = await provider.openRepository(
@@ -161,10 +151,7 @@ describe('GitHub pull request provider (without persistence)', () => {
           }
         : { repository: { pullRequest: node } }
     );
-    const { logger } = createStubLogger();
     const provider = createProvider({
-      githubAuth: fakeGitHubAuth(),
-      logger,
       createOctokit: () => fakeOctokit(graphql),
     });
     const context = await repository(provider);
@@ -195,10 +182,7 @@ describe('GitHub pull request provider (without persistence)', () => {
           resolve = done;
         })
     );
-    const { logger } = createStubLogger();
     const provider = createProvider({
-      githubAuth: fakeGitHubAuth(),
-      logger,
       createOctokit: () => fakeOctokit(graphql),
     });
     const context = await repository(provider);
@@ -208,12 +192,21 @@ describe('GitHub pull request provider (without persistence)', () => {
     resolve({ repository: { pullRequest: gqlPullRequest() } });
     expect(await pending).toMatchObject({ success: true, data: { fetchedAt: 1_000 } });
   });
+  it.each([
+    ['a deleted fork', null],
+    ['an unparseable head URL', { url: '' }],
+  ])('maps %s to an empty head repository', async (_case, headRepository) => {
+    const { context } = await graphQlRepository(() => ({
+      data: { repository: { pullRequest: { ...gqlPullRequest(), headRepository } } },
+    }));
+    expect(await context.fetchPullRequest(42, new AbortController().signal)).toMatchObject({
+      success: true,
+      data: { data: { repositoryUrl, headRepositoryUrl: '' } },
+    });
+  });
   it('returns a missing PR failure', async () => {
     const graphql = vi.fn(async () => ({ repository: { pullRequest: null } }));
-    const { logger } = createStubLogger();
     const provider = createProvider({
-      githubAuth: fakeGitHubAuth(),
-      logger,
       createOctokit: () => fakeOctokit(graphql),
     });
     expect(
@@ -223,16 +216,103 @@ describe('GitHub pull request provider (without persistence)', () => {
       error: { type: 'not_found_or_no_access' },
     });
   });
+  it('recognizes the GraphQL error GitHub returns for a deleted PR', async () => {
+    const { context } = await graphQlRepository(() => ({
+      data: { repository: { pullRequest: null } },
+      errors: [
+        {
+          type: 'NOT_FOUND',
+          path: ['repository', 'pullRequest'],
+          message: 'Could not resolve to a PullRequest with the number of 42.',
+        },
+      ],
+    }));
+    expect(await context.fetchPullRequest(42, new AbortController().signal)).toEqual({
+      success: false,
+      error: {
+        type: 'not_found_or_no_access',
+        host: 'github.com',
+        message: 'Pull request #42 was not found',
+      },
+    });
+  });
+  it.each([
+    ['a missing repository', 'NOT_FOUND', ['repository'], 'refresh_failed'],
+    [
+      'a missing nested field',
+      'NOT_FOUND',
+      ['repository', 'pullRequest', 'headRepository'],
+      'refresh_failed',
+    ],
+    ['a NOT_FOUND without a path', 'NOT_FOUND', undefined, 'refresh_failed'],
+    ['a forbidden PR', 'FORBIDDEN', ['repository', 'pullRequest'], 'refresh_failed'],
+    ['an exhausted rate limit', 'RATE_LIMITED', undefined, 'rate_limited'],
+  ])('does not report %s as a missing PR', async (_case, type, path, expected) => {
+    const { context } = await graphQlRepository(() => ({
+      data: { repository: null },
+      errors: [{ type, path, message: 'Provider refused the read' }],
+    }));
+    expect(await context.fetchPullRequest(42, new AbortController().signal)).toMatchObject({
+      success: false,
+      error: { type: expected, message: expect.stringContaining('Provider refused the read') },
+    });
+  });
+  it('does not report a PR as missing when other errors accompany its NOT_FOUND', async () => {
+    const { context } = await graphQlRepository(() => ({
+      data: { repository: { pullRequest: null } },
+      errors: [
+        { type: 'NOT_FOUND', path: ['repository', 'pullRequest'], message: 'Missing' },
+        { type: 'FORBIDDEN', path: ['repository'], message: 'SAML enforcement' },
+      ],
+    }));
+    expect(await context.fetchPullRequest(42, new AbortController().signal)).toMatchObject({
+      success: false,
+      error: { type: 'refresh_failed' },
+    });
+  });
+  it.each([
+    [
+      'GraphQL NOT_FOUND',
+      {
+        errors: [
+          { type: 'NOT_FOUND', path: ['repository', 'pullRequest'], message: 'Could not resolve' },
+        ],
+      },
+      200,
+    ],
+    ['HTTP 404', { message: 'Not Found' }, 404],
+  ])(
+    'does not report a loaded PR as missing when its collections fail with %s',
+    async (_case, failure, status) => {
+      const { context, queries } = await graphQlRepository((query) =>
+        query.includes('pullRequestCollections')
+          ? { status, ...failure }
+          : {
+              data: {
+                repository: {
+                  pullRequest: {
+                    ...gqlPullRequest(),
+                    state: 'MERGED',
+                    labels: { nodes: [], pageInfo: { hasNextPage: true, endCursor: 'next' } },
+                  },
+                },
+              },
+            }
+      );
+      expect(await context.fetchPullRequest(42, new AbortController().signal)).toMatchObject({
+        success: false,
+        error: { type: 'refresh_failed' },
+      });
+      expect(queries).toHaveLength(2);
+    }
+  );
   it('does not return an observation after cancellation', async () => {
     const controller = new AbortController();
     const graphql = vi.fn(async () => {
       controller.abort();
       return { repository: { pullRequest: gqlPullRequest() } };
     });
-    const { logger } = createStubLogger();
     const provider = createProvider({
-      githubAuth: fakeGitHubAuth(),
-      logger,
       createOctokit: () => fakeOctokit(graphql),
     });
     const context = await repository(provider);
@@ -242,10 +322,7 @@ describe('GitHub pull request provider (without persistence)', () => {
   });
   it('fetches actual comment collections every time and host-qualifies authors', async () => {
     const github = fakeCommentsOctokit({ issueComments: [restIssueComment()] });
-    const { logger } = createStubLogger();
     const provider = createProvider({
-      githubAuth: fakeGitHubAuth(),
-      logger,
       createOctokit: () => github.octokit,
     });
     const context = await repository(provider);
@@ -264,10 +341,7 @@ describe('GitHub pull request provider (without persistence)', () => {
   it('returns no partial comments observation when a collection fails', async () => {
     const github = fakeCommentsOctokit({});
     github.paginate.mockRejectedValueOnce(new Error('Unavailable'));
-    const { logger } = createStubLogger();
     const provider = createProvider({
-      githubAuth: fakeGitHubAuth(),
-      logger,
       createOctokit: () => github.octokit,
       retrySchedule: retrySchedules.fixed(0, 0),
     });
@@ -277,10 +351,7 @@ describe('GitHub pull request provider (without persistence)', () => {
   });
   it('returns head evidence and stable check IDs', async () => {
     const graphql = vi.fn(async () => checkResponse('head'));
-    const { logger } = createStubLogger();
     const provider = createProvider({
-      githubAuth: fakeGitHubAuth(),
-      logger,
       createOctokit: () => fakeOctokit(graphql),
     });
     const context = await repository(provider);
@@ -308,10 +379,7 @@ describe('GitHub pull request provider (without persistence)', () => {
       .fn()
       .mockResolvedValueOnce(checkResponse('old-head', true, 'next'))
       .mockResolvedValueOnce(checkResponse('new-head'));
-    const { logger } = createStubLogger();
     const provider = createProvider({
-      githubAuth: fakeGitHubAuth(),
-      logger,
       createOctokit: () => fakeOctokit(graphql),
     });
     expect(
@@ -334,10 +402,8 @@ describe('GitHub pull request provider (without persistence)', () => {
     const requests: ScheduledRequest<unknown>[] = [];
     const scheduler = immediateScheduler(requests);
     const createScheduler = vi.fn((_options: CreateRequestSchedulerOptions) => scheduler);
-    const { logger } = createStubLogger();
     const provider = createProvider({
       githubAuth: fakeGitHubAuth('account-1'),
-      logger,
       createOctokit: () => fakeOctokit(graphql),
       createScheduler,
       retrySchedule: retrySchedules.fixed(0, 1),
@@ -411,10 +477,7 @@ describe('GitHub pull request provider (without persistence)', () => {
       graphql: fakeRateGate(),
       rest: fakeRateGate(),
     };
-    const { logger } = createStubLogger();
     const provider = createProvider({
-      githubAuth: fakeGitHubAuth(),
-      logger,
       createOctokit: () => octokit,
       createScheduler: () => immediateScheduler([]),
       createRateGate: (resource) => gates[resource],
@@ -476,13 +539,13 @@ describe('GitHub pull request provider (without persistence)', () => {
 });
 
 function createProvider({
-  githubAuth,
-  logger,
+  githubAuth = fakeGitHubAuth(),
+  logger = noopLogger,
   ...options
 }: GitHubPullRequestClientOptions & {
-  githubAuth: FakeAuth;
-  logger: Logger;
-}): GitHubPullRequestClient {
+  githubAuth?: FakeAuth;
+  logger?: Logger;
+} = {}): GitHubPullRequestClient {
   const scope = createScope({ label: 'github-provider-test' });
   scopes.push(scope);
   return new GitHubPullRequestClient(
@@ -520,6 +583,30 @@ function fakeGitHubAuth(accountId?: string): FakeAuth {
         credentials: { accessToken: 'test-token', apiBaseUrl: 'https://api.github.com' },
       }),
   };
+}
+
+/** Runs the real Octokit GraphQL client, so responses with `errors` throw its own error type. */
+async function graphQlRepository(
+  respond: (query: string) => { status?: number; [key: string]: unknown }
+) {
+  const queries: string[] = [];
+  const provider = createProvider({
+    createOctokit: () =>
+      new Octokit({
+        request: {
+          fetch: async (_url: string, init: { body: string }) => {
+            const { query } = JSON.parse(init.body) as { query: string };
+            queries.push(query);
+            const { status = 200, ...body } = respond(query);
+            return new Response(JSON.stringify(body), {
+              status,
+              headers: { 'content-type': 'application/json' },
+            });
+          },
+        },
+      }),
+  });
+  return { context: await repository(provider), queries };
 }
 
 function fakeOctokit(graphql: (...args: never[]) => Promise<unknown>): Octokit {

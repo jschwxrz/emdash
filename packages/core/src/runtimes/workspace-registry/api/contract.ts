@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { workspaceAttachmentsContract } from '#services/attachments/api';
 import {
   activateWorkspaceErrorSchema,
+  approveTeamConfigErrorSchema,
   cleanArtifactsErrorSchema,
   createWorkspaceErrorSchema,
   createWorktreeErrorSchema,
@@ -15,6 +16,7 @@ import {
 } from './errors';
 import {
   activateWorkspaceInputSchema,
+  approveTeamConfigInputSchema,
   cleanArtifactsInputSchema,
   createWorkspaceInputSchema,
   createWorktreeInputSchema,
@@ -28,6 +30,7 @@ import {
   projectConfigStateSchema,
   refreshWorkspacesInputSchema,
   retryStepInputSchema,
+  revokeTeamConfigApprovalInputSchema,
   runScriptInputSchema,
   updateWorktreeInputSchema,
   workspaceRecordSchema,
@@ -96,6 +99,25 @@ export const workspaceRegistryContract = defineContract({
     error: workspaceNotFoundErrorSchema,
   }),
 
+  /**
+   * Approves the commands in the project root's `.emdash.json` on this host. Compare-and-set:
+   * the file is read again, and the approval is refused when it cannot be read or parsed or
+   * when its commands no longer match `digest`. Approval ends when those commands change; it
+   * does not cover scripts or programs the commands call. Added in protocol 13.7.
+   */
+  approveTeamConfig: fallible({
+    input: approveTeamConfigInputSchema,
+    data: projectConfigStateSchema,
+    error: approveTeamConfigErrorSchema,
+  }),
+
+  /** Withdraws the approval; commands already running are not stopped. Added in 13.7. */
+  revokeTeamConfigApproval: fallible({
+    input: revokeTeamConfigApprovalInputSchema,
+    data: projectConfigStateSchema,
+    error: workspaceNotFoundErrorSchema,
+  }),
+
   /** One-time, only-if-absent import of legacy desktop lifecycle settings. */
   importLegacyLifecycleSettings: fallible({
     input: importLegacyLifecycleSettingsInputSchema,
@@ -106,9 +128,10 @@ export const workspaceRegistryContract = defineContract({
   /**
    * Register an existing path. Kind is host-detected; registering a worktree of an
    * unregistered repository auto-registers the parent (adopted). Replay: same id + same
-   * path is a no-op success; a different path under the same id is an
+   * path succeeds with the existing record; a different path under the same id is an
    * immutable-field-mismatch; the same path under a different id returns the
-   * canonical existing record as success.
+   * canonical existing record as success. A replay re-inspects the path and updates the
+   * record when it was missing or changed kind; otherwise it is a no-op.
    */
   createWorkspace: fallible({
     input: createWorkspaceInputSchema,

@@ -102,6 +102,43 @@ describe('user close lifecycle', () => {
   );
 });
 
+describe('after dispose', () => {
+  it('releases a tab once when its close is confirmed after dispose', async () => {
+    let confirm: (value: boolean) => void = () => {};
+    const confirmation = new Promise<boolean>((resolve) => {
+      confirm = resolve;
+    });
+    const { pane, resources, tabId } = setup(() => confirmation);
+    pane.requestCloseTab(tabId);
+    pane.dispose();
+    confirm(true);
+    await confirmation;
+    expect(resources[0].dispose).toHaveBeenCalledOnce();
+    expect(resources[0].onClose).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ['dispose', (pane: PaneStore) => pane.dispose()],
+    [
+      'retargetEntry',
+      (pane: PaneStore) => pane.retargetEntry(pane.tabOrder[0], { state: { id: 'renamed' } }),
+    ],
+    ['reopenClosedTab', (pane: PaneStore) => pane.reopenClosedTab()],
+    ['openWithState', (pane: PaneStore) => pane.openWithState('test', { id: 'late' })],
+    ['restoreSnapshot', (pane: PaneStore) => pane.restoreSnapshot(pane.snapshot)],
+  ])('%s neither creates a resource nor releases one again', (_name, call) => {
+    const { pane, resources } = setup();
+    pane.open('test', { id: 'second' });
+    pane.closeTab(pane.activeTabId!);
+    pane.dispose();
+
+    call(pane);
+
+    expect(resources).toHaveLength(2);
+    for (const resource of resources) expect(resource.dispose).toHaveBeenCalledOnce();
+  });
+});
+
 describe('reopen closed tab', () => {
   function fileRegistry() {
     const init = vi.fn<(path: string) => void>();
@@ -124,7 +161,7 @@ describe('reopen closed tab', () => {
   }
 
   function pathsOf(pane: PaneStore): string[] {
-    return pane.entriesOfKind<TabEntry<{ path: string }>>('file').map((entry) => entry.state.path);
+    return pane.tabOrder.map((id) => (pane.entries.get(id)!.state as { path: string }).path);
   }
 
   function initCount(init: ReturnType<typeof fileRegistry>['init'], path: string): number {
@@ -212,5 +249,34 @@ describe('reopen closed tab', () => {
     pane.reopenClosedTab();
     expect(pathsOf(pane)).toEqual(['/w/a.ts']);
     expect(pane.activeTabId).toBe(tabId);
+  });
+});
+
+describe('tab rename', () => {
+  it('passes the new name to the provider, and only offers rename to kinds that have it', () => {
+    const rename = vi.fn();
+    const kind = (name: string, extra: object = {}) => ({
+      kind: name,
+      resourceKey: () => name,
+      initialize: () => ({ dispose: vi.fn() }),
+      dispose() {},
+      TabBarItem: () => null,
+      TabBarItemDragPreview: () => null,
+      TabContent: () => null,
+      ...extra,
+    });
+    const pane = new PaneStore(createTabRegistry([kind('chat', { rename }), kind('diff')]), {
+      viewId: 'test-view',
+    });
+    panes.push(pane);
+    pane.openKind('chat', {});
+    const chat = pane.resolvedTabs[0]!;
+    expect(pane.canRenameActiveTab()).toBe(true);
+
+    pane.commitRename(chat.tabId, 'New name');
+    expect(rename).toHaveBeenCalledExactlyOnceWith(chat.resource, 'New name');
+
+    pane.openKind('diff', {});
+    expect(pane.canRenameActiveTab()).toBe(false);
   });
 });

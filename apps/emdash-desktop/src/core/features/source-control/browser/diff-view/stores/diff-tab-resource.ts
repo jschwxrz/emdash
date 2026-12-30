@@ -31,15 +31,9 @@ export interface DiffPayload {
 /**
  * Domain resource for a single open diff tab.
  *
- * Replaces DiffTabStore. The identity fields (tabId, kind, isPreview) live on
- * TabEntry; this class holds only the live/mutable diff state.
- *
- * Holds tabId so that DiffTabLifecycleStore can call pane.closeTab(resource.tabId).
+ * Holds the live and mutable diff state for one tab.
  */
 export class DiffTabResource implements TabResource {
-  /** Provided so lifecycle stores can close/transition by tabId. */
-  readonly tabId: string;
-
   readonly path: GitFilePath;
   viewMode: DiffViewMode = 'diff';
   renderer: DiffRendererData;
@@ -56,8 +50,7 @@ export class DiffTabResource implements TabResource {
   private readonly _manager: DiffTabManager | null;
   private readonly _handle: TabHandle | null;
 
-  constructor(tabId: string, payload: DiffPayload, manager?: DiffTabManager, handle?: TabHandle) {
-    this.tabId = tabId;
+  constructor(payload: DiffPayload, manager?: DiffTabManager, handle?: TabHandle) {
     this.path = payload.path;
     this._manager = manager ?? null;
     this._handle = handle ?? null;
@@ -86,7 +79,6 @@ export class DiffTabResource implements TabResource {
       status: observable,
       setViewMode: action,
       transition: action,
-      updateStatus: action,
     });
 
     this._manager?.acquire(this);
@@ -112,7 +104,7 @@ export class DiffTabResource implements TabResource {
 
   /**
    * Transitions this diff tab between 'disk' and 'staged' groups in-place.
-   * Called by DiffTabLifecycleStore when a file moves between the staged/unstaged lists.
+   * Called by DiffTabManager when a file moves between the staged/unstaged lists.
    */
   transition(
     newGroup: 'disk' | 'staged',
@@ -129,11 +121,14 @@ export class DiffTabResource implements TabResource {
     this.commitModifiedSha = undefined;
     this.status = status;
     this.renderer = resolveDiffRenderer(this.path);
-  }
-
-  /** Update the status field without changing diff group/refs. */
-  updateStatus(status: GitChangeStatus | undefined): void {
-    this.status = status;
+    // The tab engine dedupes, selects and restores by this state, so it has to follow.
+    const state: DiffPayload = {
+      path: this.path,
+      diffGroup: newGroup,
+      originalRef: newOriginalRef,
+      status,
+    };
+    this._handle?.updateState(state);
   }
 
   toActiveFile(): ActiveFile {

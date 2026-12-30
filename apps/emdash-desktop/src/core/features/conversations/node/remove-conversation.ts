@@ -1,5 +1,6 @@
 import { hostRefFromParts } from '@emdash/core/primitives/host/api';
 import {
+  conversationTmuxSessionIdentity,
   executeConversationRemoval,
   tombstoneConversationForRemoval,
   type ConversationRemovalBroker,
@@ -12,18 +13,22 @@ import { reconcileSweepTriggers } from '@core/services/reconcile-sweep/node/reco
 /**
  * User-initiated conversation deletion (ADR 0006): against a reachable host the
  * removal verb runs in the foreground — kill any live session, delete the host index
- * row — and the mirror row untracks immediately (today's UX). Against an unreachable
- * host the deletion no longer queues anywhere: the mirror row is marked with a durable
- * deletion tombstone and stays visible as the pending state; the reconcile sweep
- * executes the same verb once the host is reachable.
+ * row — and the mirror row untracks immediately. Against an unreachable host the mirror
+ * row is marked with a durable deletion tombstone and stays visible as the pending
+ * state; the reconcile sweep executes the same verb once the host is reachable.
  */
 export async function removeConversationOrTombstone(
   db: AppDb,
   runtimes: ConversationRemovalBroker,
-  row: Pick<ConversationRow, 'id' | 'location' | 'sshConnectionId'>
+  row: Pick<ConversationRow, 'id' | 'projectId' | 'taskId' | 'location' | 'sshConnectionId'>
 ): Promise<'removed' | 'tombstoned'> {
   const host = hostRefFromParts(row.location, row.sshConnectionId);
-  const outcome = await executeConversationRemoval(runtimes, host, row.id);
+  const outcome = await executeConversationRemoval(
+    runtimes,
+    host,
+    row.id,
+    conversationTmuxSessionIdentity(row)
+  );
   if (typeof outcome !== 'string') {
     throw new Error(
       `Failed to delete conversation ${row.id} on its host: ${outcome.failed.message}`

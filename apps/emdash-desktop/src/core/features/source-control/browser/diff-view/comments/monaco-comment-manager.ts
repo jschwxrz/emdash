@@ -11,7 +11,8 @@ const COMMENT_ZONE_HEIGHT_PX = 140 + 24;
 
 interface MonacoCommentManagerOptions {
   getComments: () => DraftComment[];
-  onAddComment: (lineNumber: number, content: string, lineContent?: string) => void | Promise<void>;
+  /** Returns false when the comment was refused; its text then stays in the open input. */
+  onAddComment: (lineNumber: number, content: string, lineContent?: string) => boolean;
   onEditComment: (id: string, content: string) => void | Promise<void>;
   onDeleteComment: (id: string) => void | Promise<void>;
 }
@@ -30,7 +31,6 @@ export class MonacoCommentManager {
     { zoneId: string; root: Root; domNode: HTMLElement; lineNumber: number }
   > = new Map();
 
-  private decorationIds: string[] = [];
   private hoveredLine: number | null = null;
 
   private hoverWidgetHandle: GlyphWidgetHandle | null = null;
@@ -168,8 +168,6 @@ export class MonacoCommentManager {
       comments.map((comment) => [comment.id, comment])
     );
 
-    this.decorationIds = modifiedEditor.deltaDecorations(this.decorationIds, []);
-
     modifiedEditor.changeViewZones((accessor) => {
       for (const [commentId, zoneInfo] of Array.from(this.viewZoneRoots.entries())) {
         if (!nextById.has(commentId)) {
@@ -182,7 +180,6 @@ export class MonacoCommentManager {
       for (const comment of comments) {
         const existing = this.viewZoneRoots.get(comment.id);
         if (existing) {
-          existing.domNode.dataset.lineNumber = String(comment.lineNumber);
           existing.domNode.style.padding = '12px';
           existing.domNode.style.boxSizing = 'border-box';
           existing.domNode.className = 'comment-view-zone bg-muted/40 border border-border';
@@ -221,7 +218,6 @@ export class MonacoCommentManager {
         domNode.style.position = 'relative';
         domNode.style.zIndex = '10';
         domNode.style.width = '100%';
-        domNode.dataset.lineNumber = String(comment.lineNumber);
 
         const root = createRoot(domNode);
         root.render(
@@ -275,9 +271,8 @@ export class MonacoCommentManager {
     this.inputRoot.render(
       React.createElement(CommentInput, {
         lineNumber,
-        onSubmit: async (content) => {
-          await this.options.onAddComment(lineNumber, content, lineContent);
-          this.hideInput();
+        onSubmit: (content) => {
+          if (this.options.onAddComment(lineNumber, content, lineContent)) this.hideInput();
         },
         onCancel: () => this.hideInput(),
       })
@@ -346,7 +341,6 @@ export class MonacoCommentManager {
     this.hideInput();
 
     const modifiedEditor = this.editor.getModifiedEditor();
-    this.decorationIds = modifiedEditor.deltaDecorations(this.decorationIds, []);
 
     modifiedEditor.changeViewZones((accessor) => {
       for (const zone of this.viewZoneRoots.values()) {

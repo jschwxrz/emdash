@@ -41,6 +41,47 @@ describe('planExecutableLaunch', () => {
     });
   });
 
+  it('preserves an already quoted command for POSIX and Windows shell paths', () => {
+    const commandLine = '"echo hello"';
+
+    expect(
+      planShellLaunch({
+        platform: 'linux',
+        commandLine,
+        env: {},
+      })
+    ).toEqual({ kind: 'argv', executable: '/bin/sh', argv: ['-c', commandLine] });
+
+    expect(
+      planShellLaunch({
+        platform: 'win32',
+        commandLine,
+        env: { ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
+      })
+    ).toEqual({
+      kind: 'windows-command-line',
+      executable: 'C:\\Windows\\System32\\cmd.exe',
+      rawArguments: '/d /s /c ""echo hello""',
+    });
+
+    expect(
+      planShellLaunch({
+        platform: 'win32',
+        commandLine,
+        env: {},
+        shellProfile: {
+          executable: 'C:\\Program Files\\PowerShell\\pwsh.exe',
+          family: 'powershell',
+          commandArgs: ['-Command'],
+        },
+      })
+    ).toEqual({
+      kind: 'argv',
+      executable: 'C:\\Program Files\\PowerShell\\pwsh.exe',
+      argv: ['-Command', commandLine],
+    });
+  });
+
   it('resolves an npm-style cmd shim from a quoted mixed-case Path', () => {
     const provider = 'C:\\Program Files\\npm shims\\provider.CMD';
     const plan = planExecutableLaunch({
@@ -61,7 +102,7 @@ describe('planExecutableLaunch', () => {
         'space trailing\\',
         'ユニコード',
         '/c',
-        'x & echo injected',
+        'x & echo y',
       ],
       cwd: 'C:\\Work Space',
       env: {
@@ -77,7 +118,7 @@ describe('planExecutableLaunch', () => {
         kind: 'windows-command-line',
         executable: 'C:\\Windows\\System32\\cmd.exe',
         rawArguments:
-          '/d /s /c ""C:\\Program Files\\npm shims\\provider.CMD" "" "hello world" "embedded^"quote" "%%TOKEN%%" "bang^^!" "caret^^" "ampersand^&" "pipe^|" "less^<" "greater^>" "^(parentheses^)" "space trailing\\" ユニコード /c "x ^& echo injected""',
+          '/e:ON /v:OFF /d /c ""C:\\Program Files\\npm shims\\provider.CMD" "" "hello world" "embedded""quote" "%%cd:~,%"T"OKEN%%cd:~,%" "bang!" "caret^" "ampersand&" "pipe|" "less<" "greater>" "(parentheses)" "space trailing\\\\" "ユニコード" "/c" "x & echo y""',
       },
       cwd: 'C:\\Work Space',
       diagnostics: [],
@@ -121,6 +162,22 @@ describe('planExecutableLaunch', () => {
     expect(plan).toMatchObject({
       invocation: { kind: 'argv', executable: bare, argv: ['run'] },
       diagnostics: [],
+    });
+  });
+
+  it('preserves an unresolved command as a direct spawn failure', () => {
+    const plan = planExecutableLaunch({
+      platform: 'win32',
+      command: 'missing-provider',
+      args: ['a&b', '%PATH%', 'a\\"b', 'trailing\\'],
+      env: { ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
+      fileExists: () => false,
+    });
+
+    expect(plan.invocation).toEqual({
+      kind: 'argv',
+      executable: 'missing-provider',
+      argv: ['a&b', '%PATH%', 'a\\"b', 'trailing\\'],
     });
   });
 
@@ -320,7 +377,7 @@ describe('planExecutableLaunch', () => {
       },
     });
 
-    expect(plan.invocation).toMatchObject({ executable: 'git' });
+    expect(plan.invocation).toMatchObject({ executable: 'git', kind: 'argv' });
     expect(plan.diagnostics).toEqual([{ type: 'command-not-found', command: 'git' }]);
     expect(candidates).toEqual([
       'C:\\Tools\\git.COM',

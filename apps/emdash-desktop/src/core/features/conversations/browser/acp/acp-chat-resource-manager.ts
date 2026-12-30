@@ -15,7 +15,6 @@ type Entry = {
 /**
  * Per-task ref-counted manager for AcpChatStore instances.
  *
- * Replaces acpChatRegistry for tab-lifecycle purposes.
  * Each distinct conversationId is ref-counted; the store is disposed
  * after GRACE_MS once the last retain is released.
  */
@@ -69,6 +68,11 @@ export class AcpChatResourceManager {
       } finally {
         e.store.dispose();
         this._entries.delete(conversationId);
+        // Empty, it holds nothing: the next chat of the task gets a new one. Leaving this to the
+        // grace period, not to task teardown, keeps an unsaved queued edit over a quick reopen.
+        if (this._entries.size === 0 && _registry.get(this.taskId) === this) {
+          _registry.delete(this.taskId);
+        }
       }
     }, GRACE_MS);
   }

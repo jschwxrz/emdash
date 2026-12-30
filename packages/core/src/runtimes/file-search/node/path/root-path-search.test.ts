@@ -1,11 +1,11 @@
-import { ok } from '@emdash/shared';
+import path from 'node:path';
 import { createConcurrencyLimiter, createScope } from '@emdash/shared/concurrency';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { DEFAULT_SEARCH_EXCLUDE, ExclusionPolicy } from '#primitives/exclusion-policy/api';
 import type { HostAbsolutePath } from '#primitives/path/api';
-import type { IWatchService } from '#services/fs-watch/api';
-import { DefaultFileSearchExclusions } from '../exclusions';
+import { hostAbsolutePathFromNative } from '../native-paths';
 import { createRegisteredRoot } from '../root/registered-root';
-import { hostPath as absolute } from '../testing/paths';
+import { NoopWatchService } from '../testing/watch';
 import type {
   PathIndexBuild,
   PathIndexEntry,
@@ -21,11 +21,13 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
+const WORKSPACE = path.resolve('/workspace');
+
 describe('searchRootPaths', () => {
   it('maps expected scan and store failures while throwing invariant failures', async () => {
-    const root = absolute('/workspace');
+    const root = hostAbsolutePathFromNative(WORKSPACE);
     const missing = Object.assign(new Error('gone'), { code: 'ENOENT' });
-    const failedScan = createRoot('/workspace', { scanner: new FailingScanner(missing) });
+    const failedScan = createRoot(WORKSPACE, { scanner: new FailingScanner(missing) });
     await vi.waitFor(() => {
       expect(searchRootPaths(failedScan.root, pathInput(root), failedScan.store)).toMatchObject({
         success: false,
@@ -37,7 +39,7 @@ describe('searchRootPaths', () => {
     const busyStore = new FakePathIndexStore(() => {
       throw busy;
     });
-    const busyRoot = createRoot('/workspace', { store: busyStore }).root;
+    const busyRoot = createRoot(WORKSPACE, { store: busyStore }).root;
     await waitForPublished(busyStore);
     expect(searchRootPaths(busyRoot, pathInput(root), busyStore)).toMatchObject({
       success: false,
@@ -48,7 +50,7 @@ describe('searchRootPaths', () => {
     const brokenStore = new FakePathIndexStore(() => {
       throw invariant;
     });
-    const brokenRoot = createRoot('/workspace', { store: brokenStore }).root;
+    const brokenRoot = createRoot(WORKSPACE, { store: brokenStore }).root;
     await waitForPublished(brokenStore);
     expect(() => searchRootPaths(brokenRoot, pathInput(root), brokenStore)).toThrow(invariant);
   });
@@ -96,14 +98,6 @@ class FailingScanner implements PathScanner {
   }
 }
 
-class NoopWatchService implements IWatchService {
-  watch() {
-    return { ready: async () => ok(undefined), release: async () => {} };
-  }
-
-  async dispose(): Promise<void> {}
-}
-
 function createRoot(
   rootPath: string,
   options: { store?: FakePathIndexStore; scanner?: PathScanner } = {}
@@ -116,7 +110,7 @@ function createRoot(
     indexStore: store,
     watcher: new NoopWatchService(),
     scanner: options.scanner ?? new EmptyScanner(),
-    exclusions: new DefaultFileSearchExclusions({ caseSensitive: true }),
+    exclusions: new ExclusionPolicy(DEFAULT_SEARCH_EXCLUDE, { caseSensitive: true }),
     exclusionsFingerprint: '[]',
     scope,
     scanLimiter: createConcurrencyLimiter(1),

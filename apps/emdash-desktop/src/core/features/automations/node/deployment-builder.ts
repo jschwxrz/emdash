@@ -1,4 +1,3 @@
-import { emdashConfigSchema } from '@emdash/core/primitives/emdash-config/api';
 import type { HostRef } from '@emdash/core/primitives/host/api';
 import { hostFileRef } from '@emdash/core/primitives/path/api';
 import type { AutomationDeployment } from '@emdash/core/runtimes/automations/api';
@@ -8,14 +7,14 @@ import { storedGitSettingsFromRow } from '@core/features/projects/api/node/setti
 import type { Automation, AutomationDefinitionError } from '@core/primitives/automations/api';
 import { getLocalTimeZone } from '@core/primitives/automations/api';
 import { hostPathFromNative } from '@core/primitives/desktop-runtime/api';
-import { resolveEffectiveSettings, type RepoFacts } from '@core/primitives/project-settings/api';
+import { resolveEffectiveGitSettings, type RepoFacts } from '@core/primitives/project-settings/api';
 import { projectHostRef, type Project } from '@core/primitives/projects/api';
 import type { AppDb } from '@core/services/app-db/node/db';
 import { projectSettings } from '@core/services/app-db/node/schema';
+import { runtimeUnavailable } from './runtime-unavailable';
 
 type DeploymentProjectSettings = {
   baseRemote: string | null;
-  preservePatterns: string[];
   pushRemote: string | null;
   stalePushRemote: string | null;
 };
@@ -111,7 +110,8 @@ async function buildAutomationDeploymentOnce(
         repository: hostFileRef(projectHost, hostPathFromNative(project.path)),
         worktreePoolPath: hostPathFromNative(pool.data),
         baseRemote,
-        preservePatterns: settings.preservePatterns,
+        // The host resolves its own patterns when it creates the worktree.
+        preservePatterns: [],
         git: {
           kind: 'create-branch',
           fromBranch: taskWorkspace.git.fromBranch,
@@ -124,7 +124,7 @@ async function buildAutomationDeploymentOnce(
         repository: hostFileRef(projectHost, hostPathFromNative(project.path)),
         worktreePoolPath: hostPathFromNative(pool.data),
         baseRemote,
-        preservePatterns: settings.preservePatterns,
+        preservePatterns: [],
         git: { kind: 'use-branch', branchName: taskWorkspace.git.branchName },
       };
     } else {
@@ -200,13 +200,6 @@ async function buildAutomationDeploymentOnce(
   });
 }
 
-function runtimeUnavailable(error: unknown): AutomationDefinitionError {
-  return {
-    type: 'runtime-unavailable',
-    message: error instanceof Error ? error.message : String(error),
-  };
-}
-
 /**
  * Effective base/push remote for a deployment through the blessed resolver
  * (spec: github-git-settings §2) over the stored row (migrated in memory,
@@ -219,35 +212,27 @@ async function loadDeploymentProjectSettings(
   project: Project
 ): Promise<DeploymentProjectSettings> {
   const [row] = await dependencies.db
-    .select({
-      base: projectSettings.baseProjectSettingsJson,
-      shareable: projectSettings.shareableProjectSettingsJson,
-    })
+    .select({ base: projectSettings.baseProjectSettingsJson })
     .from(projectSettings)
     .where(eq(projectSettings.projectId, project.id))
     .limit(1);
 
   const facts = await dependencies.getRepoFacts(project);
   let stored = {};
-  let preservePatterns: string[] = [];
   if (row) {
     try {
       stored = storedGitSettingsFromRow(row.base, facts);
-      preservePatterns = emdashConfigSchema.parse(JSON.parse(row.shareable)).preservePatterns ?? [];
     } catch {
       stored = {};
     }
   }
 
-  const effective = resolveEffectiveSettings(
-    // The worktree pool comes from resolveWorktreePool, so the resolver's
-    // worktreeRoot output is unused here.
-    { project: stored, builtInWorktreeRoot: '' },
+  const effective = resolveEffectiveGitSettings(
+    stored,
     facts ?? { remotes: [], localBranches: [] }
   );
   return {
     baseRemote: effective.baseRemote.value,
-    preservePatterns,
     pushRemote: effective.pushRemote.value,
     stalePushRemote:
       effective.pushRemote.provenance.kind === 'broken-setting'

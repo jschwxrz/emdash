@@ -1,0 +1,1 @@
+ALTER TABLE `orchestration_watches` ADD `pending_launch` text;

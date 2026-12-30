@@ -18,6 +18,7 @@ import {
   conversationConfig,
   conversationDeletionTombstone,
 } from '@core/primitives/conversations/api';
+import { conversationLaunch } from '@core/primitives/conversations/api/conversation-launch';
 import { linkedIssue } from '@core/primitives/linked-issues/api';
 import { providerAccountMeta } from '@core/primitives/provider-accounts/api';
 import { sshConnectionMetadata } from '@core/primitives/ssh/api';
@@ -249,6 +250,7 @@ export const orchestrationWatches = sqliteTable(
     targetTaskId: text('target_task_id'),
     targetWorkspaceId: text('target_workspace_id'),
     targetWorkspacePath: text('target_workspace_path'),
+    pendingLaunch: versionedJsonColumn(conversationLaunch)('pending_launch'),
     targetGeneration: text('target_generation'),
     // ACP control turns drive cancellation. Transcript turns may have different
     // indices after provider replay or background activity.
@@ -657,18 +659,10 @@ export type SshConnectionInsert = typeof sshConnections.$inferInsert;
 export type ProjectRow = typeof projects.$inferSelect;
 export type AutomationRow = typeof automations.$inferSelect;
 export type AutomationRunRow = typeof automationRuns.$inferSelect;
-export type ProjectSettingsRow = typeof projectSettings.$inferSelect;
-export type ProjectSettingsInsert = typeof projectSettings.$inferInsert;
 export type TaskRow = typeof tasks.$inferSelect;
 export type ConversationRow = typeof conversations.$inferSelect;
 export type ConversationInsert = typeof conversations.$inferInsert;
-export type TerminalRow = typeof terminals.$inferSelect;
-export type KvRow = typeof kv.$inferSelect;
-export type KvInsert = typeof kv.$inferInsert;
-export type AppSecretRow = typeof appSecrets.$inferSelect;
-export type AppSecretInsert = typeof appSecrets.$inferInsert;
 export type ProviderAccountRow = typeof providerAccounts.$inferSelect;
-export type ProviderAccountInsert = typeof providerAccounts.$inferInsert;
 export type WorkspaceRow = typeof workspaces.$inferSelect;
 export type WorkspaceInsert = typeof workspaces.$inferInsert;
 

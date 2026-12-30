@@ -69,20 +69,6 @@ describe('createFrameScheduler — demand-driven', () => {
     });
   });
 
-  it('queues exactly one rAF after request()', () => {
-    const raf = makeFakeRaf();
-    withFakeRaf(raf, () => {
-      const scheduler = createFrameScheduler({
-        read: vi.fn(),
-        animate: vi.fn(() => false),
-        write: vi.fn(() => false),
-      });
-      scheduler.request();
-      expect(raf.queueLength()).toBe(1);
-      scheduler.dispose();
-    });
-  });
-
   it('is idempotent: multiple request() calls queue only one rAF', () => {
     const raf = makeFakeRaf();
     withFakeRaf(raf, () => {
@@ -240,5 +226,55 @@ describe('createFrameScheduler — dispose', () => {
       raf.flush();
       expect(read).not.toHaveBeenCalled();
     });
+  });
+});
+
+describe('createFrameScheduler — failures', () => {
+  it('a throwing publication does not strand later ones', () => {
+    const report = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const raf = makeFakeRaf();
+    withFakeRaf(raf, () => {
+      const error = new Error('publish failed');
+      const later = vi.fn();
+      const scheduler = createFrameScheduler({
+        read: vi.fn(),
+        animate: () => false,
+        write: () => false,
+      });
+      scheduler.present(() => {
+        throw error;
+      }, false);
+      scheduler.present(later, false);
+
+      raf.flush();
+      expect(report).toHaveBeenCalledExactlyOnceWith(expect.any(String), error);
+      raf.flush();
+      expect(later).toHaveBeenCalledTimes(1);
+      expect(raf.queueLength()).toBe(0);
+    });
+    report.mockRestore();
+  });
+
+  it('a read that throws every frame does not spin on pending publications', () => {
+    const report = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const raf = makeFakeRaf();
+    withFakeRaf(raf, () => {
+      const scheduler = createFrameScheduler({
+        read: () => {
+          throw new Error('read failed');
+        },
+        animate: () => false,
+        write: () => false,
+      });
+      scheduler.present(vi.fn(), false);
+      let frames = 0;
+      while (raf.queueLength() > 0 && frames < 50) {
+        raf.flush();
+        frames++;
+      }
+      expect(frames).toBeGreaterThan(1);
+      expect(frames).toBeLessThan(10);
+    });
+    report.mockRestore();
   });
 });

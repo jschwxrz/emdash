@@ -1,4 +1,3 @@
-// Verbatim source of the Amp emdash hook plugin, embedded as a string constant.
 // This file is intentionally kept as plain TypeScript so it can be inlined at runtime
 // without a bundler asset pipeline.
 export const AMP_PLUGIN_CONTENT = `\
@@ -21,6 +20,7 @@ async function notifyEmdash(eventType: 'start' | 'stop' | 'session', body: Recor
         'X-Emdash-Event-Type': eventType,
       },
       body: JSON.stringify(body),
+      signal: AbortSignal.timeout(2000),
     });
   } catch {
     // Emdash may not be running when Amp is launched directly; ignore hook failures.

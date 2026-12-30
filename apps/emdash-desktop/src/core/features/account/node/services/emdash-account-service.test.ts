@@ -58,7 +58,15 @@ describe('EmdashAccountService', () => {
     service = new EmdashAccountService(
       new AccountSessionStore(
         {
-          get: (...args) => mockKvGet(...args),
+          // Like the app database store, `get` hides read failures as a missing value.
+          get: async (...args) => {
+            try {
+              return await mockKvGet(...args);
+            } catch {
+              return null;
+            }
+          },
+          getOrThrow: (...args) => mockKvGet(...args),
           setOrThrow: (...args) => mockKvSet(...args),
         },
         {
@@ -110,7 +118,7 @@ describe('EmdashAccountService', () => {
         lastValidated: '2026-01-01',
       });
 
-      unwrapResult(await service.loadSessionToken());
+      unwrapResult(await service.initialize());
       const session = unwrapResult(await service.getSession());
 
       expect(session.user).toEqual({
@@ -123,11 +131,38 @@ describe('EmdashAccountService', () => {
     });
   });
 
-  describe('loadSessionToken()', () => {
-    it('loads token from credential store', async () => {
+  describe('profile read failures', () => {
+    const profile = {
+      hasAccount: true,
+      userId: 'u1',
+      username: 'test',
+      avatarUrl: '',
+      email: '',
+      lastValidated: '2026-01-01',
+    };
+
+    it('profile read failure is an error, not signed out', async () => {
       mockCredGet.mockResolvedValue(ok('token-123'));
-      unwrapResult(await service.loadSessionToken());
-      expect(mockCredGet).toHaveBeenCalled();
+      mockKvGet.mockResolvedValue(profile);
+      unwrapResult(await service.initialize());
+      mockKvGet.mockRejectedValueOnce(new Error('database locked'));
+
+      expect(unwrapError(await service.getSession())).toMatchObject({
+        type: 'session_persistence_failed',
+        message: 'database locked',
+      });
+
+      expect(unwrapResult(await service.getSession()).isSignedIn).toBe(true);
+    });
+
+    it('keeps the session signed in when the profile cannot be read at startup', async () => {
+      mockCredGet.mockResolvedValue(ok('token-123'));
+      mockKvGet.mockRejectedValueOnce(new Error('database locked'));
+      mockKvGet.mockResolvedValue(profile);
+
+      expect((await service.initialize()).success).toBe(false);
+
+      expect(unwrapResult(await service.getSession()).isSignedIn).toBe(true);
     });
   });
 
@@ -149,7 +184,9 @@ describe('EmdashAccountService', () => {
 
       const result = unwrapResult(await service.signIn());
 
-      expect(mockExecuteOAuthFlow).toHaveBeenCalledWith(expect.objectContaining({}));
+      expect(mockExecuteOAuthFlow).toHaveBeenCalledWith(
+        expect.objectContaining({ extraParams: { provider_id: 'github' } })
+      );
       expect(mockCredSet).toHaveBeenCalledWith('session-abc');
       expect(mockKvSet).toHaveBeenCalledWith(
         'profile',
@@ -158,20 +195,6 @@ describe('EmdashAccountService', () => {
       expect(result).toEqual({
         user: oauthResponse.user,
       });
-    });
-
-    it('passes provider as extraParam when specified', async () => {
-      const oauthResponse = {
-        sessionToken: 'session-abc',
-        accessToken: 'ghp_123',
-        providerId: 'github',
-        user: { userId: 'u1', username: 'test', avatarUrl: '', email: '' },
-      };
-      mockExecuteOAuthFlow.mockResolvedValue(oauthResponse);
-
-      unwrapResult(await service.signIn('github'));
-
-      expect(mockExecuteOAuthFlow).toHaveBeenCalledWith(expect.objectContaining({}));
     });
 
     it('stores the provider token when the auth server issues one', async () => {
@@ -234,22 +257,22 @@ describe('EmdashAccountService', () => {
       );
     });
 
-    it('returns a typed error when provider token persistence fails', async () => {
-      const oauthResponse = {
+    it('provider token failure still signs in', async () => {
+      const accountChanged = vi.fn();
+      service.on('accountChanged', accountChanged);
+      const user = { userId: 'u1', username: 'test', avatarUrl: '', email: 'a@b.com' };
+      mockExecuteOAuthFlow.mockResolvedValue({
         sessionToken: 'session-abc',
         accessToken: 'ghp_123',
         providerId: 'github',
-        user: { userId: 'u1', username: 'test', avatarUrl: '', email: '' },
-      };
-      mockExecuteOAuthFlow.mockResolvedValue(oauthResponse);
+        user,
+      });
       mockDispatch.mockRejectedValueOnce(new Error('secure storage failed'));
 
-      const error = unwrapError(await service.signIn());
-      expect(error).toMatchObject({
-        type: 'provider_token_persistence_failed',
-        provider: 'github',
-        message: 'secure storage failed',
-      });
+      const result = unwrapResult(await service.signIn());
+
+      expect(result).toEqual({ user, providerTokenWarning: 'secure storage failed' });
+      expect(accountChanged).toHaveBeenCalledExactlyOnceWith('test', 'u1', 'a@b.com');
     });
 
     it('signs in only with GitHub: other providers can only be linked', async () => {
@@ -342,38 +365,6 @@ describe('EmdashAccountService', () => {
           login: 'octocat',
           avatarUrl: 'https://avatars.githubusercontent.com/u/84',
         },
-      });
-    });
-
-    it('reports when the linked provider account already exists', async () => {
-      mockCredGet.mockResolvedValue(ok('session-abc'));
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({ accountLinkState: 'account-link-state' }),
-      });
-      const providerAccount = {
-        providerId: 'github',
-        providerAccountId: '84',
-        host: 'github.com',
-        login: 'octocat',
-        avatarUrl: 'https://avatars.githubusercontent.com/u/84',
-      };
-      mockExecuteOAuthFlow.mockResolvedValue({
-        accessToken: 'ghp_linked',
-        providerId: 'github',
-        providerAccount,
-      });
-      mockDispatch.mockResolvedValueOnce({
-        providerAccountStatus: 'updated',
-        providerAccount,
-      });
-
-      const result = unwrapResult(await service.linkProviderAccount());
-
-      expect(result).toEqual({
-        provider: 'github',
-        providerAccountStatus: 'updated',
-        providerAccount,
       });
     });
 
@@ -683,6 +674,83 @@ describe('EmdashAccountService', () => {
     });
   });
 
+  describe('submitFeedback()', () => {
+    const feedback = { content: 'Hello', files: [] };
+
+    it('requires an Emdash session without contacting the auth server', async () => {
+      expect(unwrapError(await service.submitFeedback(feedback))).toMatchObject({
+        type: 'not_signed_in',
+      });
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    it('sends the feedback with the session token', async () => {
+      mockCredGet.mockResolvedValue(ok('session-abc'));
+      mockFetch.mockResolvedValueOnce(Response.json({ ok: true }));
+
+      unwrapResult(await service.submitFeedback(feedback));
+
+      expect(mockFetch).toHaveBeenCalledExactlyOnceWith(
+        'https://auth.test.emdash.sh/api/v1/feedback',
+        expect.objectContaining({
+          method: 'POST',
+          headers: { Authorization: 'Bearer session-abc' },
+          body: expect.any(FormData),
+        })
+      );
+    });
+
+    it('clears an expired Emdash session', async () => {
+      const accountCleared = vi.fn();
+      service.on('accountCleared', accountCleared);
+      mockCredGet.mockResolvedValue(ok('session-abc'));
+      mockFetch.mockResolvedValueOnce(Response.json({ ok: false }, { status: 401 }));
+
+      expect(unwrapError(await service.submitFeedback(feedback))).toMatchObject({
+        type: 'session_expired',
+      });
+
+      expect(mockCredClear).toHaveBeenCalledTimes(1);
+      expect(accountCleared).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps a session that replaced the rejected one while sending', async () => {
+      const accountCleared = vi.fn();
+      service.on('accountCleared', accountCleared);
+      mockCredGet.mockResolvedValue(ok('session-old'));
+      let respond!: (response: Response) => void;
+      mockFetch.mockReturnValueOnce(new Promise((resolve) => (respond = resolve)));
+
+      const submission = service.submitFeedback(feedback);
+      await vi.waitFor(() => expect(mockFetch).toHaveBeenCalled());
+      mockExecuteOAuthFlow.mockResolvedValue({
+        sessionToken: 'session-new',
+        user: { userId: 'u1', username: 'test', avatarUrl: '', email: '' },
+      });
+      unwrapResult(await service.signIn());
+      respond(Response.json({ ok: false }, { status: 401 }));
+
+      expect(unwrapError(await submission)).toMatchObject({ type: 'session_expired' });
+      expect(mockCredClear).not.toHaveBeenCalled();
+      expect(accountCleared).not.toHaveBeenCalled();
+      expect(unwrapResult(await service.getSession()).isSignedIn).toBe(false);
+    });
+
+    it('stays signed in when the server refuses the feedback itself', async () => {
+      mockCredGet.mockResolvedValue(ok('session-abc'));
+      mockFetch.mockResolvedValueOnce(
+        Response.json({ ok: false, error: 'feedback_banned', message: 'No.' }, { status: 403 })
+      );
+
+      expect(unwrapError(await service.submitFeedback(feedback))).toMatchObject({
+        type: 'feedback_failed',
+        status: 403,
+        message: 'No.',
+      });
+      expect(mockCredClear).not.toHaveBeenCalled();
+    });
+  });
+
   describe('signOut()', () => {
     it('clears session token and preserves hasAccount in profile cache', async () => {
       const exchangeResult = {
@@ -746,53 +814,6 @@ describe('EmdashAccountService', () => {
       const session = unwrapResult(await service.getSession());
       expect(session.isSignedIn).toBe(true);
       expect(session.hasAccount).toBe(true);
-    });
-  });
-
-  describe('validateSession()', () => {
-    it('returns false when no session token', async () => {
-      const result = unwrapResult(await service.validateSession());
-      expect(result).toBe('invalid');
-      expect(mockFetch).not.toHaveBeenCalled();
-    });
-
-    it('clears session on 401 and preserves hasAccount', async () => {
-      const exchangeResult = {
-        sessionToken: 'session-abc',
-        accessToken: 'ghp_123',
-        providerId: 'github',
-        user: { userId: 'u1', username: 'test', avatarUrl: '', email: '' },
-      };
-      mockExecuteOAuthFlow.mockResolvedValue(exchangeResult);
-      unwrapResult(await service.signIn());
-      vi.clearAllMocks();
-      mockKvSet.mockResolvedValue(undefined);
-
-      mockFetch.mockResolvedValue({ ok: false, status: 401 });
-      const result = unwrapResult(await service.validateSession());
-
-      expect(result).toBe('invalid');
-      expect(mockCredClear).toHaveBeenCalled();
-      expect(mockKvSet).toHaveBeenCalledWith(
-        'profile',
-        expect.objectContaining({ hasAccount: true })
-      );
-    });
-
-    it('returns true on network error (optimistic)', async () => {
-      const exchangeResult = {
-        sessionToken: 'session-abc',
-        accessToken: 'ghp_123',
-        providerId: 'github',
-        user: { userId: 'u1', username: 'test', avatarUrl: '', email: '' },
-      };
-      mockExecuteOAuthFlow.mockResolvedValue(exchangeResult);
-      unwrapResult(await service.signIn());
-      vi.clearAllMocks();
-
-      mockFetch.mockRejectedValue(new Error('network error'));
-      const result = unwrapResult(await service.validateSession());
-      expect(result).toBe('unknown');
     });
   });
 

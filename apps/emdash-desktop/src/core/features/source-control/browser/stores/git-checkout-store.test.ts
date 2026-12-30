@@ -7,7 +7,7 @@ import { localBranchRefSchema, remoteBranchRefSchema } from '@emdash/core/runtim
 import { err, ok } from '@emdash/shared';
 import { createScope } from '@emdash/shared/concurrency';
 import { createManualClock } from '@emdash/shared/testing';
-import { cell, expose, flushStateTurn, query, type Query } from '@emdash/wire/state';
+import { cell, expose, flushStateTurn, query, type Cell, type Query } from '@emdash/wire/state';
 import { createTestWire } from '@emdash/wire/testing';
 import { autorun } from 'mobx';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -211,6 +211,36 @@ describe('GitCheckoutStore', () => {
     store.dispose();
   });
 
+  it('reports live status errors after startup', async () => {
+    const { store, live } = await startedStore();
+    expect(store.error).toBeUndefined();
+
+    live('status').set(status(), { status: 'error', error: new Error('too large to send') });
+    await waitFor(() => store.error === 'too large to send');
+    expect(store.statusIssue).toBe('Git status unavailable');
+
+    // Loading again proves nothing yet; the next good value does.
+    live('status').set(status(), { status: 'loading' });
+    flushStateTurn();
+    expect(store.error).toBe('too large to send');
+    live('status').set(status('src/index.ts'), { status: 'live' });
+    await waitFor(() => store.error === undefined);
+    expect(store.statusIssue).toBeUndefined();
+    store.dispose();
+  });
+
+  it('reports live head errors after startup without calling status unavailable', async () => {
+    const { store, live } = await startedStore();
+
+    live('head').set(head('main'), { status: 'error', error: new Error('head failed') });
+    await waitFor(() => store.error === 'head failed');
+    expect(store.statusIssue).toBeUndefined();
+
+    live('head').set(head('main'), { status: 'live' });
+    await waitFor(() => store.error === undefined);
+    store.dispose();
+  });
+
   it('uses checkout upstream state instead of repository branch inventory', async () => {
     headState.set(head('main', { kind: 'none' }));
     const store = new GitCheckoutStore('project-1', 'workspace-1', '/repo');
@@ -251,6 +281,140 @@ describe('GitCheckoutStore', () => {
     expect(store.aheadCount).toBe(3);
     expect(store.behindCount).toBe(2);
     store.dispose();
+  });
+
+  describe('upstreamGone', () => {
+    const goneUpstream = (
+      overrides: Partial<Extract<CheckoutUpstream, { kind: 'remote' }>> = {}
+    ): CheckoutUpstream => ({
+      kind: 'remote',
+      remote: 'origin',
+      mergeRef: localBranchRefSchema.parse('refs/heads/feature'),
+      tracking: { kind: 'unresolved' },
+      ...overrides,
+    });
+    const resolvedUpstream = (ahead: number): CheckoutUpstream =>
+      goneUpstream({
+        tracking: {
+          kind: 'resolved',
+          ref: remoteBranchRefSchema.parse('refs/remotes/origin/feature'),
+          oid: '1234567890123456789012345678901234567890',
+          ahead,
+          behind: 0,
+        },
+      });
+
+    async function storeWithHead(state: CheckoutHeadState) {
+      headState.set(state);
+      const store = new GitCheckoutStore('project-1', 'workspace-1', '/repo');
+      store.start();
+      await waitFor(() => store.hasData);
+      return store;
+    }
+
+    it('reports a published branch whose remote branch was deleted and pruned', async () => {
+      const store = await storeWithHead(head('feature', goneUpstream()));
+
+      expect(store.isPublished).toBe(true);
+      expect(store.aheadCount).toBe(0);
+      expect(store.upstreamGone).toBe(true);
+      store.dispose();
+    });
+
+    it('clears once a push recreates the remote branch', async () => {
+      const store = await storeWithHead(head('feature', goneUpstream()));
+      mocks.pushRun.mockImplementation(async () => {
+        headState.set(head('feature', resolvedUpstream(0)));
+        return ok({ output: '' });
+      });
+
+      await expect(store.push()).resolves.toMatchObject({ success: true });
+      await waitFor(() => !store.upstreamGone);
+
+      expect(mocks.pushRun).toHaveBeenCalledWith(
+        expect.objectContaining({ options: { remote: 'origin' } }),
+        expect.anything()
+      );
+      expect(store.isPublished).toBe(true);
+      expect(store.aheadCount).toBe(0);
+      store.dispose();
+    });
+
+    it.each<[string, CheckoutHeadState]>([
+      ['a branch level with its upstream', head('feature', resolvedUpstream(0))],
+      ['a branch ahead of its upstream', head('feature', resolvedUpstream(2))],
+      ['a branch without an upstream', head('feature', { kind: 'none' })],
+      [
+        'a missing local upstream',
+        head('feature', {
+          kind: 'local',
+          mergeRef: localBranchRefSchema.parse('refs/heads/feature'),
+          tracking: { kind: 'unresolved' },
+        }),
+      ],
+      [
+        'a missing upstream with another name',
+        head(
+          'feature',
+          goneUpstream({ mergeRef: localBranchRefSchema.parse('refs/heads/renamed') })
+        ),
+      ],
+      [
+        'an unborn branch',
+        {
+          kind: 'unborn',
+          ref: localBranchRefSchema.parse('refs/heads/feature'),
+          upstream: goneUpstream(),
+        },
+      ],
+      [
+        'a detached head',
+        {
+          kind: 'detached',
+          shortHash: '1234567',
+          oid: '1234567890123456789012345678901234567890',
+        },
+      ],
+    ])('is false for %s', async (_description, state) => {
+      const store = await storeWithHead(state);
+
+      expect(store.upstreamGone).toBe(false);
+      store.dispose();
+    });
+
+    it.each<[string, unknown]>([
+      ['pushes go to another remote', { pushRemote: { name: 'fork', url: `${forkUrl}.git` } }],
+      [
+        'the pinned push remote was removed',
+        {
+          pushRemote: null,
+          effectiveGitSettings: {
+            pushRemote: {
+              value: null,
+              provenance: { kind: 'broken-setting', staleValue: 'fork' },
+            },
+          },
+        },
+      ],
+      [
+        'the remotes are not loaded',
+        {
+          pushRemote: null,
+          remotesObservation: { kind: 'unavailable' },
+          effectiveGitSettings: {
+            pushRemote: { value: null, provenance: { kind: 'unresolvable' } },
+          },
+        },
+      ],
+      ['the repository store is missing', undefined],
+    ])('is false when %s', async (_description, repository) => {
+      mocks.getGitRepositoryStore.mockReturnValue(repository);
+      const store = await storeWithHead(head('feature', goneUpstream()));
+
+      expect(store.isPublished).toBe(true);
+      expect(store.upstreamGone).toBe(false);
+      store.dispose();
+    });
   });
 
   it('publishes through the checkout and refreshes head before settling', async () => {
@@ -461,19 +625,6 @@ describe('GitCheckoutStore', () => {
     store.dispose();
   });
 
-  it('resync refreshes remote status and head state', async () => {
-    const store = new GitCheckoutStore('project-1', 'workspace-1', '/repo');
-    store.start();
-    await waitFor(() => store.branchName === 'main');
-
-    headState.set(head('feature'));
-    await store.resync();
-    await waitFor(() => store.branchName === 'feature');
-
-    expect(store.headDisplay).toBe('feature');
-    store.dispose();
-  });
-
   it('projects staged membership before the mutation settles', async () => {
     statusState.set(status('src/index.ts'));
     const store = new GitCheckoutStore('project-1', 'workspace-1', '/repo');
@@ -617,6 +768,19 @@ describe('GitCheckoutStore', () => {
     }
   });
 });
+
+/** A started store, and the live states its remote model feeds it. */
+async function startedStore() {
+  const store = new GitCheckoutStore('project-1', 'workspace-1', '/repo');
+  store.start();
+  await waitFor(() => store.hasData);
+  const live = (name: 'status' | 'head') => {
+    const model = store['model'];
+    if (!model) throw new Error('checkout model is not bound');
+    return model.states[name] as unknown as Cell<unknown>;
+  };
+  return { store, live };
+}
 
 function createSourceControlWire(statusQuery?: Query<CheckoutStatusState>) {
   const repositoryProvider = expose(sourceControlContract.repository.model, {
